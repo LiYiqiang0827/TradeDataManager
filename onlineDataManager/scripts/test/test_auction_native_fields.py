@@ -117,8 +117,10 @@ def test_writer_cli_rejects_unsupported_stage(monkeypatch):
     assert exc.value.code == 2
 
 
-def test_writer_once_actually_requests_final_stage(monkeypatch):
+def test_writer_once_actually_requests_final_stage(monkeypatch, tmp_path):
     calls = []
+    events = []
+    quote = {"ts_code": "000001.SZ"}
 
     class FakeRedis:
         def get_watchlist(self):
@@ -127,16 +129,23 @@ def test_writer_once_actually_requests_final_stage(monkeypatch):
         def put_auction(self, **_kwargs):
             pass
 
-        def commit_auction_snapshot(self, _snapshot):
+        def commit_auction_snapshot(self, snapshot):
+            assert snapshot == {"000001.SZ": quote}
             return "archive-test"
 
+        def emit_update(self, kind, count, *, codes, source_at):
+            events.append((kind, count, list(codes)))
+            assert source_at
+
+    monkeypatch.setenv("TRADING_DATABASE_ROOT", str(tmp_path))
     monkeypatch.setattr(sys, "argv", ["service_writeredis_auction", "--stage", "final", "--once"])
     monkeypatch.setattr(service_writeredis_auction, "OnlineRedis", FakeRedis)
     monkeypatch.setattr(service_writeredis_auction, "fetch_auction_snapshots",
-                        lambda codes, *, stage: calls.append((codes, stage)) or [])
+                        lambda codes, *, stage: calls.append((codes, stage)) or [quote])
 
     assert service_writeredis_auction.main() == 0
     assert calls == [(["000001.SZ"], "final")]
+    assert events == [("auction", 1, ["000001.SZ"])]
 
 
 def test_savedata_auction_defaults_to_draining_all_batches(monkeypatch):
