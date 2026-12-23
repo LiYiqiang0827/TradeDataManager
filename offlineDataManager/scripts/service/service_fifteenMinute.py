@@ -174,8 +174,9 @@ def _thread_client() -> TdxClient:
 
 
 def _download_job(job: dict, rate: float) -> dict:
-    client = _thread_client()
+    client = None
     try:
+        client = _thread_client()
         rows = client.download_fifteen_minute(
             job["code"],
             start_date=job["request_start"],
@@ -194,7 +195,7 @@ def _download_job(job: dict, rate: float) -> dict:
         return {
             **job,
             "rows": [],
-            "host": f"{client.ip}:{client.port}",
+            "host": f"{client.ip}:{client.port}" if client else None,
             "error": exc,
         }
 
@@ -269,6 +270,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stats-only", action="store_true")
     parser.add_argument("--optimize", action="store_true", help="完成后物理排序并创建查询索引")
     args = parser.parse_args(argv)
+
+    # Only the normal no-argument scheduled invocation can switch providers.
+    if not (sys.argv[1:] if argv is None else argv):
+        from core.minute_recovery import scheduled
+        handled = scheduled(_latest_trade_date(), 15)
+        if handled is not None:
+            return handled
 
     database = Path(args.database).expanduser()
     init_fifteen_min_db(database)

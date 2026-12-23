@@ -334,7 +334,7 @@ def _record_tdx_partition(
 ) -> None:
     catalog = ensure_tdx_one_min_catalog(catalog_path)
     now = _utc_now()
-    uri = f"tdx://security-bars/1min/{day}"
+    uri = (f"sina://1min/{day}" if data_source=="sina_1min" else f"tdx://security-bars/1min/{day}")
     with connect_minute_writer(catalog) as conn:
         conn.execute("BEGIN")
         try:

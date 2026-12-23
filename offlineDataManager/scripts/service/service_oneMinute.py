@@ -140,8 +140,9 @@ def _thread_client() -> TdxClient:
 
 
 def _download_job(job: dict, rate: float) -> dict:
-    client = _thread_client()
+    client = None
     try:
+        client = _thread_client()
         rows = client.download_one_minute(
             job["code"], start_date=job["request_start"],
             end_date=job["desired_end"], max_pages=job["pages"],
@@ -150,7 +151,7 @@ def _download_job(job: dict, rate: float) -> dict:
             time.sleep(rate)
         return {**job, "rows": rows, "host": f"{client.ip}:{client.port}", "error": None}
     except Exception as exc:
-        return {**job, "rows": [], "host": f"{client.ip}:{client.port}", "error": exc}
+        return {**job, "rows": [], "host": f"{client.ip}:{client.port}" if client else None, "error": exc}
 
 
 def _bounded_downloads(executor, jobs: list[dict], rate: float, limit: int):
@@ -183,6 +184,27 @@ def _flush_stage(batch: list[dict], stage_root: Path, catalog: Path, stats: dict
     batch.clear()
 
 
+def _finalize_validated_days(final_dates, stage_root, output_root, catalog, source_host):
+    """Publish independent days only through the existing full-universe quality gate."""
+    failed = 0
+    for index, day in enumerate(final_dates, start=1):
+        try:
+            result = finalize_tdx_one_min_day(
+                day, stage_root, root=output_root, catalog_path=catalog,
+                source_host=source_host,
+            )
+        except Exception:
+            failed += 1
+            logger.exception(f"finalize {day}校验/发布失败；保留原正式分区与staging，继续检查其他交易日")
+            continue
+        logger.info(
+            f"finalize {index}/{len(final_dates)} {day}: rows={result['rows']} "
+            f"stocks={result['stock_count']} bars={result['bars_per_stock_min']}.."
+            f"{result['bars_per_stock_max']}"
+        )
+    return failed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="TDX → 全市场1分钟OHLC Parquet")
     parser.add_argument("--output-root", default=str(ONE_MIN_PARQUET_ROOT))
@@ -205,6 +227,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--keep-stage", action="store_true")
     args = parser.parse_args(argv)
+
+    # Only the normal no-argument scheduled invocation can switch providers.
+    if not (sys.argv[1:] if argv is None else argv):
+        from core.minute_recovery import scheduled
+        handled = scheduled(_latest_trade_date(), 1)
+        if handled is not None:
+            return handled
     if args.merge_existing and (not args.ts_codes or not args.trade_date):
         parser.error("--merge-existing必须与--ts-codes和--trade-date一起使用")
     if args.merge_existing and not args.force:
@@ -356,11 +385,10 @@ def main(argv: list[str] | None = None) -> int:
             client.disconnect()
 
     if stats["failed"]:
-        logger.error(f"存在{stats['failed']}只下载失败；保留staging供下次断点续传，不替换正式分区")
-        return 1
+        logger.error(f"存在{stats['failed']}只下载失败；保留失败状态与staging，逐日校验并仅发布完整分区")
     if args.limit or (args.ts_codes and not args.merge_existing):
         logger.info("部分股票模式仅完成下载与staging，不替换全市场正式分区")
-        return 0
+        return 1 if stats["failed"] else 0
 
     hosts = sorted({
         str(value) for value in get_tdx_one_min_sync(catalog)["source_host"].dropna().tolist()
@@ -368,23 +396,16 @@ def main(argv: list[str] | None = None) -> int:
     final_dates = [
         day for day in target_dates if (stage_root / f"trade_date={day}").is_dir()
     ]
-    for index, day in enumerate(final_dates, start=1):
-        result = finalize_tdx_one_min_day(
-            day, stage_root, root=output_root, catalog_path=catalog,
-            source_host=",".join(hosts),
-        )
-        logger.info(
-            f"finalize {index}/{len(final_dates)} {day}: rows={result['rows']} "
-            f"stocks={result['stock_count']} bars={result['bars_per_stock_min']}.."
-            f"{result['bars_per_stock_max']}"
-        )
-    if not args.keep_stage:
+    finalize_failed = _finalize_validated_days(
+        final_dates, stage_root, output_root, catalog, ",".join(hosts),
+    )
+    if not args.keep_stage and not stats["failed"] and not finalize_failed:
         shutil.rmtree(stage_root)
     logger.info(
         f"[service_oneMinute] 完成 elapsed={time.time()-started:.1f}s stats={stats} "
-        f"dates={len(final_dates)} output={output_root}"
+        f"dates={len(final_dates)} finalize_failed={finalize_failed} output={output_root}"
     )
-    return 0
+    return 1 if stats["failed"] or finalize_failed else 0
 
 
 if __name__ == "__main__":

@@ -184,7 +184,14 @@ class TdxClient:
             # 随机挑一个起点,失败就轮下一个
             self.ip, self.port = random.choice(TDX_IP_POOL)
 
-        self._connect()
+        try:
+            self._connect()
+        except Exception:
+            # An unavailable randomly chosen host must not abort a whole batch.
+            # Explicit hosts retain their strict semantics for diagnostics.
+            if ip or not self.try_failover():
+                self.disconnect()
+                raise
 
     def _connect(self):
         ok = self.api.connect(self.ip, self.port)
@@ -574,16 +581,30 @@ class TdxClient:
         failover_on_empty: bool = False,
     ) -> list[dict]:
         """读取一页K线；第一页为空时切到已验证的历史K线服务器。"""
+        def read_page():
+            # pytdx normally converts a malformed response to None. Never let
+            # a transport/decoder failure become a valid no-trading result.
+            old = getattr(self.api, "raise_exception", None)
+            try:
+                if old is not None:
+                    self.api.raise_exception = True
+                rows = self.api.get_security_bars(category, market, code, start, count)
+                if rows is None:
+                    raise RuntimeError("TDX returned None for K-line page")
+                return [dict(row) for row in rows]
+            finally:
+                if old is not None:
+                    self.api.raise_exception = old
+
+        failure = None
         try:
-            rows = self.api.get_security_bars(category, market, code, start, count) or []
+            rows = read_page()
+            if rows or not failover_on_empty:
+                return rows
         except Exception as exc:
-            logger.warning(
-                "get_security_bars %s page=%s server=%s:%s 异常 %s: %s",
-                code, start, self.ip, self.port, type(exc).__name__, exc,
-            )
-            rows = []
-        if rows or not failover_on_empty:
-            return [dict(row) for row in rows]
+            failure = getattr(exc, "original_exception", None) or exc
+            if not failover_on_empty:
+                raise RuntimeError(f"TDX {code} page={start}: {failure}") from exc
 
         current = (self.ip, self.port)
         for host, port in TDX_HISTORY_BAR_IP_POOL:
@@ -594,18 +615,16 @@ class TdxClient:
             except Exception:
                 pass
             try:
-                connected = self.api.connect(host, port, time_out=min(TDX_TIMEOUT, 5))
-                if not connected:
-                    continue
+                if not self.api.connect(host, port, time_out=min(TDX_TIMEOUT, 5)):
+                    raise ConnectionError(f"TDX connection failed: {host}:{port}")
                 self.ip, self.port = host, port
-                rows = self.api.get_security_bars(category, market, code, start, count) or []
+                rows = read_page()
                 if rows:
-                    return [dict(row) for row in rows]
+                    return rows
             except Exception as exc:
-                logger.warning(
-                    "历史K线服务器 %s:%s 失败 %s: %s",
-                    host, port, type(exc).__name__, exc,
-                )
+                failure = getattr(exc, "original_exception", None) or exc
+        if failure is not None:
+            raise RuntimeError(f"TDX {code} page={start} {self.ip}:{self.port}: {failure}") from failure
         return []
 
     def get_history_15min(
