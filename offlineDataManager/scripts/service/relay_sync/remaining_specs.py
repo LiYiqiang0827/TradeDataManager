@@ -61,8 +61,8 @@ def rule(api, meta):
     if api == "stk_nineturn":
         return make("daily_date", "trade_date", dict(freq="daily", trade_date="{iso} 00:00:00"), "SSE")
     if api == "opt_basic":
-        return make("snapshot", "", dict(opt_code="{code}"), "snapshot",
-                    "按期权品种查询合约清单，保留各品种实际采集时间。")
+        return make("snapshot", "", dict(exchange="{code}"), "snapshot",
+                    "按交易所查询期权合约清单，保留各交易所的实际采集时间。")
     if api == "etf_sh_cons":
         return make("date_range", "trade_date", dict(ts_code="{code}", start_date="{day}", end_date="{day}"), "SSE")
     if api in {"mkt_idx_bmk", "opt_undl", "us_basic", "fut_basic", "us_etf_basic"}:

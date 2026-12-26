@@ -25,7 +25,7 @@ SOURCES = {
     "cyq_chips": ("local_stock", "ts_code"),
     "margin_coll": ("local_stock", "ts_code"),
     "ft_mins": ("fut_basic", "ts_code"),
-    "opt_basic": ("opt_undl", "opt_code"),
+    "opt_basic": ("opt_undl", "exchange"),
     "etf_sh_cons": ("etf_basic", "ts_code"),
     "opt_mins": ("opt_basic", "ts_code"),
     "hk_mins": ("hk_basic", "ts_code"),
@@ -115,12 +115,12 @@ def scopes(name, db, cache, today):
         } if day else {}
     rows = {}
     for r in cache[source]:
-        # opt_undl.ts_code is the underlying identifier. The option
-        # snapshot uses opt_code for that identifier and ts_code for contracts.
-        code = r.get("ts_code" if name == "opt_basic" else field)
+        # A commodity option's opt_code can include a contract month.
+        # opt_undl identifies products, so use its distinct exchanges instead.
+        code = r.get(field)
         if not isinstance(code, str) or not code.strip() or len(code) > 120:
             continue
-        if name == "opt_basic" and not re.fullmatch(r"OP[A-Za-z0-9]+[.][A-Z]+", code):
+        if name == "opt_basic" and not re.fullmatch(r"[A-Z]{2,8}", code):
             continue
         if name == "etf_sh_cons" and not code.endswith(".SH"):
             continue

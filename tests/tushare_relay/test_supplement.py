@@ -236,28 +236,29 @@ def test_overseas_adjustments_require_one_published_symbol(
         assert s.latest(store.db)[name, "20260106", ""][0] == "invalid"
 
 
-def test_option_snapshot_uses_underlying_code_and_preserves_contract_codes(tmp_path, monkeypatch):
+def test_option_snapshot_uses_exchange_and_preserves_contract_codes(tmp_path, monkeypatch):
     from offlineDataManager.scripts.service.relay_sync import scope_sources
 
     name = "opt_basic"
     monkeypatch.setattr(scope_sources, "universe", lambda *args: [
-        {"ts_code": "OP510050.SH"}, {"ts_code": "OP510050.SH"}, {"ts_code": "510050.SH"}
+        {"ts_code": "OPP.DCE", "exchange": "DCE"}, {"ts_code": "OPM.DCE", "exchange": "DCE"},
+        {"ts_code": "OP510050.SH"}, {"exchange": ""}
     ])
     with closing(s.Store(tmp_path)) as store:
         store.record(s.Job(name, "20260106", {}), "invalid")
         req, = s.candidates(store.db, CLOCK, [], CLOCK.date(), {name: s.SPECS[name]})
-        assert req.job.params == {"opt_code": "OP510050.SH"}
-        assert req.job.variant == "OP510050.SH"
-        fields = ["ts_code", "opt_code", "name"]
+        assert req.job.params == {"exchange": "DCE"}
+        assert req.job.variant == "DCE"
+        fields = ["ts_code", "exchange", "opt_code"]
         client = Mock()
-        client.fetch.return_value = fields, [["10000001.SH", "OP510300.SH", "A"]], False
-        with pytest.raises(s.RelayError, match="scope_opt_code"):
+        client.fetch.return_value = fields, [["10000001.SH", "SSE", "OP510050.SH"]], False
+        with pytest.raises(s.RelayError, match="scope_exchange"):
             s.collect(client, req, s.catalog()[name])
-        rows = [["10000001.SH", req.job.variant, value] for value in ("A", "B")]
+        rows = [["P2207-C-8000.DCE", req.job.variant, value] for value in ("OPP2207.DCE", "OPP2208.DCE")]
         client.fetch.return_value = fields, rows, False
         with pytest.raises(s.RelayError, match="duplicate_contract"):
             s.collect(client, req, s.catalog()[name])
-        rows[1][0] = "10000002.SH"
+        rows[1][0] = "P2208-P-8000.DCE"
         assert s.publish(store, req, *s.collect(client, req, s.catalog()[name])) == "ok"
         assert store.published(req.job)[0] == 2
         assert not store.published(s.Job(name, "20260106", {}))
