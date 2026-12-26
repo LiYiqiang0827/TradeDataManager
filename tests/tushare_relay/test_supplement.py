@@ -321,3 +321,48 @@ def test_rewards_scoped_by_company_and_report_period(tmp_path, monkeypatch):
         client.fetch.return_value = cols, [["000001.SZ", "20251231", "20260105", "A"]], False
         assert s.publish(store, req, *s.collect(client, req, s.catalog()[name])) == "ok"
         assert store.published(req.job)[0] == 1
+
+
+def test_bond_holders_use_bond_code_and_only_semiannual_periods(tmp_path, monkeypatch):
+    name, code = "top10_cb_holders", "110059.SH"
+    monkeypatch.setattr(s, "scopes", lambda *args: [(code, "20230101", "99991231")])
+    specs = {name: s.SPECS[name]}
+    with closing(s.Store(tmp_path)) as store:
+        store.record(s.Job(name, "20250930", {"period": "20250930"}), "invalid")
+        req, = s.candidates(store.db, CLOCK, [], date(2025, 12, 26), specs)
+        assert req.job.params == {"ts_code": code, "period": "20250630"}
+        assert req.job.variant == code
+        client = Mock()
+        columns = ["ts_code", "end_date", "holder_rank"]
+        client.fetch.return_value = columns, [[code, "20250930", 1]], False
+        with pytest.raises(s.RelayError, match="scope_date"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = columns, [[code, "20250630", 1]], False
+        assert s.publish(store, req, *s.collect(client, req, s.catalog()[name])) == "ok"
+        earlier, = s.candidates(store.db, CLOCK, [], date(2025, 12, 26), specs)
+        assert earlier.job.params["period"] == "20241231"
+        assert s.latest(store.db)[name, "20250930", ""][0] == "invalid"
+
+
+def test_us_basic_split_preserves_issuer_details_and_rejects_duplicate_rows(tmp_path):
+    name = "us_basic"
+    with closing(s.Store(tmp_path)) as store:
+        old = s.Job(name, "20260106", {})
+        store.record(old, "duplicate")
+        jobs = s.candidates(store.db, CLOCK, [], CLOCK.date(), {name: s.SPECS[name]})
+        assert {r.job.variant for r in jobs} == {"ADR", "EQ", "PF", "GDR"}
+        req = next(r for r in jobs if r.job.variant == "EQ")
+        assert req.job.params == {"classify": "EQ"}
+        cols = req.job.fields.split(",")
+        assert {"ts_code", "classify", "list_date", "delist_date", "exchange"} <= set(cols)
+        client = Mock()
+        row = ["AAA", "A", "A", "EQ", "L", "20190101", None, "NYSE"]
+        client.fetch.return_value = cols, [row, row], False
+        with pytest.raises(s.RelayError, match="duplicate"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = cols, [row[:3] + ["ADR"] + row[4:]], False
+        with pytest.raises(s.RelayError, match="scope_classify"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = cols, [row], False
+        assert s.publish(store, req, *s.collect(client, req, s.catalog()[name])) == "ok"
+        assert store.published(req.job)[0] == 1 and not store.published(old)

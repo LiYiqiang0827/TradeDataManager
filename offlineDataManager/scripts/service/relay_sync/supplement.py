@@ -80,7 +80,9 @@ def build_request(name, spec, days, variant="", fixed=None):
         raise ValueError("unresolved request parameter")
     if spec.kind not in ("snapshot", "realtime_no_history") and not spec.date_key:
         raise ValueError("missing source date")
-    return Request(Job(name, day, params, variant, optional=True), spec.date_key, days, spec.kind)
+    # Include listing dates and venue so reused ticker symbols are distinguishable.
+    fields = "ts_code,name,enname,classify,list_status,list_date,delist_date,exchange" if name == "us_basic" else ""
+    return Request(Job(name, day, params, variant, fields=fields, optional=True), spec.date_key, days, spec.kind)
 
 
 def latest(db):
@@ -124,6 +126,9 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
         # company-specific contract. Keep the original event for audit.
         if not variant and api in SOURCES and state == "invalid":
             continue
+        if not variant and api == "us_basic" and state == "duplicate":
+            # Keep the rejected unfiltered snapshot separate from class-specific jobs.
+            continue
         by_api[api].append((checked, state))
     cache = {}
     queue = []
@@ -143,6 +148,8 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
         if key not in cache:
             cache[key] = period_dates(*key, cutoff, clock.date(), opened)
         dates = cache[key]
+        if name == "top10_cb_holders":
+            dates = tuple(day for day in dates if day.endswith(("0630", "1231")))
         if name == "hk_tradecal" and cutoff < clock.date():
             dates = (ymd(clock.date()), *dates)
         if name in SOURCES:
@@ -241,7 +248,7 @@ def collect(client, req, meta, max_pages=400):
                         value = str(row[pos[k]])
                         if len(value) >= 10 and re.sub(r"[^0-9]", "", value)[:8] != job.day:
                             raise RelayError("stale_live")
-            for k in ("exchange", "ts_code", "opt_code", "freq", "type", "curr_type", "list_status", "factor_name", "index_type"):
+            for k in ("exchange", "ts_code", "classify", "opt_code", "freq", "type", "curr_type", "list_status", "factor_name", "index_type"):
                 if k not in job.params:
                     continue
                 column = "code" if job.name == "rt_fut_min" and k == "ts_code" else k

@@ -25,6 +25,7 @@ SOURCES = {
     "cyq_chips": ("local_stock", "ts_code"),
     "margin_coll": ("local_stock", "ts_code"),
     "stk_rewards": ("local_stock", "ts_code"),
+    "top10_cb_holders": ("cb_basic", "ts_code"),
     "ft_mins": ("fut_basic", "ts_code"),
     "opt_basic": ("opt_undl", "exchange"),
     "etf_sh_cons": ("etf_basic", "ts_code"),

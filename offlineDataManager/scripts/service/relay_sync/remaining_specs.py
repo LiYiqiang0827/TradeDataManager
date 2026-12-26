@@ -23,6 +23,7 @@ VARIANTS = {
     "ci_index_weight_d": ("index_type", ["l1", "l2", "l3"]),
     "fut_weekly_monthly": ("freq", ["week", "month"]),
     "fina_mainbz_vip": ("type", ["P", "D", "I", "S"]),
+    "us_basic": ("classify", ["EQ", "ADR", "GDR", "PF"]),
     "us_etf_basic": ("list_status", ["L", "D", "P"]),
 }
 def rule(api, meta):
@@ -71,6 +72,9 @@ def rule(api, meta):
         return make("monthly", "month", {"month": "{month}"}, note="按完整自然月请求，月末为分区日。")
     if api == "fintech_award":
         return make("annual", "year", {"year": "{year}"}, note="按完整年度请求，年末为分区日。")
+    if api == "top10_cb_holders":
+        return make("report_period", "end_date", {"ts_code": "{code}", "period": "{day}"},
+                    note="按转债代码查询半年报和年报，报告期末不代表公告日期。")
     if api == "stk_rewards":
         return make("report_period", "end_date", {"ts_code": "{code}", "end_date": "{day}"},
                     note="按公司代码和报告期请求，保留公告日与报告期的区别。")
