@@ -175,3 +175,42 @@ def test_rolling_pool_publishes_while_first_request_waits(tmp_path, monkeypatch)
         assert m.worker(tmp_path, tmp_path, db, [], report, lambda: None) == "idle"
     assert sorted(seen) == list("012345") and seen[0] == "1"
     assert report["workers"] == 2 and report["outcomes"] == {"ok": 6}
+
+
+def test_bj_extended_window_split_and_verified_readback(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "GIB", 1)
+    dates = [(date(2026, 10, 1) + timedelta(days=i)).strftime("%Y%m%d") for i in range(32)]
+    code = "920306.BJ"
+    calls = []
+
+    class Client:
+        def fetch(self, api, params, rpm):
+            assert params["end_date"].endswith("15:30:00")
+            rows = [
+                [code, m.stamp(day) + " " + t, 1.0, 1.0, 1.0, 1.0, 100, 100.0]
+                for day in dates if params["start_date"][:10] <= m.stamp(day) <= params["end_date"][:10]
+                for t in sorted(m.BJ_CLOCKS)
+            ]
+            calls.append(len(rows))
+            return m.COLUMNS, rows, False
+
+    with closing(m.catalog(tmp_path)) as db:
+        m.plan(db, dates, {m.STOCK: {code: ("19900101", "99991231")}})
+        job = m.upcoming(db, False, 0)[0]
+        pages = m.fetch_window(Client(), job, dates)
+        assert calls == [29 * 271, 3 * 271]
+        assert m.publish(db, tmp_path, tmp_path, job, pages, set(dates))[:3] == (8672, 32, 0)
+        data = m.read_minutes(code, dates[0], dates[-1], root=tmp_path, control=tmp_path)
+        assert data.attrs["after_1500_rows"] == 32 * 30
+        assert len(data) == 8672
+        with pytest.raises(tr.RelayError, match="session"):
+            m.encode_page(m.COLUMNS, [["000001.SZ", "2026-10-01 15:30:00", 1, 1, 1, 1, 1, 1]],
+                          False, "000001.SZ", dates[0], dates[-1], set(dates))
+
+
+def test_minute_pool_uses_etf_capacity_during_stock_cooldown(tmp_path):
+    assert m.stock_weight(tmp_path) == 4
+    with closing(m.sqlite3.connect(tmp_path / "relay_quota.sqlite3")) as db, db:
+        db.execute("CREATE TABLE auction_pace(api, rpm)")
+        db.executemany("INSERT INTO auction_pace VALUES(?,?)", [(m.STOCK, 45), (m.ETF, 30)])
+    assert m.stock_weight(tmp_path) == 2

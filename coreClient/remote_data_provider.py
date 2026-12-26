@@ -165,7 +165,7 @@ def _run_remote_query(request: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
         contract["coverage"] = {
             key: result.attrs[key]
             for key in ("requested_range", "available_days", "no_event_days", "failed_days",
-                        "observed_days", "as_of", "published_blocks", "gaps", "checked_at")
+                        "observed_days", "as_of", "published_blocks", "gaps", "checked_at", "after_1500_rows")
             if key in result.attrs
         }
     if provider == "get_ticks_legacy":

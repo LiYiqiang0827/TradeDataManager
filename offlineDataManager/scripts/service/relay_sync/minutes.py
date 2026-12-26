@@ -1,6 +1,8 @@
 """Resumable Tushare 1min raw archive with a local catalog and verified cold storage."""
 
 from __future__ import annotations
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -15,6 +17,8 @@ STOCK, ETF = "stk_mins", "etf_mins"
 COLUMNS = "ts_code trade_time open close high low vol amount".split()
 CLOCKS = {f"{m//60:02}:{m%60:02}:00" for m in [*range(570, 691), *range(781, 901)]}
 STANDARD = CLOCKS - {"09:30:00"}
+BJ_EXTENDED = {f"15:{minute:02}:00" for minute in range(1, 31)}
+BJ_CLOCKS = CLOCKS | BJ_EXTENDED
 CUT = "20260101"
 GIB = 1024**3
 
@@ -66,7 +70,7 @@ def catalog(root):
 
 
 def windows(dates):
-    # No range straddles the storage boundary or exceeds 32 * 241 = 7712 rows.
+    # BJ windows with up to 271 rows/day are subdivided before requesting.
     for group in ([d for d in dates if d < CUT], [d for d in dates if d >= CUT]):
         for i in range(0, len(group), 32):
             block = group[i : i + 32]
@@ -142,6 +146,51 @@ def plan(db, dates, lists):
             db.execute("INSERT INTO plan VALUES(?,?)", (lo, hi))
 
 
+def short_day(times):
+    return (times - BJ_EXTENDED) not in (CLOCKS, STANDARD)
+
+
+@dataclass(frozen=True)
+class SplitWindow:
+    parts: tuple
+
+
+def fetch_window(client, job, dates):
+    _, api, code, lo, hi = job
+    bj = code.endswith(".BJ")
+
+    def request(start, end):
+        return client.fetch(
+            api,
+            dict(
+                ts_code=code,
+                freq="1min",
+                start_date=stamp(start) + " 09:00:00",
+                end_date=stamp(end) + (" 15:30:00" if bj else " 15:00:00"),
+                limit=8000,
+            ),
+            rpm=MINUTE_APIS[api],
+        )
+
+    if bj:
+        days = dates[bisect_left(dates, lo):bisect_right(dates, hi)]
+        if len(days) > 29:
+            # 30 * 271 exceeds the response limit. Validate each page separately,
+            # including the case of a code listed in the middle of this window.
+            parts = []
+            for offset in range(0, len(days), 29):
+                block = days[offset:offset + 29]
+                page = request(block[0], block[-1])
+                if page[2] or len(page[1]) >= 8000:
+                    raise RelayError("truncated")
+                if page[1]:
+                    parts.append((block[0], block[-1], page))
+            if not parts:
+                raise RelayError("empty")
+            return SplitWindow(tuple(parts))
+    return request(lo, hi)
+
+
 def encode_page(fields, rows, more, code, lo, hi, valid):
     if more or len(rows) >= 8000:
         raise RelayError("truncated")
@@ -157,12 +206,13 @@ def encode_page(fields, rows, more, code, lo, hi, valid):
     if len(set(times)) != len(rows):
         raise RelayError("duplicate")
     byday = {}
+    allowed = BJ_CLOCKS if code.endswith(".BJ") else CLOCKS
     for t in times:
         day = t[:10].replace("-", "")
-        if len(t) != 19 or not lo <= day <= hi or day not in valid or t[11:] not in CLOCKS:
+        if len(t) != 19 or not lo <= day <= hi or day not in valid or t[11:] not in allowed:
             raise RelayError("session")
         byday.setdefault(day, set()).add(t[11:])
-    short = sum(s != CLOCKS and s != STANDARD for s in byday.values())
+    short = sum(short_day(s) for s in byday.values())
     ordered = sorted(zip(sym, times, *values), key=lambda r: r[1])
     return ordered, byday, short
 
@@ -201,7 +251,19 @@ def publish(db, root, control, job, page, valid, *, migrating=False):
     from itertools import groupby
 
     idx, api, code, lo, hi = job
-    rows, days, short = encode_page(*page, code, lo, hi, valid)
+    if isinstance(page, SplitWindow):
+        rows, days, short = [], {}, 0
+        previous = ""
+        for start, end, part in page.parts:
+            if not (lo <= start <= end <= hi and previous < start):
+                raise RelayError("scope")
+            block, sessions_by_day, count = encode_page(*part, code, start, end, valid)
+            rows.extend(block)
+            days.update(sessions_by_day)
+            short += count
+            previous = end
+    else:
+        rows, days, short = encode_page(*page, code, lo, hi, valid)
     digest, size = fingerprint(rows)
     names = []
     if lo < CUT <= hi:
@@ -246,7 +308,7 @@ def publish(db, root, control, job, page, valid, *, migrating=False):
             (
                 (api, code, d, "short", idx)
                 for d, clocks in days.items()
-                if clocks != CLOCKS and clocks != STANDARD
+                if short_day(clocks)
             ),
         )
         for day in expected - days.keys():
@@ -371,7 +433,8 @@ def read_minutes(code, start, end, api=STOCK, *, root=None, control=None, as_of=
         raise KeyError((api, code, start, end))
     df = pd.DataFrame(result, columns=COLUMNS).sort_values("trade_time").reset_index(drop=True)
     df.attrs.update(source="tushare_relay", checked_at=max(checked), freq="1min", adjusted=False,
-                    requested_range=(start, end), published_blocks=blocks, gaps=gaps)
+                    requested_range=(start, end), published_blocks=blocks, gaps=gaps,
+                    after_1500_rows=sum(row[1][11:] > "15:00:00" for row in result))
     return df
 
 
@@ -379,8 +442,21 @@ def stamp(day):
     return f"{day[:4]}-{day[4:6]}-{day[6:]}"
 
 
-def upcoming(db, online, clock, denied=()):
-    # New daily work first, then one ETF range for every four stock ranges.
+def stock_weight(control):
+    # Reserve more of the pool for ETF work when the stock API is cooling down.
+    quota = control / "relay_quota.sqlite3"
+    if not quota.exists():
+        return 4
+    with read_db(quota) as db:
+        rates = dict(db.execute("SELECT api,rpm FROM auction_pace WHERE api IN (?,?)", (STOCK, ETF)))
+    stock = rates.get(STOCK, MINUTE_APIS[STOCK])
+    if stock >= MINUTE_APIS[STOCK]:
+        return 4
+    return min(4, max(1, round(stock / max(1, rates.get(ETF, MINUTE_APIS[ETF])))))
+
+
+def upcoming(db, online, clock, denied=(), weight=4):
+    # Recent daily jobs retain their ordering within each API.
     clause = "" if online else " AND lo>='20260101'"
     groups = {}
     for api in MINUTE_APIS:
@@ -397,8 +473,8 @@ def upcoming(db, online, clock, denied=()):
     stocks, etfs = groups[STOCK], groups[ETF]
     ordered = []
     while (stocks or etfs) and len(ordered) < 100:
-        ordered.extend(stocks[:4])
-        del stocks[:4]
+        ordered.extend(stocks[:weight])
+        del stocks[:weight]
         if etfs:
             ordered.append(etfs.pop(0))
     return ordered[:100]
@@ -416,21 +492,10 @@ def worker(root, control, db, dates, report, checkpoint):
     denied = set()
 
     def fetch(job):
-        _, api, code, lo, hi = job
         if not hasattr(local, "client"):
             local.client = make_client(control)
             clients.append(local.client)
-        return local.client.fetch(
-            api,
-            dict(
-                ts_code=code,
-                freq="1min",
-                start_date=stamp(lo) + " 09:00:00",
-                end_date=stamp(hi) + " 15:00:00",
-                limit=8000,
-            ),
-            rpm=MINUTE_APIS[api],
-        )
+        return fetch_window(local.client, job, dates)
 
     for api in MINUTE_APIS:
         values = db.execute(
@@ -474,7 +539,8 @@ def worker(root, control, db, dates, report, checkpoint):
                             report["archive"] = "unavailable"
                         online = report["archive"] == "online"
                         busy = {item[0] for item in pending.values()}
-                        jobs = upcoming(db, online, time.time(), denied)
+                        weight = report["stocks_per_etf"] = stock_weight(control)
+                        jobs = upcoming(db, online, time.time(), denied, weight)
                         queue = iter([item for item in jobs if item[0] not in busy])
                         job = next(queue, None)
                         if job is None:
