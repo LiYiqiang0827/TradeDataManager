@@ -145,3 +145,40 @@ def test_deferred_does_not_monopolize_next_batch():
     previous = ("deferred", CLOCK.isoformat())
     assert not s.eligible(previous, "20260105", "daily_date", CLOCK + timedelta(minutes=5))
     assert s.eligible(previous, "20260105", "daily_date", CLOCK + timedelta(minutes=31))
+
+
+def test_rate_interrupted_pages_yield_to_unattempted_sources(tmp_path):
+    name = "dc_concept_cons"
+    with closing(s.Store(tmp_path)) as store:
+        job = s.Job(name, "20260106", {"trade_date": "20260106"})
+        store.record(job, "rate", pages=101)
+        checked = datetime.fromisoformat(s.latest(store.db)[job.id][1])
+        specs = {api: s.SPECS[api] for api in (name, "kpl_concept")}
+        queue = s.candidates(store.db, checked, ["20260106"], CLOCK.date(), specs)
+        assert [r.job.name for r in queue] == ["kpl_concept"]
+        assert not store.published(job)
+        assert s.eligible(("rate", checked.isoformat()), job.day, "daily_date",
+                          checked + timedelta(minutes=31))
+
+
+def test_theme_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypatch):
+    with closing(s.Store(tmp_path)) as store:
+        bound = s.ProgressGuard(Mock(), tmp_path, tmp_path, 1500)
+        bound.progress = {}
+        job = s.Job("dc_concept_cons", "20260106", {"trade_date": "20260106"})
+        assert s.request_guard(bound, store.db, job, None) is bound
+        store.record(job, "deferred", pages=124)
+        assert s.request_guard(bound, store.db, job, 1500) is bound
+        other = s.Job("dc_concept", job.day, job.params)
+        assert s.request_guard(bound, store.db, other, None) is bound
+        monkeypatch.setattr(s.time, "monotonic", lambda: 1000)
+        guard = s.request_guard(bound, store.db, job, None)
+        assert guard.until == 6400 and bound.until == 1500
+        assert guard.client is bound.client and guard.progress is bound.progress
+        (tmp_path / "supplement.pause").touch()
+        with pytest.raises(s.RelayError, match="deferred"):
+            guard.page_checkpoint(101, 10100)
+        monkeypatch.setattr(s.time, "monotonic", lambda: 6401)
+        with pytest.raises(s.RelayError, match="deferred"):
+            guard.check()
+        assert not store.published(job)

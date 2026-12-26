@@ -95,7 +95,7 @@ def eligible(previous, day, kind, clock):
         return True
     state, checked = previous
     elapsed = (clock - datetime.fromisoformat(checked)).total_seconds()
-    if state == "deferred":
+    if state in ("deferred", "rate"):
         return elapsed >= 1800
     if state in STOP or state == "transient":
         return True
@@ -313,11 +313,28 @@ class ProgressGuard(Guard):
         save_json(self.control / "supplement.json", self.progress)
 
 
+def request_guard(bound, db, job, seconds):
+    # At 5 calls/minute the 25-minute rotation cannot finish a large theme
+    # snapshot. Grant only this request enough time for the existing 400-page
+    # ceiling. Explicit CLI deadlines and all per-page safeguards still apply.
+    if seconds is not None or job.name != "dc_concept_cons":
+        return bound
+    large = db.execute(
+        "SELECT 1 FROM latest WHERE api=? AND pages>=100 "
+        "AND state IN ('deferred','rate','ok') LIMIT 1", (job.name,)
+    ).fetchone()
+    if not large:
+        return bound
+    extended = ProgressGuard(bound.client, bound.root, bound.control, time.monotonic() + 90 * 60)
+    extended.progress = bound.progress
+    return extended
+
+
 def run(store, client, control, summary, seconds):
     meta = catalog()
     if set(SPECS) != set(meta) - set(default_names(meta)) - {"etf_mins"}:
         raise ValueError("supplement catalog differs")
-    deadline = time.monotonic() + seconds
+    deadline = time.monotonic() + (25 * 60 if seconds is None else seconds)
     clock = datetime.now(CST)
     cutoff = clock.date() - DAY * int((clock.hour, clock.minute) < (21, 30))
     bound = ProgressGuard(client, store.root, control, deadline)
@@ -376,13 +393,14 @@ def run(store, client, control, summary, seconds):
             summary.update(at=now(), active=list(job.id), pages_seen=0, staged_rows=0)
             save_json(control / "supplement.json", summary)
             try:
-                fields, buckets, pages = collect(bound, req, meta[job.name])
+                guard = request_guard(bound, store.db, job, seconds)
+                fields, buckets, pages = collect(guard, req, meta[job.name])
                 state = publish(store, req, fields, buckets, pages)
                 summary["accepted_rows"] += sum(map(len, buckets.values()))
                 summary["accepted_partitions"] += len(buckets)
             except RelayError as exc:
                 state = exc.kind
-                if state == "deferred" and summary.get("pages_seen", 0) > 0:
+                if state in ("deferred", "rate") and summary.get("pages_seen", 0) > 0:
                     # A large uncommitted response must not monopolize the
                     # beginning of every new run. Re-read later from page one.
                     store.record(job, state, pages=summary["pages_seen"])
@@ -399,7 +417,8 @@ def run(store, client, control, summary, seconds):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--max-minutes", type=int, default=25, choices=range(1, 61))
+    parser.add_argument("--max-minutes", type=int, choices=range(1, 61),
+                        help="Hard deadline in minutes (default: 25, large theme requests up to 90 extra)")
     parser.add_argument("--list", action="store_true", help="show plans without network or writes")
     args = parser.parse_args()
     if args.list:
@@ -423,7 +442,8 @@ def main():
                 credentials(control.parent / "relay.url"), credentials(control.parent / "relay.token"),
                 control, supplement=True, rpm=SUPPLEMENT_RPM, daily_cap=SUPPLEMENT_CAP,
             )) as client:
-                summary["state"] = run(store, client, control, summary, args.max_minutes * 60)
+                summary["state"] = run(store, client, control, summary,
+                                       args.max_minutes * 60 if args.max_minutes else None)
         except RelayError as exc:
             summary["state"] = exc.kind
         except Exception as exc:
