@@ -15,6 +15,7 @@ from typing import Iterable, Mapping, Optional, Sequence, Union
 import duckdb
 import pandas as pd
 
+from core import fifteen_history as history
 from config.settings import FIFTEEN_MIN_DB_PATH
 from core.minute_control import connect_minute_writer, ensure_minute_control, record_minute_update, touch_minute_update
 
@@ -235,6 +236,7 @@ def write_fifteen_min_batch(
         code = str(frame["ts_code"].iloc[0])
         actual_start = int(frame["trade_date"].min())
         actual_end = int(frame["trade_date"].max())
+        history.check_write(database, min(start, actual_start))
         host = item.get("source_host")
         hosts[code] = host
         sync_rows.append({
@@ -310,6 +312,13 @@ def write_fifteen_min_batch(
                 f"WHERE ts_code IN ({placeholders}) GROUP BY ts_code",
                 symbols,
             ).fetchall())
+            if history.config(database):
+                archived = conn.execute(
+                    "SELECT ts_code, row_count FROM fifteen_min_archived_rows "
+                    f"WHERE ts_code IN ({placeholders})", symbols,
+                ).fetchall()
+                for code, count in archived:
+                    totals[code] += count
             sync_frame = pd.DataFrame(sync_rows)
             sync_frame["row_count"] = sync_frame["ts_code"].map(totals).astype("int64")
             sync_frame["updated_at"] = now
@@ -415,6 +424,7 @@ def repair_fifteen_min_adj_factors(
     frame = frame.drop_duplicates(["ts_code", "trade_date"])
     result["valid_factor_keys"] = len(frame)
     database = _database_path(root) if connection is not None else ensure_fifteen_min_schema(root)
+    history.check_write(database, frame.trade_date.min())
     context = nullcontext(connection) if connection is not None else connect_minute_writer(database)
     with context as conn:
         conn.register("repair_fifteen_factors", frame)
@@ -452,6 +462,7 @@ def mark_fifteen_min_sync(
     database = ensure_fifteen_min_schema(root)
     start = int(normalize_trade_date(requested_start))
     end = int(normalize_trade_date(requested_end))
+    history.check_write(database, start)
     # 只有已确认的单日停牌空数据才算覆盖。连接异常或长区间返回空不能推进
     # 断点，否则下一次会从错误的covered_end之后开始，永久漏掉历史数据。
     covered_start = start if status == "empty" else None
@@ -529,7 +540,9 @@ def get_fifteen_min(
         if unknown:
             raise ValueError(f"未知fifteenMin字段: {unknown}")
     selected = list(columns) if columns is not None else STANDARD_COLUMNS
-    with duckdb.connect(str(database), read_only=True) as conn:
+    earliest = (ranges[0][0] if ranges else normalize_trade_date(trade_date) if trade_date is not None
+                else normalize_trade_date(start_date) if start_date is not None else None)
+    with history.reader(database, earliest) as conn:
         bounds = None
         if ranges is None and trade_date is None and (start_date is None or end_date is None):
             bounds = conn.execute(
@@ -565,10 +578,12 @@ def get_fifteen_min(
 
 
 def get_fifteen_min_stats(
-    root: Optional[Union[str, Path]] = None,
+    root: Optional[Union[str, Path]] = None, *, hot_only: bool = False,
 ) -> dict:
-    database = ensure_fifteen_min_schema(root)
-    with duckdb.connect(str(database), read_only=True) as conn:
+    database = _database_path(root)
+    if not database.is_file() and not history.config(database):
+        database = ensure_fifteen_min_schema(root)
+    with history.reader(database, history.CUTOFF if hot_only else None, stats=True) as conn:
         row = conn.execute("""
             SELECT COUNT(*), COUNT(DISTINCT ts_code), COUNT(DISTINCT trade_date),
                    MIN(trade_date), MAX(trade_date)

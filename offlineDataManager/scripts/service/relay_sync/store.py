@@ -9,6 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from .transport import RelayError
 from . import expanded as ex
+from . import archive
 
 CST = ZoneInfo("Asia/Shanghai")
 
@@ -66,11 +67,12 @@ class Store:
 
     def record(self, job, state, n=0, pages=0, payload=None):
         digest = hashlib.sha256(payload).hexdigest() if payload is not None else None
+        packed = zlib.compress(payload, 4) if payload is not None else None
+        external = packed is not None and archive.publish(self.root, job, digest, packed)
         with self.db:
-            if payload is not None:
+            if packed is not None and not external:
                 self.db.execute(
-                    "INSERT OR IGNORE INTO objects VALUES (?,?,?)",
-                    (job.name, digest, zlib.compress(payload, 4)),
+                    "INSERT OR IGNORE INTO objects VALUES (?,?,?)", (job.name, digest, packed)
                 )
             row = self.db.execute(
                 "INSERT INTO events VALUES (NULL,?,?,?,?,?,?,?,?,?)",
@@ -117,19 +119,93 @@ def read(api, day, variant="", *, as_of=None, root=None):
     uri = (Path(root) / "catalog.sqlite3").resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         item = db.execute(
-            """SELECT checked_at,params,payload,digest FROM events
-            JOIN objects USING(api,digest) WHERE api=? AND day=? AND variant=? AND state='ok'
+            """SELECT checked_at,params,digest FROM events
+            WHERE api=? AND day=? AND variant=? AND state='ok'
             AND (? IS NULL OR checked_at<=?) ORDER BY id DESC LIMIT 1""",
             (api, day, variant, as_of, as_of),
         ).fetchone()
-    if not item:
-        raise KeyError((api, day, variant))
-    raw = zlib.decompress(item[2])
-    if hashlib.sha256(raw).hexdigest() != item[3]:
+        if not item:
+            raise KeyError((api, day, variant))
+        raw = zlib.decompress(archive.payload(db, api, item[2]))
+    if hashlib.sha256(raw).hexdigest() != item[2]:
         raise ValueError("corrupt response")
     columns, rows = json.loads(raw)
     frame = pd.DataFrame(rows, columns=columns)
     frame.attrs.update(source="tushare_relay", checked_at=item[0], params=json.loads(item[1]))
+    return frame
+
+
+def read_range(api, start_date, end_date, variant="", *, as_of=None, root=None):
+    """Read all published exact partitions in an inclusive date window.
+
+    The return attrs expose every known partition outcome in the window. A
+    missing cold archive or corrupt payload raises through ``read`` instead of
+    returning a partial frame. Sparse no-event days remain distinguishable from
+    failed or never-published days.
+    """
+    import pandas as pd
+
+    def day_key(value):
+        value = str(value).strip().split(" ", 1)[0].replace("-", "").replace("/", "")
+        if len(value) != 8 or not value.isdigit():
+            raise ValueError(f"invalid relay range date: {value!r}")
+        datetime.strptime(value, "%Y%m%d")
+        return value
+
+    start, end = day_key(start_date), day_key(end_date)
+    if start > end:
+        raise ValueError("start_date cannot be after end_date")
+    if as_of is not None:
+        instant = datetime.fromisoformat(as_of)
+        if instant.tzinfo is None:
+            raise ValueError("as_of needs a UTC offset")
+        as_of = instant.astimezone(CST).isoformat(timespec="microseconds")
+    if root is None:
+        from coreClient._paths import offline_data_dir
+        root = offline_data_dir() / "tushare_relay"
+    uri = (Path(root) / "catalog.sqlite3").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        rows = db.execute(
+            """SELECT day,state,checked_at FROM events
+            WHERE api=? AND variant=? AND day BETWEEN ? AND ?
+            AND (? IS NULL OR checked_at<=?) ORDER BY id DESC""",
+            (api, variant, start, end, as_of, as_of),
+        ).fetchall()
+    latest = {}
+    ever_ok = set()
+    for day, state, checked_at in rows:
+        latest.setdefault(day, (state, checked_at))
+        if state == "ok":
+            ever_ok.add(day)
+    available = sorted(ever_ok)
+    no_event = [day for day, (state, _) in sorted(latest.items())
+                if state == "no_event" and day not in ever_ok]
+    failed = {day: state for day, (state, _) in sorted(latest.items())
+              if state not in ("ok", "no_event")}
+    frames = [read(api, day, variant, as_of=as_of, root=root) for day in available]
+    if frames:
+        frame = pd.concat(frames, ignore_index=True, sort=False)
+        sort = [key for key in ("trade_date", "cal_date", "date", "obs_date", "ann_date",
+                                "trade_time", "ts_code") if key in frame.columns]
+        if sort:
+            frame = frame.sort_values(sort, kind="stable").reset_index(drop=True)
+    else:
+        try:
+            from .plan import catalog
+            columns = list(catalog()[api].get("columns", {}))
+        except (KeyError, ValueError):
+            columns = []
+        frame = pd.DataFrame(columns=columns)
+    frame.attrs.update(
+        source="tushare_relay",
+        requested_range=(start, end),
+        available_days=available,
+        no_event_days=no_event,
+        failed_days=failed,
+        observed_days=sorted(latest),
+        latest_states={day: state for day, (state, _) in sorted(latest.items())},
+        as_of=as_of,
+    )
     return frame
 
 
@@ -520,7 +596,7 @@ def members(store, client, job, meta):
 
 def pending_members(db, day):
     record = db.execute(
-        """SELECT digest,payload FROM events JOIN objects USING(api,digest)
+        """SELECT digest FROM events
         WHERE api='ts_member' AND day=? AND variant='' AND state='quarantine_count'
         AND id>coalesce((SELECT max(id) FROM events WHERE api='ts_member' AND day=?
         AND variant='' AND state='ok'),0) ORDER BY id DESC LIMIT 1""",
@@ -528,7 +604,7 @@ def pending_members(db, day):
     ).fetchone()
     if not record:
         return None
-    raw = zlib.decompress(record[1])
+    raw = zlib.decompress(archive.payload(db, "ts_member", record[0]))
     if hashlib.sha256(raw).hexdigest() != record[0]:
         raise RelayError("corrupt")
     return json.loads(raw)

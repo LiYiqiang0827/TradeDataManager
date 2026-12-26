@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 import unicodedata
 from typing import Any, Iterable, Optional
 
@@ -130,7 +131,7 @@ class StockNameMatcher:
     def from_database(cls, path: Path = DB_PATH_BASIC) -> "StockNameMatcher":
         if not Path(path).exists():
             return cls()
-        conn = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True)
+        conn = history_connect(f"file:{Path(path).resolve()}?mode=ro", uri=True)
         try:
             names = [row[0] for row in conn.execute(
                 "SELECT name FROM tbl_cn_basic WHERE name IS NOT NULL AND trim(name)<>''"
@@ -493,7 +494,7 @@ class NewsEventStore:
         rebuild: bool = False,
     ) -> dict[str, Any]:
         """处理 `[start_date, end_date]` 自然日；无起点时按断点回看一天增量运行。"""
-        raw = sqlite3.connect(f"file:{self.source.resolve()}?mode=ro", uri=True)
+        raw = history_connect(f"file:{self.source.resolve()}?mode=ro", uri=True)
         raw.row_factory = sqlite3.Row
         conn = self._connect()
         matcher = StockNameMatcher.from_database(self.basic)
@@ -808,7 +809,7 @@ class NewsEventStore:
 
 def repair_cctv_news(database: Path = DB_PATH_NEWS) -> dict[str, int]:
     """按日期、标题去重 CCTV，保留正文更完整版本并补稳定 md5。"""
-    conn = sqlite3.connect(str(database))
+    conn = history_connect(str(database))
     conn.row_factory = sqlite3.Row
     try:
         total, invalid = conn.execute(

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 import hashlib, json, math, zlib
 from .plan import dated_jobs
+from .archive import payload
 from .store import CST, Job, check, encode, fetch_partition, validate_fields
 from .transport import RelayError
 from .auction import STOP, TICK, FIRST
@@ -21,10 +22,7 @@ def unpack(digest, payload):
 
 @lru_cache(8)
 def reference(store, source, digest):
-    payload = store.db.execute(
-        "SELECT payload FROM objects WHERE api=? AND digest=?", (source, digest)
-    ).fetchone()
-    fields, rows = unpack(digest, payload[0])
+    fields, rows = unpack(digest, payload(store.db, source, digest))
     code = fields.index("ts_code")
     price = fields.index("price" if source == "stk_auction" else "open")
     volume = fields.index("vol") if source == "stk_auction" else None
@@ -99,17 +97,17 @@ def publish_ticks(store, job, fields, rows, pages, *, replay=False):
 def restore(store):
     # Reuse original responses after a crash, a missing reference or a former duplicate quarantine.
     events = store.db.execute(
-        """SELECT day,variant,params,pages,digest,payload FROM latest
-        JOIN objects USING(api,digest) WHERE api=? AND state IN ('quarantine_duplicate','quarantine_reference','quarantine_terminal','raw_tick')
+        """SELECT day,variant,params,pages,digest FROM latest
+        WHERE api=? AND state IN ('quarantine_duplicate','quarantine_reference','quarantine_terminal','raw_tick')
         AND variant NOT LIKE 'manual-%' LIMIT 200""",
         (TICK,),
     ).fetchall()
     restored = 0
-    for day, code, params, pages, digest, payload in events:
+    for day, code, params, pages, digest in events:
         job = next(dated_jobs(TICK, datetime.strptime(day, "%Y%m%d").date(), [code]))
         if job.params != json.loads(params) or code not in universe(store, day):
             continue
-        fields, rows = unpack(digest, payload)
+        fields, rows = unpack(digest, payload(store.db, TICK, digest))
         validate_fields(job, fields)
         idx = {k: i for i, k in enumerate(fields)}
         for row in rows:

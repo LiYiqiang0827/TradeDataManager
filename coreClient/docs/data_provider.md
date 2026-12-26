@@ -1,6 +1,8 @@
 # data_provider.md — 统一数据访问层
 
-> **当前实现核对日期：2026-10-15。** 代码位于 `~/TradingDataManager/coreClient/data_provider.py`；数据根目录由 `TRADING_DATABASE_ROOT` 选择，默认 `~/TradingDatabase`。当前 provider 数量和完整签名以 `trading-data providers` 及 Python 函数签名为准；README 当前记录 49 个 provider。
+> **查询历史库**　参见[分盘查询和验收](../../docs/history_access.md)。接口根据日期自动读取 My Passport、内盘或两边的合并结果。
+>
+> **当前实现核对日期：2026-12-27。** 代码位于 `~/TradingDataManager/coreClient/data_provider.py`；数据根目录由 `TRADING_DATABASE_ROOT` 选择，默认 `~/TradingDatabase`。当前 provider 数量和完整签名以 `trading-data providers` 及 Python 函数签名为准。
 >
 > `source` 的当前语义：`database_only` 只读数据库且不联网；`database` 先读数据库，查询为空时会尝试在线回退；`online` 直接走在线数据源。`auto` 不是有效值。`get_oneMin`、`get_fifteenMin`、`get_ticks_legacy` 等不暴露 `source` 的接口有各自固定的数据路径。历史研究应显式使用 `database_only`，并另行约束数据的历史可见时间。
 >

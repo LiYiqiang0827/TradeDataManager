@@ -16,7 +16,14 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import sys
 from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from coreClient.history_sqlite import connect as history_connect
+
 
 
 TABLES: dict[str, tuple[str, ...]] = {
@@ -373,7 +380,7 @@ def _load_open_calendar(path: Path) -> tuple[set[date], tuple[date, date] | None
     if not path.is_file():
         return set(), None, {"status": "unavailable", "path": str(path)}
     uri = "file:" + str(path.resolve()).replace("?", "%3F") + "?mode=ro"
-    with sqlite3.connect(uri, uri=True) as conn:
+    with history_connect(uri, uri=True) as conn:
         conn.execute("PRAGMA query_only=ON")
         dates = {
             parsed for (raw,) in conn.execute(
@@ -510,7 +517,7 @@ def run(database_root: Path, output: Path, *, table_keys: set[str] | None = None
             missing.append(str(path))
             continue
         uri = "file:" + str(path.resolve()).replace("?", "%3F") + "?mode=ro"
-        with sqlite3.connect(uri, uri=True, timeout=120) as conn:
+        with history_connect(uri, uri=True, timeout=120) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA busy_timeout=120000")

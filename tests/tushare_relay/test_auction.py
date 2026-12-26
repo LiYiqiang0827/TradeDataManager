@@ -253,3 +253,31 @@ def test_daily_catchup_only_schedules_unpublished_days(store):
     for job in jobs:
         store.save(job, ["ts_code"], [[CODE]], 1)
     assert not bar_queue(store, [DAY, later], CLOCK)[0]
+
+
+def test_relay_range_reports_available_no_event_and_failed_partitions(store):
+    from coreClient.tushare_relay import get_relay_range
+
+    old, new = "20251231", "20260102"
+    store.save(Job("stk_auction", old, {"trade_date": old}),
+               ["trade_date", "ts_code", "price"], [[old, CODE, 10.0]], 1)
+    store.record(Job("stk_auction", "20260101", {"trade_date": "20260101"}), "no_event")
+    frame = get_relay_range("stk_auction", old, new, root=store.root)
+    assert frame.trade_date.tolist() == [old]
+    assert frame.attrs["available_days"] == [old]
+    assert frame.attrs["no_event_days"] == ["20260101"]
+    assert frame.attrs["failed_days"] == {}
+
+    store.save(Job("stk_auction", new, {"trade_date": new}),
+               ["trade_date", "ts_code", "price"], [[new, CODE, 11.0]], 1)
+    successful_at = store.db.execute(
+        "SELECT checked_at FROM events WHERE api='stk_auction' AND day=? AND state='ok' ORDER BY id DESC LIMIT 1",
+        (new,),
+    ).fetchone()[0]
+    store.record(Job("stk_auction", new, {"trade_date": new}), "transient")
+    frame = get_relay_range("stk_auction", old, new, root=store.root)
+    assert frame.trade_date.tolist() == [old, new]
+    assert frame.attrs["failed_days"] == {new: "transient"}
+    before_retry = get_relay_range("stk_auction", old, new, as_of=successful_at, root=store.root)
+    assert before_retry.trade_date.tolist() == [old, new]
+    assert before_retry.attrs["failed_days"] == {}

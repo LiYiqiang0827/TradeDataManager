@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 from tempfile import NamedTemporaryFile
 
 from .plan import default_names
@@ -19,7 +20,7 @@ DAILY_CAP = 1500
 
 
 def read_db(path):
-    return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10))
+    return closing(history_connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10))
 
 
 def is_running(control, filename="worker.lock"):
@@ -214,6 +215,7 @@ def auction_progress(control):
 def markets(db, control):
     """Report exchange counts for published partitions. Reuse unchanged digests."""
     from .auction_ticks import unpack
+    from .archive import payload
 
     target = control / "auction_markets.csv"
     cache = {}
@@ -229,10 +231,7 @@ def markets(db, control):
     ):
         key = (api, day, digest)
         if key not in cache:
-            payload = db.execute(
-                "SELECT payload FROM objects WHERE api=? AND digest=?", (api, digest)
-            ).fetchone()
-            fields, records = unpack(digest, payload[0])
+            fields, records = unpack(digest, payload(db, api, digest))
             index = fields.index("ts_code")
             counts = Counter(str(r[index]).split(".")[-1] for r in records)
             cache[key] = [*key, counts["SH"], counts["SZ"], counts["BJ"], len(records)]

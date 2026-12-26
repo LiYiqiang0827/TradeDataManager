@@ -9,6 +9,7 @@ from pathlib import Path
 from decimal import Decimal, InvalidOperation
 from contextlib import closing
 from coreClient._paths import database_root
+from coreClient.history_sqlite import connect as history_connect
 
 def is_closed_limit_up(row):
     """Use unadjusted daily close and the exchange limit price for board counts."""
@@ -92,7 +93,7 @@ class LadderCalculator:
         """Dates are driven by the available limit-up market snapshots, not graph attribution."""
         dates = set()
         complete = True
-        with closing(sqlite3.connect(f'file:{self.kpl_db}?mode=ro', uri=True, timeout=3)) as c:
+        with closing(history_connect(f'file:{self.kpl_db}?mode=ro', uri=True, timeout=3)) as c:
             tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
             if 'tbl_cn_kpl_list' in tables:
                 dates.update((str(r[0]) for r in c.execute("SELECT DISTINCT trade_date FROM tbl_cn_kpl_list WHERE tag='涨停' AND trade_date IS NOT NULL")))
@@ -103,7 +104,7 @@ class LadderCalculator:
         dates = {day for day in dates if re.fullmatch('\\d{8}', day)}
         if self.basic_db.exists():
             try:
-                with closing(sqlite3.connect(f'file:{self.basic_db}?mode=ro', uri=True, timeout=3)) as c:
+                with closing(history_connect(f'file:{self.basic_db}?mode=ro', uri=True, timeout=3)) as c:
                     tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
                     calendar_table = 'tbl_cn_stk_limit' if 'tbl_cn_stk_limit' in tables else 'tbl_cn_day' if 'tbl_cn_day' in tables else None
                     if calendar_table:
@@ -126,7 +127,7 @@ class LadderCalculator:
             dates = sorted(set(dates) | {live['date']})[-sessions:]
         if not dates:
             return {'date': end_date, 'dates': [], 'nodes': [], 'links': [], 'themes': [], 'sealedStocks': [], 'contextStocks': []}
-        with closing(sqlite3.connect(f'file:{self.basic_db}?mode=ro', uri=True, timeout=4)) as c:
+        with closing(history_connect(f'file:{self.basic_db}?mode=ro', uri=True, timeout=4)) as c:
             calendar_days = [row[0] for row in c.execute("SELECT cal_date FROM tbl_cn_tradecal WHERE exchange='SSE' AND is_open=1 AND cal_date<=? ORDER BY cal_date", (end_date,))]
         calendar_days = sorted(set(calendar_days) | set(dates))
         day_index = {day: i for i, day in enumerate(calendar_days)}
@@ -135,7 +136,7 @@ class LadderCalculator:
         pool_days = sorted(set(dates) | {calendar_days[day_index[day] - 1] for day in dates if day_index[day] > 0})
         marks = ','.join(('?' for _ in pool_days))
         pools = {day: {} for day in pool_days}
-        with closing(sqlite3.connect(f'file:{self.kpl_db}?mode=ro', uri=True, timeout=4)) as c:
+        with closing(history_connect(f'file:{self.kpl_db}?mode=ro', uri=True, timeout=4)) as c:
             c.row_factory = sqlite3.Row
             for row in c.execute(f'SELECT trade_date,ts_code,name,theme,lu_time,close_price,board_period,pct_chg FROM tbl_cn_kpl_limit_performance WHERE trade_date IN ({marks})', pool_days):
                 item = dict(row)
@@ -156,7 +157,7 @@ class LadderCalculator:
         max_span = max([90] + [int(match.group(1)) for pool in pools.values() for item in pool.values() if (match := re.fullmatch('(\\d+)天(\\d+)板', str(item.get('board_period') or '').strip()))])
         history_start = calendar_days[max(0, first_index - max_span - 1)]
         code_marks = ','.join(('?' for _ in codes))
-        with closing(sqlite3.connect(f'file:{self.basic_db}?mode=ro', uri=True, timeout=4)) as c:
+        with closing(history_connect(f'file:{self.basic_db}?mode=ro', uri=True, timeout=4)) as c:
             c.row_factory = sqlite3.Row
             history = list(c.execute(f'SELECT d.trade_date,d.ts_code,d.close,d.pct_chg,l.up_limit,d.open AS daily_open,d.high AS daily_high,d.low AS daily_low,d.close AS daily_close,d.pre_close,l.down_limit FROM tbl_cn_day d LEFT JOIN tbl_cn_stk_limit l ON l.ts_code=d.ts_code AND l.trade_date=d.trade_date WHERE d.trade_date BETWEEN ? AND ? AND d.ts_code IN ({code_marks})', [history_start, end_date, *codes]))
             if live:
@@ -213,7 +214,7 @@ class LadderCalculator:
             limits = {(row[0], row[1]): row[2] for row in c.execute(f'SELECT trade_date,ts_code,up_limit FROM tbl_cn_stk_limit WHERE trade_date IN ({marks})', pool_days)}
         meta = {}
         seal_facts = {}
-        with closing(sqlite3.connect(f'file:{self.kpl_db}?mode=ro', uri=True, timeout=4)) as c:
+        with closing(history_connect(f'file:{self.kpl_db}?mode=ro', uri=True, timeout=4)) as c:
             c.row_factory = sqlite3.Row
             for row in c.execute(f'SELECT trade_date,ts_code,name,theme,lu_time,close_price,board_period,pct_chg FROM tbl_cn_kpl_limit_performance WHERE trade_date BETWEEN ? AND ? AND ts_code IN ({code_marks})', [earliest, end_date, *codes]):
                 item = dict(row)
@@ -318,7 +319,7 @@ class LadderCalculator:
                         outgoing[previous['id']] = edge
                 previous = node
         broken_meta = {}
-        with closing(sqlite3.connect(f'file:{self.kpl_db}?mode=ro', uri=True, timeout=4)) as c:
+        with closing(history_connect(f'file:{self.kpl_db}?mode=ro', uri=True, timeout=4)) as c:
             for day, code, name, time, theme, description in c.execute(f"SELECT trade_date,ts_code,name,lu_time,theme,lu_desc FROM tbl_cn_kpl_list WHERE trade_date BETWEEN ? AND ? AND ts_code IN ({code_marks}) AND tag='炸板'", [history_start, end_date, *codes]):
                 broken_meta[day, code] = {'name': name, 'time': clock(time), 'theme': re.split('[、,，;；]', str(description or theme or ''))[0].strip() or '暂无题材'}
         raw_by_code = {code: [] for code in codes}
@@ -450,7 +451,7 @@ class LadderCalculator:
     def broken_for_day(self, date):
         include_details = False
         details = {'stocks': {}}
-        with closing(sqlite3.connect(f'file:{self.basic_db}?mode=ro', uri=True, timeout=3)) as connection:
+        with closing(history_connect(f'file:{self.basic_db}?mode=ro', uri=True, timeout=3)) as connection:
             connection.row_factory = sqlite3.Row
             failures = []
             for row in connection.execute('SELECT d.ts_code,d.pct_chg FROM tbl_cn_day d\n            JOIN tbl_cn_stk_limit l ON l.ts_code=d.ts_code AND l.trade_date=d.trade_date\n            WHERE d.trade_date=? AND l.up_limit>0 AND d.high>=l.up_limit-0.005 AND d.close<l.up_limit-0.005', (date,)):
@@ -469,7 +470,7 @@ class LadderCalculator:
                 value = value.zfill(6)
                 return f'{value[:2]}:{value[2:4]}:{value[4:]}'
             return value
-        with closing(sqlite3.connect(f'file:{self.kpl_db}?mode=ro', uri=True, timeout=3)) as connection:
+        with closing(history_connect(f'file:{self.kpl_db}?mode=ro', uri=True, timeout=3)) as connection:
             for code, name, time, theme, description in connection.execute("SELECT ts_code,name,lu_time,theme,lu_desc FROM tbl_cn_kpl_list WHERE trade_date=? AND tag IN ('涨停','炸板')", (date,)):
                 raw = str(description or theme or '').strip()
                 market[code] = {'name': name or names.get(code) or code[:6], 'time': clock(time), 'theme': re.split('[、,，;；]', raw)[0].strip() or '暂无题材', 'marketReason': ''}

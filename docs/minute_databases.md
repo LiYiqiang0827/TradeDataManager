@@ -44,3 +44,7 @@ SELECT api,state,count(*) AS windows,sum(n) AS bars,sum(days) AS symbol_days
 FROM jobs GROUP BY api,state;
 SELECT api,kind,count(*) FROM gaps GROUP BY api,kind;
 ```
+
+### 回填并发
+
+默认以 12 个线程并发下载，线程各自复用 HTTP 连接。空闲线程独立取任务，跨页排除已在途的窗口。协调线程统一写库、回读并提交目录，避免并发写锁。出现限流或达到预算时停止派发并处理在途结果。可在分钟任务环境中用 `TDM_MINUTE_WORKERS` 调整线程数（1 到 24），不改变共享的频率及额度上限。进度中的 `workers` 为线程池上限。比较持续吞吐请用相同时间段的已发布窗口数和已入库行数，单次空返回不能视为补全。

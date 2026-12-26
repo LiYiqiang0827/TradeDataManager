@@ -37,6 +37,7 @@ import argparse
 import logging
 import os
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 import sys
 import time
 from datetime import datetime
@@ -65,14 +66,14 @@ def _add_previous_two_sessions(redis_client: OnlineRedis, watchlist: list[str], 
     kpl = root / 'offline' / 'db_cn_kpl.db'
     day = (now or datetime.now()).strftime('%Y%m%d')
     try:
-        with closing(sqlite3.connect(f'file:{basic}?mode=ro', uri=True, timeout=2)) as c:
+        with closing(history_connect(f'file:{basic}?mode=ro', uri=True, timeout=2)) as c:
             dates = [r[0] for r in c.execute(
                 "SELECT cal_date FROM tbl_cn_tradecal WHERE exchange='SSE' AND is_open=1 AND cal_date<? ORDER BY cal_date DESC LIMIT 2", (day,))]
         if not dates:
             logging.getLogger('auction_loop').warning('前两交易日涨停名单未扩展：交易日历不可用')
             return watchlist
         found: set[str] = set()
-        with closing(sqlite3.connect(f'file:{kpl}?mode=ro', uri=True, timeout=3)) as c:
+        with closing(history_connect(f'file:{kpl}?mode=ro', uri=True, timeout=3)) as c:
             for trade_day in dates:
                 rows = c.execute("SELECT DISTINCT ts_code FROM tbl_cn_kpl_list WHERE trade_date=? AND tag='涨停'", (trade_day,)).fetchall()
                 if not rows:

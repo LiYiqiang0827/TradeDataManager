@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -187,7 +188,7 @@ def _connect_kpl() -> sqlite3.Connection:
             f"kpl.db not found: {DB_KPL}\n"
             "确认 offlineDataManager/data/db_cn_kpl.db 是否存在"
         )
-    conn = sqlite3.connect(str(DB_KPL), timeout=10)
+    conn = history_connect(str(DB_KPL), timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -319,7 +320,7 @@ def fetch_kpl_ctrl_max_dates() -> dict[str, str | None]:
     db_basic = OFFLINE_DB_DIR / "db_cn_basic.db"
     if db_basic.exists():
         try:
-            with sqlite3.connect(str(db_basic), timeout=5) as conn:
+            with history_connect(str(db_basic), timeout=5) as conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
                     "SELECT key, max_date FROM tbl_basic_ctrl WHERE key IN (?, ?)",

@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from coreClient._paths import database_root
+from coreClient.history_sqlite import connect as history_connect
 
 SCRIPTS = ROOT / "offlineDataManager" / "scripts"
 if str(SCRIPTS) not in sys.path:
@@ -186,7 +187,7 @@ def run(start: str, end: str, output: Path) -> dict:
     }
     _write_json(output, state)
     uri = "file:" + str(db_path).replace("?", "%3F") + "?mode=ro"
-    with sqlite3.connect(uri, uri=True) as conn:
+    with history_connect(uri, uri=True) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")

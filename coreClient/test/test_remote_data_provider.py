@@ -384,3 +384,15 @@ def test_legacy_audit_status_allowlist_survives_arrow_roundtrip(
     semantics = metadata["dataset_semantics"]
     assert semantics["historical_integrity_status"] == expected_status
     assert "untrusted_extra" not in semantics
+
+
+def test_all_remote_providers_use_explicit_arguments_and_fixed_storage():
+    import inspect
+    from coreClient import data_provider
+
+    for name, params in remote.PROVIDER_PARAMS.items():
+        signature = inspect.signature(getattr(data_provider, name)).parameters
+        assert params <= set(signature)
+        assert not params.intersection({"source", "root", "data_root", "db_path", "conn", "sql", "path"})
+        assert ("source" in signature) == (name in remote.SOURCE_PROVIDERS)
+    assert {"get_news", "get_major_news", "get_kpl_list", "get_daily_basic"} <= set(remote.SOURCE_PROVIDERS)

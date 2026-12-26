@@ -98,3 +98,80 @@ def test_short_and_missing_trade_days(tmp_path, monkeypatch):
         assert db.execute("select lo,hi from jobs where state='pending'").fetchall() == [
             ("20260106", "20260106")
         ]
+
+
+def test_range_crosses_new_year_storage_tiers_and_fails_closed(tmp_path, monkeypatch):
+    from coreClient.tushare_relay import get_relay_range
+
+    monkeypatch.setattr(m, "GIB", 1)
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    monkeypatch.setattr(m, "cold_root", lambda control: cold)
+    code = "000001.SZ"
+    days = ["20251231", "20260102"]
+    with closing(m.catalog(tmp_path)) as db:
+        m.plan(db, days, {m.STOCK: {code: ("19900101", "99991231")}})
+        jobs = db.execute("SELECT id,api,code,lo,hi FROM jobs ORDER BY lo").fetchall()
+        for job in jobs:
+            day = job[3]
+            row = [code, m.stamp(day) + " 09:31:00", 1.0, 1.0, 1.0, 1.0, 100, 100.0]
+            m.publish(db, tmp_path, tmp_path, job, (m.COLUMNS, [row], False), {day})
+        frame = get_relay_range("stk_mins", "2025-12-31", "2026-01-02", code,
+                                root=tmp_path, control=tmp_path)
+        assert frame.trade_time.tolist() == ["2025-12-31 09:31:00", "2026-01-02 09:31:00"]
+        assert frame.attrs["published_blocks"] == [("20251231", "20251231"), ("20260102", "20260102")]
+        assert len(list(cold.glob("stk_mins-*.sqlite3"))) == 1
+        assert len(list(tmp_path.glob("stk_mins-*.sqlite3"))) == 1
+
+    def missing_archive(_control):
+        raise tr.RelayError("archive_offline")
+    monkeypatch.setattr(m, "cold_root", missing_archive)
+    with pytest.raises(tr.RelayError, match="archive_offline"):
+        get_relay_range("stk_mins", "2025-12-31", "2026-01-02", code,
+                        root=tmp_path, control=tmp_path)
+
+
+def test_rolling_pool_publishes_while_first_request_waits(tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("TDM_MINUTE_WORKERS", "2")
+    monkeypatch.setattr(m, "outside_daily", lambda now: True)
+    monkeypatch.setattr(m, "is_running", lambda path: False)
+    monkeypatch.setattr(m, "path_for", lambda *args: tmp_path)
+    monkeypatch.setattr(m, "GIB", 1)
+    # Exercise a page boundary while the first job is still in flight.
+    upcoming = m.upcoming
+    monkeypatch.setattr(m, "upcoming", lambda *args: upcoming(*args)[:2])
+    third = threading.Event()
+    seen = []
+    main = threading.get_ident()
+
+    class FakeClient:
+        def fetch(self, api, params, rpm):
+            code = params["ts_code"]
+            if code == "0":
+                assert third.wait(3)
+            if code == "2":
+                third.set()
+            return code
+
+        def close(self):
+            pass
+
+    def publish(db, root, control, job, page, valid):
+        assert threading.get_ident() == main
+        assert page == job[2]
+        seen.append(page)
+        db.execute("UPDATE jobs SET state='ok' WHERE id=?", (job[0],))
+        return 1, 1, 0, 1
+
+    monkeypatch.setattr(m, "make_client", lambda path: FakeClient())
+    monkeypatch.setattr(m, "publish", publish)
+    report = {"outcomes": {}}
+    with closing(m.catalog(tmp_path)) as db:
+        for i in range(6):
+            db.execute("INSERT INTO jobs(api,code,lo,hi,priority) VALUES(?,?,'20260105','20260105',?)",
+                       (m.STOCK, str(i), i))
+        assert m.worker(tmp_path, tmp_path, db, [], report, lambda: None) == "idle"
+    assert sorted(seen) == list("012345") and seen[0] == "1"
+    assert report["workers"] == 2 and report["outcomes"] == {"ok": 6}

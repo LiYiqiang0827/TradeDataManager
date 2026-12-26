@@ -1,6 +1,7 @@
 """Post-close fallback. No paid requests, no TDX sync claims, no partial symbol sets."""
 
 import json, os, sqlite3, fcntl, datetime, hashlib
+from coreClient.history_sqlite import connect as history_connect
 from pathlib import Path
 import duckdb, pandas as pd
 from core import one_min_years as years
@@ -17,7 +18,7 @@ from loguru import logger
 
 
 def daily(day):
-    with sqlite3.connect(f"file:{root}/db_cn_basic.db?mode=ro", uri=True) as db:
+    with history_connect(f"file:{root}/db_cn_basic.db?mode=ro", uri=True) as db:
         ref = pd.read_sql(
             """select d.ts_code,b.name,d.open,d.high,d.low,d.close,d.pre_close,d.vol*100 shares,
               d.amount*1000 turnover,a.adj_factor from tbl_cn_day d
@@ -452,7 +453,7 @@ def backup(end, period):
                 ).fetchone()[0]
             )
         start = min(latest, fifteen) if period == 15 else latest
-        with sqlite3.connect(f"file:{root}/db_cn_basic.db?mode=ro", uri=True) as db:
+        with history_connect(f"file:{root}/db_cn_basic.db?mode=ro", uri=True) as db:
             dates = [
                 str(x[0])
                 for x in db.execute(

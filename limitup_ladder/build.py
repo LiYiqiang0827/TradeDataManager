@@ -13,8 +13,9 @@ from pathlib import Path
 
 from coreClient.limitup_ladder import LimitupLadderStore, SCHEMA_VERSION, ladder_database_path
 from limitup_ladder.calculator import LadderCalculator
+from coreClient.history_sqlite import connect as history_connect
 
-ALGORITHM_VERSION = 'deployed-paths-v1'
+ALGORITHM_VERSION = 'deployed-paths-history-v2'
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS trade_dates(day TEXT PRIMARY KEY,previous_day TEXT,ordinal INTEGER,
@@ -50,13 +51,31 @@ class Builder:
         self.database=Path(database or ladder_database_path())
         self.calculator=LadderCalculator(basic_db,kpl_db)
 
+    @staticmethod
+    def _hot_cutoff(conn):
+        """Read the persisted writable boundary for this derived database."""
+        try:
+            partitioned=conn.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE type='table' "
+                "AND name='tdm_history_partition'"
+            ).fetchone()
+            if not partitioned:return None
+            row=conn.execute(
+                "SELECT cutoff FROM main.tdm_history_partition "
+                "WHERE name='trade_dates' LIMIT 1"
+            ).fetchone()
+            if row and row[0]:return str(row[0]).replace('-','')
+            return None
+        except sqlite3.Error:
+            return None
+
     def fingerprints(self,dates,old,audit=False,explicit_start=None):
         """All historical KPL changes are detected; raw daily facts audit recent seven sessions.
 
         Explicit historical ingestion passes --start-date; --audit verifies all raw days.
         """
         hashes={day:hashlib.sha256() for day in dates}
-        with closing(sqlite3.connect(self.calculator.kpl_db)) as c:
+        with closing(history_connect(self.calculator.kpl_db)) as c:
             for table,cols,condition in [
                 ('tbl_cn_kpl_limit_performance','trade_date,ts_code,name,theme,lu_time,close_price,board_period,pct_chg',''),
                 ('tbl_cn_kpl_list','trade_date,ts_code,name,tag,lu_time,last_time,theme,lu_desc,pct_chg',"WHERE tag IN ('涨停','炸板')"),
@@ -67,7 +86,7 @@ class Builder:
         recent=set(dates[-7:])
         selected=[day for day in dates if audit or day in recent or day not in old or (explicit_start and day>=explicit_start)]
         raw={day:old[day]['raw_hash'] for day in dates if day in old}
-        with closing(sqlite3.connect(self.calculator.basic_db)) as c:
+        with closing(history_connect(self.calculator.basic_db)) as c:
             for day in selected:
                 h=hashlib.sha256()
                 for table,query in [
@@ -82,7 +101,7 @@ class Builder:
 
     def ready(self,day):
         """Same coverage gate as the active dashboard; never publish half of a trading day."""
-        with closing(sqlite3.connect(self.calculator.kpl_db)) as k, closing(sqlite3.connect(self.calculator.basic_db)) as b:
+        with closing(history_connect(self.calculator.kpl_db)) as k, closing(history_connect(self.calculator.basic_db)) as b:
             expected=set()
             for table,condition in [('tbl_cn_kpl_limit_performance',''),('tbl_cn_kpl_list'," AND tag='涨停'"),('tbl_cn_limit_list'," AND \"limit\"='U'")]:
                 expected.update(r[0] for r in k.execute(f'SELECT ts_code FROM {table} WHERE trade_date=?'+condition,(day,)))
@@ -103,9 +122,9 @@ class Builder:
         clause='DO UPDATE SET day=excluded.day,code=excluded.code,kind=excluded.kind,original_theme=excluded.original_theme,board=excluded.board,payload=excluded.payload' if replace else 'DO NOTHING'
         c.execute('INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) '+clause,values)
 
-    def rebuild_followups_and_themes(self,c,calendar,changed_from):
+    def rebuild_followups_and_themes(self,c,calendar,changed_from,hot_cutoff=None):
         # Follow-ups are materialized from trading sessions, including full-day halts.
-        with closing(sqlite3.connect(self.calculator.basic_db)) as b:
+        with closing(history_connect(self.calculator.basic_db)) as b:
             halted=defaultdict(set)
             for day,code in b.execute("SELECT trade_date,ts_code FROM tbl_cn_suspend WHERE suspend_type='S' AND coalesce(suspend_timing,'')=''"):halted[code].add(day)
             index={d:i for i,d in enumerate(calendar)}
@@ -124,9 +143,15 @@ class Builder:
                 j=i+1
                 while j<len(calendar) and calendar[j] in halted[r['code']]:j+=1
                 active=calendar[j] if j<len(calendar) else None
+                if hot_cutoff and r['day']<hot_cutoff and (not next_session or next_session<hot_cutoff):continue
                 price=b.execute('SELECT pct_chg FROM tbl_cn_day WHERE ts_code=? AND trade_date=?',(r['code'],active)).fetchone() if active else None
-                follow.append((r['id'],next_session,active,price[0] if price else None))
-        c.execute('DELETE FROM followups WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id=followups.source_id)')
+                if not hot_cutoff or r['day']>=hot_cutoff or (next_session and next_session>=hot_cutoff):
+                    follow.append((r['id'],next_session,active,price[0] if price else None))
+        if hot_cutoff:
+            c.execute('''DELETE FROM followups WHERE substr(source_id,1,8)>=? AND NOT EXISTS
+                (SELECT 1 FROM nodes n WHERE n.id=followups.source_id)''',(hot_cutoff,))
+        else:
+            c.execute('DELETE FROM followups WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id=followups.source_id)')
         c.executemany('INSERT OR REPLACE INTO followups VALUES (?,?,?,?)',follow)
         incoming={r['target_id']:r['source_id'] for r in c.execute("SELECT source_id,target_id FROM edges WHERE status='promoted' ORDER BY target_day,source_id")}
         chains={};peaks={};history=[];node_chains=[]
@@ -136,10 +161,19 @@ class Builder:
             if peak is None or r['board']>=peak['board']:
                 peaks[chain]=r;history.append((chain,r['day'],r['id'],r['board'],r['original_theme']))
             node_chains.append((chain,r['id']))
-        old_chains=sorted({r['chain_id'] for r in records if r['chain_id']}|set(chains.values()))
+        if hot_cutoff:
+            history=[row for row in history if row[1]>=hot_cutoff]
+            record_days={r['id']:r['day'] for r in records}
+            node_chains=[item for item in node_chains if record_days.get(item[1],'')>=hot_cutoff]
+            old_chains=sorted({r['chain_id'] for r in records if r['chain_id'] and r['day']>=hot_cutoff}|{row[0] for row in history})
+        else:
+            old_chains=sorted({r['chain_id'] for r in records if r['chain_id']}|set(chains.values()))
         for offset in range(0,len(old_chains),400):
             chunk=old_chains[offset:offset+400];q=','.join('?' for _ in chunk)
-            c.execute(f'DELETE FROM theme_history WHERE chain_id IN ({q})',chunk)
+            if hot_cutoff:
+                c.execute(f'DELETE FROM theme_history WHERE chain_id IN ({q}) AND effective_date>=?',(*chunk,hot_cutoff))
+            else:
+                c.execute(f'DELETE FROM theme_history WHERE chain_id IN ({q})',chunk)
         c.executemany('INSERT OR REPLACE INTO theme_history VALUES (?,?,?,?,?)',history)
         c.executemany('UPDATE nodes SET chain_id=? WHERE id=?',node_chains)
 
@@ -150,7 +184,7 @@ class Builder:
             except BlockingIOError:
                 print(encode({'status':'waiting_for_publisher','database':str(self.database)}),flush=True)
                 fcntl.flock(lock,fcntl.LOCK_EX)
-            with closing(sqlite3.connect(self.database,timeout=30)) as c:
+            with closing(history_connect(self.database,timeout=30)) as c:
                 c.row_factory=sqlite3.Row;c.execute('PRAGMA journal_mode=WAL');c.execute('PRAGMA synchronous=NORMAL');c.executescript(SCHEMA)
                 old_meta={r[0]:json.loads(r[1]) for r in c.execute('SELECT key,value FROM metadata')}
                 if old_meta.get('schema_version',SCHEMA_VERSION)!=SCHEMA_VERSION:raise RuntimeError('Unsupported ladder schema; use a separate rebuild path')
@@ -159,15 +193,17 @@ class Builder:
                 dates=[d for d in self.calculator.market_data_dates() if not effective_end or d<=effective_end]
                 if not dates:return {'status':'no_source_data'}
                 old={r['day']:dict(r) for r in c.execute('SELECT * FROM trade_dates')}
+                hot_cutoff=self._hot_cutoff(c)
                 fingerprints=self.fingerprints(dates,old,audit,start_date)
                 dirty=[d for d in dates if d not in old or fingerprints[d]!=(old[d]['kpl_hash'],old[d]['raw_hash']) or (force and (not start_date or d>=start_date))]
                 if old_meta.get('algorithm_version')!=ALGORITHM_VERSION:dirty=dates
+                if hot_cutoff:dirty=[day for day in dirty if day>=hot_cutoff]
                 if not dirty:return {'status':'unchanged','days':len(dates),'revision':old_meta.get('revision'),'seconds':round(time.perf_counter()-began,3)}
                 earliest=min(dirty)
                 # Any correction can alter later board totals, classification and resumed chains.
                 # Rebuild the suffix, instead of arbitrarily assuming a fixed propagation horizon.
                 rebuild=[d for d in dates if d>=earliest]
-                with closing(sqlite3.connect(self.calculator.basic_db)) as b:
+                with closing(history_connect(self.calculator.basic_db)) as b:
                     calendar=[r[0] for r in b.execute("SELECT cal_date FROM tbl_cn_tradecal WHERE exchange='SSE' AND is_open=1 ORDER BY cal_date")]
                 cal_index={d:i for i,d in enumerate(calendar)}
                 now=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat()
@@ -188,8 +224,10 @@ class Builder:
                         broken=self.calculator.broken_for_day(day)['brokenStocks']
                         c.execute('DELETE FROM nodes WHERE day=?',(day,));c.execute('DELETE FROM edges WHERE target_day=?',(day,))
                         for item in payload['sealedStocks']:self.insert_node(c,item,'sealed',True)
-                        for item in payload['contextStocks']+payload['relimitContextStocks']:self.insert_node(c,item,'sealed')
-                        for item in payload['relimitBrokenStocks']:self.insert_node(c,item,'relimit_broken')
+                        for item in payload['contextStocks']+payload['relimitContextStocks']:
+                            if not hot_cutoff or item.get('date','')>=hot_cutoff:self.insert_node(c,item,'sealed')
+                        for item in payload['relimitBrokenStocks']:
+                            if not hot_cutoff or item['date']>=hot_cutoff:self.insert_node(c,item,'relimit_broken')
                         for item in payload['unpromotedStocks']:self.insert_node(c,item,'unpromoted',True)
                         for item in broken:self.insert_node(c,item,'broken',True)
                         for edge in payload['links']+payload['relimitLinks']:
@@ -204,7 +242,7 @@ class Builder:
                     # Publish only if relevant source facts still match the captured generation.
                     verified=self.fingerprints(dates,old,audit,start_date)
                     if verified!=fingerprints:raise RuntimeError('Source facts changed during build; previous generation retained; retry after upstream commit')
-                    self.rebuild_followups_and_themes(c,calendar,earliest)
+                    self.rebuild_followups_and_themes(c,calendar,earliest,hot_cutoff)
                     content=[tuple(r) for r in c.execute('SELECT day,kpl_hash,raw_hash,ready FROM trade_dates ORDER BY day')]
                     revision=hashlib.sha256((ALGORITHM_VERSION+encode(content)).encode()).hexdigest()[:20]
                     m={'schema_version':SCHEMA_VERSION,'algorithm_version':ALGORITHM_VERSION,'revision':revision,'source_snapshot_at':now,'updated_at':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),'latest_date':c.execute('SELECT MAX(day) FROM trade_dates WHERE ready=1').fetchone()[0],'day_count':c.execute('SELECT COUNT(*) FROM trade_dates WHERE ready=1').fetchone()[0],'blocked_days':blocked}

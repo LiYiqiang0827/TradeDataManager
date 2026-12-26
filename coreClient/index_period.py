@@ -12,6 +12,7 @@ import json
 import math
 from pathlib import Path
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 
 PERIOD_TABLES = {"weekly": "tbl_cn_index_weekly", "monthly": "tbl_cn_index_monthly"}
 PRICE_FIELDS = ("open", "high", "low", "close")
@@ -115,21 +116,50 @@ class IndexPeriodStore:
 
     def _connect(self, write=False):
         if not self.path.is_file(): raise FileNotFoundError(f"Index database does not exist: {self.path}")
-        conn = sqlite3.connect(self.path.resolve().as_uri()+("?mode=rw" if write else "?mode=ro"),uri=True,timeout=30)
+        conn = history_connect(self.path.resolve().as_uri()+("?mode=rw" if write else "?mode=ro"),uri=True,timeout=30)
         conn.row_factory = sqlite3.Row
         return conn
+
+    @staticmethod
+    def _hot_cutoff(conn):
+        """Return the writable history boundary when main/cold partitions exist."""
+        try:
+            partitioned = conn.execute(
+                "SELECT 1 FROM main.sqlite_master "
+                "WHERE type='table' AND name='tdm_history_partition'"
+            ).fetchone() is not None
+        except sqlite3.Error:
+            return None
+        if not partitioned:
+            return None
+        row = conn.execute(
+            "SELECT cutoff FROM main.tdm_history_partition "
+            "WHERE name='tbl_cn_index_daily' LIMIT 1"
+        ).fetchone()
+        if row and row[0]:
+            return str(row[0]).replace("-", "")
+        config = getattr(conn, "config", None)
+        cutoff = config.get("cutoff") if isinstance(config, dict) else None
+        if cutoff:
+            return str(cutoff).replace("-", "")
+        row = conn.execute(
+            'SELECT MIN(trade_date) FROM main."tbl_cn_index_daily"'
+        ).fetchone()
+        return str(row[0]) if row and row[0] else None
 
     def refresh(self, ts_codes=None):
         """Read one consistent daily snapshot; upsert changed derived periods atomically.
 
-        Scan daily history offline so historical corrections/backfills are reflected as well.
-        Never delete or alter canonical daily observations. Identical periods are not rewritten.
+        Scan daily history offline so historical corrections/backfills are reflected in
+        hot derived periods. Cold periods remain readable and are never rewritten by
+        this daily updater. Never alter canonical daily observations.
         """
         with self._connect(True) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             for statement in SCHEMA_SQL_INDEX_PERIOD.split(";"):
                 if statement.strip(): conn.execute(statement)
             conn.commit(); conn.execute("BEGIN IMMEDIATE")
+            hot_cutoff = self._hot_cutoff(conn)
             codes = sorted(set(ts_codes or [row[0] for row in conn.execute("SELECT DISTINCT ts_code FROM tbl_cn_index_daily WHERE ts_code IS NOT NULL")]))
             stamp = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).isoformat(timespec="seconds")
             report = {"codes":len(codes),"weekly":0,"monthly":0,"changed":0,"reaggregated":0,"reused":0,"excluded_daily_rows":0,"latest_date":None}
@@ -143,22 +173,37 @@ class IndexPeriodStore:
                     groups = {}
                     for row in rows: groups.setdefault(period_bounds(row["trade_date"],period)[0],[]).append(row)
                     existing_hashes={row[0]:row[1] for row in conn.execute(f"SELECT period_key,source_hash FROM {table} WHERE ts_code=?",(code,))}
-                    records=[]; previous_close=None
+                    records=[]; previous_close=None; hot_period_keys=set()
                     for period_key,group in groups.items():
+                        is_hot = hot_cutoff is None or group[-1]["trade_date"] >= hot_cutoff
+                        if is_hot:
+                            hot_period_keys.add(period_key)
                         # Validate all source groups so historical repairs are detected,
-                        # but aggregate OHLCV/prefixes only for changed periods.
+                        # but emit DML only for hot periods on a split database.
                         if existing_hashes.get(period_key)==_period_source_hash(group,previous_close):
                             report["reused"]+=1
-                        else:
+                        elif is_hot:
                             records.append(_record(code,period,group,previous_close,stamp))
                             report["reaggregated"]+=1
                         previous_close=group[-1]["close"]
                     before=conn.total_changes
                     updates=",".join(f"{key}=excluded.{key}" for key in COLUMNS if key not in ("ts_code","period_key"))
-                    sql=f"INSERT INTO {table} ({','.join(COLUMNS)}) VALUES ({','.join('?' for _ in COLUMNS)}) ON CONFLICT(ts_code,period_key) DO UPDATE SET {updates} WHERE {table}.source_hash<>excluded.source_hash"
+                    target=f'main."{table}"'
+                    sql=f"INSERT INTO {target} ({','.join(COLUMNS)}) VALUES ({','.join('?' for _ in COLUMNS)}) ON CONFLICT(ts_code,period_key) DO UPDATE SET {updates} WHERE {table}.source_hash<>excluded.source_hash"
                     conn.executemany(sql,[[record.get(key) for key in COLUMNS] for record in records])
-                    existing={row[0] for row in conn.execute(f"SELECT period_key FROM {table} WHERE ts_code=?",(code,))}
-                    conn.executemany(f"DELETE FROM {table} WHERE ts_code=? AND period_key=?",[(code,key) for key in existing-set(groups)])
+                    if hot_cutoff:
+                        existing={row[0] for row in conn.execute(
+                            f'SELECT period_key FROM main."{table}" WHERE ts_code=? AND trade_date>=?',
+                            (code,hot_cutoff),
+                        )}
+                        stale=existing-hot_period_keys
+                    else:
+                        existing={row[0] for row in conn.execute(f"SELECT period_key FROM {table} WHERE ts_code=?",(code,))}
+                        stale=existing-set(groups)
+                    conn.executemany(
+                        f'DELETE FROM main."{table}" WHERE ts_code=? AND period_key=?',
+                        [(code,key) for key in stale],
+                    )
                     report["changed"] += conn.total_changes-before; report[period] += len(groups)
             conn.commit()
         return report
@@ -170,7 +215,8 @@ class IndexPeriodStore:
             where.append("ts_code IN ("+",".join("?" for _ in codes)+")");params.extend(codes)
         for field,value,operator in (("trade_date",trade_date,"="),("trade_date",start_date,">="),("trade_date",end_date,"<=")):
             if value: where.append(field+operator+"?");params.append(day_key(value))
-        sql=f"SELECT {','.join(COLUMNS)} FROM {table}"+(" WHERE "+" AND ".join(where) if where else "")+" ORDER BY trade_date DESC,ts_code"
+        inner=f"SELECT {','.join(COLUMNS)},ROW_NUMBER() OVER (PARTITION BY ts_code,period_key ORDER BY trade_date DESC) AS _rank FROM {table}"+(" WHERE "+" AND ".join(where) if where else "")
+        sql=f"SELECT {','.join(COLUMNS)} FROM ({inner}) WHERE _rank=1 ORDER BY trade_date DESC,ts_code"
         if limit is not None:
             if int(limit)<1: raise ValueError("limit must be positive")
             sql+=" LIMIT ?";params.append(int(limit))
@@ -189,7 +235,7 @@ class IndexPeriodStore:
         rows=self.rows(period,ts_code=code,start_date=start_date,end_date=day,limit=limit)
         key,start,_=period_bounds(day,period)
         with self._connect() as conn:
-            current=conn.execute(f"SELECT * FROM {table} WHERE ts_code=? AND period_key=?",(code,key)).fetchone()
+            current=conn.execute(f"SELECT * FROM {table} WHERE ts_code=? AND period_key=? ORDER BY trade_date DESC LIMIT 1",(code,key)).fetchone()
             if current and current["trade_date"]>day:
                 daily=[dict(row) for row in conn.execute("SELECT trade_date,open,high,low,close,pre_close,vol,amount FROM tbl_cn_index_daily WHERE ts_code=? AND trade_date BETWEEN ? AND ? ORDER BY trade_date",(code,start,day))]
                 daily=[row for row in daily if valid_ohlc(row)]

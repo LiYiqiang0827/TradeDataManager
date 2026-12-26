@@ -22,6 +22,7 @@ TRADING_AGENT_ROOT = OFFLINE_ROOT.parent
 sys.path.insert(0, str(OFFLINE_ROOT / "scripts"))
 sys.path.insert(0, str(TRADING_AGENT_ROOT))
 
+from core import fifteen_history as history
 from config.settings import FIFTEEN_MIN_DB_PATH
 from core.offline_db_client import (
     FifteenMinuteWriter,
@@ -289,6 +290,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         start_date = _compact(args.start_date)
         end_date = _compact(args.end_date) if args.end_date else _latest_trade_date()
+    if history.config(database):
+        if args.trade_date or start_date != DEFAULT_START_DATE:
+            history.check_write(database, start_date)
+        start_date = max(start_date, history.CUTOFF)
     if start_date > end_date:
         raise ValueError(f"start_date不能晚于end_date: {start_date}>{end_date}")
     if args.workers < 1 or args.workers > 16:
@@ -430,7 +435,9 @@ def main(argv: list[str] | None = None) -> int:
                 pass
 
     elapsed = time.time() - started
-    final_stats = get_fifteen_min_stats(database)
+    # End-of-job statistics must not require the historical drive.
+    from core.tdx_fifteen_min_store import get_fifteen_min_stats as store_stats
+    final_stats = store_stats(database, hot_only=True)
     optimized = None
     if args.optimize and stats["failed"] == 0:
         optimized = optimize_fifteen_min_db(database)

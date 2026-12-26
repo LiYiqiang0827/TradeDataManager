@@ -37,6 +37,7 @@ import json
 import os
 import shlex
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 import sys
 from collections.abc import Iterable, Sequence
 from datetime import datetime
@@ -320,7 +321,7 @@ def _check_table(
     )
     ts_codes = _resolve_ts_code_alias(ts_code, tscode)
     config = TABLE_CONFIGS[table_key]
-    conn = connection or sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True)
+    conn = connection or history_connect(f"file:{Path(db_path)}?mode=ro", uri=True)
     close_connection = connection is None
 
     try:
@@ -492,7 +493,7 @@ def check_database(
         "week": None,
         "month": None,
     }
-    conn = connection or sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True)
+    conn = connection or history_connect(f"file:{Path(db_path)}?mode=ro", uri=True)
     try:
         for table_key in tables:
             initial_reports[table_key] = CHECK_FUNCTIONS[table_key](

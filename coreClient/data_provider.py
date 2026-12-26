@@ -1012,6 +1012,56 @@ def get_ticks(
     return _route(source, _db, _online)
 
 
+def get_minute_legacy(
+    ts_code: Optional[str] = None,
+    ts_codes: Optional[list] = None,
+    trade_date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> pd.DataFrame:
+    """Read the preserved v1 minute archive without fallback or mutation.
+
+    A single day or an explicit inclusive date range is required. The archive
+    retains minute-precision prices and is separate from the active v2 store.
+    """
+    from coreClient._paths import database_root
+    from coreClient.history_reader import read_table
+
+    path = database_root() / "offline" / "legacy" / "policy_minute_v1.db"
+    if not path.is_file():
+        raise FileNotFoundError(f"legacy v1 minute archive is unavailable: {path}")
+    if ts_code is not None and ts_codes is not None:
+        raise ValueError("ts_code 和 ts_codes 互斥")
+    if trade_date is not None and (start_date is not None or end_date is not None):
+        raise ValueError("trade_date 不能与 start_date/end_date 同时使用")
+    if trade_date is None and (start_date is None or end_date is None):
+        raise ValueError("必须提供 trade_date，或者同时提供 start_date 和 end_date")
+
+    def normalize_date(value: str, label: str) -> str:
+        text = str(value).strip().replace("-", "")
+        try:
+            return datetime.strptime(text, "%Y%m%d").strftime("%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(f"{label} 必须是有效 YYYYMMDD 或 YYYY-MM-DD 日期") from exc
+
+    exact = normalize_date(trade_date, "trade_date") if trade_date is not None else None
+    first = normalize_date(start_date, "start_date") if start_date is not None else None
+    last = normalize_date(end_date, "end_date") if end_date is not None else None
+    if first is not None and last is not None and first > last:
+        raise ValueError("start_date 不能晚于 end_date")
+    selected_codes = ts_codes if ts_codes is not None else ([ts_code] if ts_code else None)
+    filters = {"ts_code": [str(code).upper() for code in selected_codes]} if selected_codes is not None else None
+    frame = read_table(
+        path, "tbl_minute",
+        columns=["ts_code", "trade_date", "datetime", "time_idx", "price", "vol", "created_at"],
+        filters=filters, date_column="trade_date", trade_date=exact,
+        start_date=first, end_date=last,
+        order_by=("trade_date", "ts_code", "time_idx"),
+    )
+    frame.attrs.update({"source": "legacy_policy_minute_v1", "database_path": str(path), "readonly": True})
+    return frame
+
+
 def get_ticks_legacy(
     ts_code: Optional[str] = None,
     ts_codes: Optional[list] = None,
@@ -1026,9 +1076,8 @@ def get_ticks_legacy(
     stored. This API is intentionally separate from :func:`get_ticks`, which
     addresses the active v2 store.
     """
-    import sqlite3
-    from urllib.parse import quote
     from coreClient._paths import database_root
+    from coreClient.history_reader import read_table
 
     path = database_root() / "offline" / "legacy" / "policy_ticks_v1.db"
     if not path.is_file():
@@ -1056,27 +1105,16 @@ def get_ticks_legacy(
         normalized_end = normalize_date(end_date, "end_date")
         if normalized_start > normalized_end:
             raise ValueError("start_date 不能晚于 end_date")
-    predicates = []
-    parameters = []
-    selected_codes = ts_codes if ts_codes is not None else ([ts_code] if ts_code else [])
-    if selected_codes:
-        predicates.append("ts_code IN (" + ",".join("?" for _ in selected_codes) + ")")
-        parameters.extend(str(code).upper() for code in selected_codes)
-    if trade_date is not None:
-        predicates.append("trade_date=?")
-        parameters.append(normalized_trade_date)
-    else:
-        predicates.append("trade_date BETWEEN ? AND ?")
-        parameters.extend((normalized_start, normalized_end))
-    where = " WHERE " + " AND ".join(predicates) if predicates else ""
-    uri = "file:" + quote(str(path), safe="/") + "?mode=ro"
-    with sqlite3.connect(uri, uri=True) as conn:
-        frame = pd.read_sql_query(
-            "SELECT ts_code, trade_date, seqId, datetime, time, price, vol, buyorsell, created_at "
-            "FROM tbl_tick" + where + " ORDER BY trade_date, ts_code, seqId",
-            conn,
-            params=parameters,
-        )
+    selected_codes = ts_codes if ts_codes is not None else ([ts_code] if ts_code else None)
+    filters = {"ts_code": [str(code).upper() for code in selected_codes]} if selected_codes is not None else None
+    frame = read_table(
+        path, "tbl_tick",
+        columns=["ts_code", "trade_date", "seqId", "datetime", "time", "price", "vol", "buyorsell", "created_at"],
+        filters=filters, date_column="trade_date",
+        trade_date=normalized_trade_date,
+        start_date=normalized_start, end_date=normalized_end,
+        order_by=("trade_date", "ts_code", "seqId"),
+    )
     frame.attrs.update({
         "source": "legacy_policy_ticks_v1",
         "database_path": str(path),
@@ -1538,6 +1576,73 @@ def get_index_monthly(ts_code=None, trade_date=None, start_date=None, end_date=N
         raise ValueError("Index monthly bars are offline preaggregated; use database_only")
     from coreClient.index_period import IndexPeriodStore
     return IndexPeriodStore().read("monthly", ts_code=ts_code, trade_date=trade_date, start_date=start_date, end_date=end_date)
+
+
+
+def get_index_research(
+    table: str,
+    *,
+    ts_code: Optional[str] = None,
+    trade_date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> pd.DataFrame:
+    """Read local index-research tables through the hot/cold history router.
+
+    Supported tables are ``etf_share``, ``etf_nav``, ``shibor_daily`` and
+    ``cn_govt_yield_daily``. No implicit date range or online fallback is used.
+    """
+    from coreClient.history_reader import read_index_research
+    return read_index_research(
+        table, ts_code=ts_code, trade_date=trade_date,
+        start_date=start_date, end_date=end_date,
+    )
+
+
+def get_index_weights(
+    *,
+    index_code: Optional[str] = None,
+    trade_date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> pd.DataFrame:
+    """Read stored index member weights. ``trade_date`` means latest as-of."""
+    from coreClient.history_reader import read_index_weights
+    return read_index_weights(
+        index_code=index_code, trade_date=trade_date,
+        start_date=start_date, end_date=end_date,
+    )
+
+
+def get_index_constituents(
+    *,
+    index_code: Optional[str] = None,
+    trade_date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> pd.DataFrame:
+    """Read official dated index constituents with explicit date scope."""
+    from coreClient.history_reader import read_index_constituents
+    return read_index_constituents(
+        index_code=index_code, trade_date=trade_date,
+        start_date=start_date, end_date=end_date,
+    )
+
+
+def get_history_table_audit(
+    database: Union[str, Path],
+    table: str,
+    *,
+    date_column: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> dict:
+    """Return read-only row-count/date-bound audit metrics for a SQLite table."""
+    from coreClient.history_reader import audit_table
+    return audit_table(
+        database, table, date_column=date_column,
+        start_date=start_date, end_date=end_date,
+    )
 
 
 # ============================================================================
@@ -2298,8 +2403,9 @@ def get_margin_detail(
     from offlineDataManager.scripts.core.offline_db_client import get_margin_detail as _db_get_margin_detail
 
     def _db():
+        selected_codes = ts_codes if ts_codes is not None else ts_code
         return _db_get_margin_detail(
-            ts_code=ts_code, ts_codes=ts_codes,
+            ts_code=selected_codes,
             trade_date=trade_date,
             start_date=start_date, end_date=end_date,
         )
@@ -2349,8 +2455,9 @@ def get_cyq_perf(
     from offlineDataManager.scripts.core.offline_db_client import get_cyq_perf as _db_get_cyq_perf
 
     def _db():
+        selected_codes = ts_codes if ts_codes is not None else ts_code
         return _db_get_cyq_perf(
-            ts_code=ts_code, ts_codes=ts_codes,
+            ts_code=selected_codes,
             trade_date=trade_date,
             start_date=start_date, end_date=end_date,
             min_winner_rate=min_winner_rate,
@@ -2688,3 +2795,21 @@ def get_theme_analyses(
 def get_theme_taxonomy(level1_name: Optional[str] = None) -> pd.DataFrame:
     """返回一级/二级题材映射；可按一级题材名称筛选。"""
     return _theme_store().query_theme_taxonomy(level1_name=level1_name)
+
+
+def get_relay_partition(api: str, day: str, variant: str = "", *, as_of=None) -> pd.DataFrame:
+    """读取已发布的一个中转接口分区，variant 为日分区变体或证券代码。"""
+    from coreClient.tushare_relay import get_relay_partition as read
+    return read(api, day, variant, as_of=as_of)
+
+
+def get_relay_range(api: str, start_date: str, end_date: str, variant: str = "", *, as_of=None) -> pd.DataFrame:
+    """合并指定范围内已发布的日分区。检查 attrs 中的覆盖情况后再用于回测。"""
+    from coreClient.tushare_relay import get_relay_range as read
+    return read(api, start_date, end_date, variant, as_of=as_of)
+
+
+def get_relay_minutes(ts_code: str, start_date: str, end_date: str, api: str = "stk_mins", *, as_of=None) -> pd.DataFrame:
+    """按代码读取已发布的 Tushare 股票或 ETF 分钟，独立于通达信分钟。"""
+    from coreClient.tushare_relay import get_relay_minutes as read
+    return read(ts_code, start_date, end_date, api, as_of=as_of)

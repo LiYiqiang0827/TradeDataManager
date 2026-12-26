@@ -23,6 +23,7 @@ try:
 except ImportError as exc:  # pragma: no cover
     raise ImportError("fifteenMin存储需要 pyarrow，请先安装项目依赖") from exc
 
+from core import fifteen_history as history
 from config.settings import FIFTEEN_MIN_LEGACY_DB_PATH
 
 
@@ -134,7 +135,9 @@ def _open_database(
 def get_fifteen_min_catalog(
     catalog_path: Optional[Union[str, Path]] = None, *, status: Optional[str] = None,
 ) -> pd.DataFrame:
-    with _open_database(catalog_path=catalog_path) as conn:
+    database = _database_path(catalog_path=catalog_path)
+    context = history.reader(database, catalog=True) if history.config(database) else _open_database(catalog_path=catalog_path)
+    with context as conn:
         if status:
             return conn.execute(
                 "SELECT * FROM fifteen_min_ingest_catalog WHERE status=? ORDER BY trade_date",
@@ -148,7 +151,9 @@ def get_fifteen_min_catalog(
 def get_fifteen_min_source_files(
     catalog_path: Optional[Union[str, Path]] = None,
 ) -> pd.DataFrame:
-    with _open_database(catalog_path=catalog_path) as conn:
+    database = _database_path(catalog_path=catalog_path)
+    context = history.reader(database, catalog=True) if history.config(database) else _open_database(catalog_path=catalog_path)
+    with context as conn:
         return conn.execute(
             "SELECT * FROM fifteen_min_source_files ORDER BY trade_date, source_path"
         ).fetchdf()
@@ -208,6 +213,8 @@ def scan_fifteen_min_sources(
     start = normalize_trade_date(start_date) if start_date is not None else "00000000"
     end = normalize_trade_date(end_date) if end_date is not None else "99999999"
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if history.config(_database_path(root, catalog_path)):
+        start = max(start, history.CUTOFF)
     groups = _select_source_files(source_root, start, end)
     present_dates = set(groups)
     source_paths_seen = {str(path) for group in groups.values() for path in group["paths"]}
@@ -388,6 +395,7 @@ def import_fifteen_min_csv(
     if not source_path.is_file():
         raise FileNotFoundError(source_path)
     trade_date = _csv_trade_date(source_path)
+    history.check_write(_database_path(root, catalog_path), trade_date)
     stat = source_path.stat()
     with _open_database(root, catalog_path) as conn:
         current = conn.execute(
@@ -601,7 +609,7 @@ def list_fifteen_min_dates(root: Optional[Union[str, Path]] = None) -> list[str]
     database = _database_path(root)
     if not database.is_file():
         return []
-    with duckdb.connect(str(database), read_only=True) as conn:
+    with history.reader(database) as conn:
         return [str(row[0]) for row in conn.execute(
             "SELECT DISTINCT trade_date FROM fifteen_min_bars ORDER BY trade_date"
         ).fetchall()]
@@ -627,7 +635,9 @@ def get_fifteen_min(
         if unknown:
             raise ValueError(f"未知fifteenMin字段: {unknown}")
     selected = list(columns) if columns is not None else STANDARD_COLUMNS
-    with duckdb.connect(str(database), read_only=True) as conn:
+    earliest = (normalize_trade_date(trade_date) if trade_date is not None
+                else normalize_trade_date(start_date) if start_date is not None else None)
+    with history.reader(database, earliest) as conn:
         bounds = conn.execute(
             "SELECT MIN(trade_date), MAX(trade_date) FROM fifteen_min_bars"
         ).fetchone()

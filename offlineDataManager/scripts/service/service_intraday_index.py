@@ -16,13 +16,14 @@ import sys
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "offlineDataManager" / "scripts"))
+from coreClient.history_sqlite import connect as history_connect
 from coreClient.index_minute import INDEX_CODES, IndexMinuteDownloader, database_path, day_key
 from service.common import latest_completed_trade_date
 
 
 def validate_sessions(rows, basic_path, daily_path, end):
     days = sorted({row["trade_date"] for row in rows})
-    with sqlite3.connect(basic_path) as conn:
+    with history_connect(basic_path) as conn:
         expected = {str(row[0]) for row in conn.execute("SELECT cal_date FROM tbl_cn_tradecal WHERE exchange='SSE' AND is_open=1 AND cal_date BETWEEN ? AND ?", (days[0], end))}
     missing = sorted(expected - set(days))
     if missing:
@@ -31,7 +32,7 @@ def validate_sessions(rows, basic_path, daily_path, end):
         raise ValueError(f"source not current: {days[-1]} != {end}")
     code = rows[0]["ts_code"]
     closes = {row["trade_date"]: row["close"] for row in rows}
-    with sqlite3.connect(daily_path) as conn:
+    with history_connect(daily_path) as conn:
         daily = conn.execute("SELECT trade_date,close FROM tbl_cn_index_daily WHERE ts_code=? AND trade_date BETWEEN ? AND ?", (code, days[0], end)).fetchall()
     differences = [(day, abs(closes[day] / float(close) - 1), abs(closes[day] - float(close))) for day, close in daily if day in closes and close]
     bad = [row for row in differences if row[1] > .001]
@@ -58,7 +59,7 @@ def main():
         parser.error("only the eight configured dashboard indices are supported")
     data_root = database_path().parent
     basic_path, daily_path = data_root / "db_cn_basic.db", data_root / "db_cn_index.db"
-    with sqlite3.connect(basic_path) as conn:
+    with history_connect(basic_path) as conn:
         end = day_key(args.trade_date or args.end_date) if (args.trade_date or args.end_date) else latest_completed_trade_date(conn)
     report = {"started_at": dt.datetime.now().astimezone().isoformat(), "end_date": end, "results": [], "errors": [],
               "volume_contract": "raw_volume is TDX index raw data, NOT shares; amount is source-published turnover in yuan and can use an exchange-wide scope"}
@@ -69,7 +70,7 @@ def main():
                 try:
                     start = args.trade_date or args.start_date
                     if not start and not args.all_history and database_path().exists():
-                        with sqlite3.connect(database_path()) as conn:
+                        with history_connect(database_path()) as conn:
                             last = conn.execute("SELECT MAX(trade_date) FROM tbl_cn_index_minute_ctrl WHERE ts_code=? AND period=?", (code, period)).fetchone()[0]
                         if last:
                             start = (dt.datetime.strptime(last, "%Y%m%d") - dt.timedelta(days=7)).strftime("%Y%m%d")

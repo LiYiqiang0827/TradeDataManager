@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 import subprocess
 import sys
 import time
@@ -147,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     start, end = _date(args.start_date), _date(args.end_date)
     if end < start:
         parser.error("end-date 不得早于 start-date")
-    conn = sqlite3.connect(str(args.database), timeout=30)
+    conn = history_connect(str(args.database), timeout=30)
     try:
         gaps = missing_days(conn, start, end)
         targets = calendar_days(start, end) if args.refresh_existing else gaps

@@ -21,6 +21,32 @@ from typing import Any
 
 
 SOURCE_PROVIDERS = {
+    "get_adj_factor": {"ts_code", "ts_codes", "start_date", "end_date"},
+    "get_basic": {"exchange", "market", "list_status"},
+    "get_block_trade": {"ts_code", "trade_date", "start_date", "end_date"},
+    "get_cctv_news": {"start_date", "end_date", "trade_date", "content"},
+    "get_cyq_perf": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date", "min_winner_rate", "max_winner_rate"},
+    "get_daily_basic": {"ts_code", "trade_date", "start_date", "end_date"},
+    "get_ggt_daily": {"trade_date", "start_date", "end_date"},
+    "get_hsgt_top10": {"ts_code", "trade_date", "start_date", "end_date", "market_type"},
+    "get_index_basic": {"ts_code", "market", "publisher"},
+    "get_index_fifteenMin": {"ts_code", "trade_date", "start_date", "end_date"},
+    "get_index_oneMin": {"ts_code", "trade_date", "start_date", "end_date"},
+    "get_kpl_concept_cons": {"trade_date", "start_date", "end_date", "ts_code", "ts_codes"},
+    "get_kpl_limit_performance": {"trade_date", "start_date", "end_date", "sort_by"},
+    "get_kpl_list": {"trade_date", "start_date", "end_date", "tags"},
+    "get_limit_list": {"ts_code", "trade_date", "start_date", "end_date", "limit"},
+    "get_major_news": {"start_date", "end_date", "trade_date", "src", "limit", "offset"},
+    "get_margin": {"exchange_id", "trade_date", "start_date", "end_date"},
+    "get_margin_detail": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date"},
+    "get_minute_index": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date"},
+    "get_moneyflow": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date"},
+    "get_news": {"src", "start_date", "end_date", "start_datetime", "end_datetime", "limit", "offset"},
+    "get_stk_limit": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date"},
+    "get_suspend": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date", "suspend_type"},
+    "get_top_inst": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date", "exalter", "side"},
+    "get_top_list": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date"},
+    "get_tradecal": {"start_date", "end_date", "market"},
     "get_day": {"ts_code", "ts_codes", "start_date", "end_date", "trade_date", "qfq"},
     "get_minute": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date"},
     "get_week": {"ts_code", "ts_codes", "start_date", "end_date", "qfq"},
@@ -31,6 +57,13 @@ SOURCE_PROVIDERS = {
     "get_ticks": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date"},
 }
 DATABASE_ONLY_PROVIDERS = {
+    "get_minute_legacy": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date"},
+    "get_index_research": {"table", "ts_code", "trade_date", "start_date", "end_date"},
+    "get_index_weights": {"index_code", "trade_date", "start_date", "end_date"},
+    "get_index_constituents": {"index_code", "trade_date", "start_date", "end_date"},
+    "get_relay_range": {"api", "start_date", "end_date", "variant", "as_of"},
+    "get_relay_partition": {"api", "day", "variant", "as_of"},
+    "get_relay_minutes": {"ts_code", "start_date", "end_date", "api", "as_of"},
     "get_oneMin": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date", "columns"},
     "get_oneMin_quality": {"trade_date", "ts_code", "ts_codes"},
     "get_fifteenMin": {"ts_code", "ts_codes", "trade_date", "start_date", "end_date", "columns"},
@@ -128,6 +161,13 @@ def _run_remote_query(request: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
     contract = {"protocol": _PROTOCOL_VERSION, "provider": provider, "source": source,
                 "rows": rows, "empty": rows == 0,
                 "quality_summary": result.attrs.get("quality_summary")}
+    if provider in {"get_relay_range", "get_relay_minutes", "get_relay_partition"}:
+        contract["coverage"] = {
+            key: result.attrs[key]
+            for key in ("requested_range", "available_days", "no_event_days", "failed_days",
+                        "observed_days", "as_of", "published_blocks", "gaps", "checked_at")
+            if key in result.attrs
+        }
     if provider == "get_ticks_legacy":
         # Project only known semantic fields; do not forward arbitrary DataFrame
         # attrs into the remote IPC contract. Unknown/missing audit states stay
@@ -164,7 +204,10 @@ def _dispatch() -> int:
         request = json.loads(raw.decode("utf-8"))
         if not isinstance(request, dict):
             raise ValueError("request must be an object")
-        payload, _info = _run_remote_query(request)
+        from coreClient.provider_service import forward
+        payload = forward(raw)
+        if payload is None:
+            payload, _info = _run_remote_query(request)
     except Exception as exc:
         # Keep diagnostics short and never echo request parameters or exception text.
         print(f"remote query failed: {type(exc).__name__}", file=sys.stderr)
@@ -236,6 +279,8 @@ class RemoteProvider:
         if isinstance(meta.get("quality_summary"), dict):
             frame.attrs["quality_summary"] = meta["quality_summary"]
             frame.attrs["quality_query"] = meta["quality_summary"].get("query")
+        if isinstance(meta.get("coverage"), dict):
+            frame.attrs.update(meta["coverage"])
         if isinstance(meta.get("dataset_semantics"), dict):
             frame.attrs["remote_dataset_semantics"] = meta["dataset_semantics"]
         if require_nonempty and table.num_rows == 0:

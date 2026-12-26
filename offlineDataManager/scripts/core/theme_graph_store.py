@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 from pathlib import Path
 from typing import Any, Iterable
 import uuid
@@ -370,7 +371,7 @@ class ThemeGraphStore:
         return conn
 
     def source_bounds(self) -> tuple[str | None, str | None]:
-        with sqlite3.connect(self.source_db) as source:
+        with history_connect(self.source_db) as source:
             row = source.execute(
                 "SELECT MIN(trade_date), MAX(trade_date) FROM tbl_cn_kpl_list"
             ).fetchone()
@@ -410,7 +411,7 @@ class ThemeGraphStore:
         )
         try:
             conn.execute("BEGIN TRANSACTION")
-            with sqlite3.connect(self.source_db) as source:
+            with history_connect(self.source_db) as source:
                 source.row_factory = sqlite3.Row
                 dates = self._source_dates(source, start_date, end_date)
                 stats.source_dates_seen = len(dates)

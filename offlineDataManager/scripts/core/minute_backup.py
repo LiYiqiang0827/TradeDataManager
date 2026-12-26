@@ -1,6 +1,7 @@
 """Alternate unadjusted bars. Immutable provider responses outside of published partitions."""
 
 import gzip, json, os, time, threading, sqlite3, logging
+from coreClient.history_sqlite import connect as history_connect
 from pathlib import Path
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
@@ -46,7 +47,7 @@ def fetch(code, asof, provider="sina"):
 
 
 def universe(lo, hi):
-    with sqlite3.connect(f"file:{root}/db_cn_basic.db?mode=ro", uri=True) as conn:
+    with history_connect(f"file:{root}/db_cn_basic.db?mode=ro", uri=True) as conn:
         return [
             r[0]
             for r in conn.execute(

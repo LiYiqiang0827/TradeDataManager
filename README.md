@@ -2,6 +2,10 @@
 
 This repository holds offline and online collection services, schedulers, database maintenance code, shared database clients, and the theme graph module. Research strategies remain in TradingAgent. The source repository is published to the user-provided GitHub remote `git@github.com:LiYiqiang0827/TradeDataManager.git` on `main`. The remote contains code and documentation only; database files, generated research artifacts, and machine credentials remain excluded from Git.
 
+## Historical data
+
+Run `trading-data storage` to check the local and archive stores. Use the same provider call for historical, current and cross-year queries. See [agent examples and recovery notes](docs/history_access.md).
+
 ## Roots
 
 - `TRADING_DATA_MANAGER_ROOT` selects this code tree. Default: `/Users/nickzhang/TradingDataManager`.
@@ -39,7 +43,7 @@ python3 -m venv .venv
 python -m pip install -e .
 ```
 
-`trading-data providers` lists the 49 public `get_*` functions. Query a provider and save a result without printing rows to the terminal:
+`trading-data providers` lists the public `get_*` functions. Query a provider and save a result without printing rows to the terminal:
 
 ```sh
 trading-data query get_day \
@@ -49,7 +53,7 @@ trading-data query get_day \
 
 `database_only` is the CLI default and is passed only to providers that expose a `source` parameter. The CLI writes Parquet, CSV, or JSON; it never prints credentials or provider exception text. Provider calls that need an online source still require that provider's local configuration and credentials.
 
-For a read-only query against a provisioned Mac mini database, use the SSH bridge. Its fixed allowlist currently covers selected daily/weekly/monthly/index prices, tick data, and minute data; it does not transparently expose every theme, news, or research API. It accepts JSON scalar/list parameters only and returns Arrow IPC so timestamps, nullable columns, indexes, and dtypes survive transport. Use `get_oneMin` for the canonical TDX one-minute OHLCV/amount series. `get_minute` reads the legacy policy SQLite minute price/volume table; `get_ticks` reads the active v2 tick store; `get_ticks_legacy` separately reads the preserved v1 tick archive. Historical integrity/coverage for the legacy minute and v1 tick stores remains under audit, so a nonempty result does not establish correctness. Providers exposing `source` are forced to `source="database_only"`; the minute-partition providers and `get_ticks_legacy` are intrinsically database-only. Unsupported providers, arbitrary paths, and empty results requested with `--require-nonempty` fail explicitly. SSH errors never fall back to a local snapshot. A local TradingDatabase copy is a migrated snapshot and does not automatically stay current with the Mac mini; use the explicit remote query when current remote data is required.
+For a read-only query against a provisioned Mac mini database, use the SSH bridge. Its fixed allowlist currently covers prices, indicators, news, KPL, index prices, ticks and minute data; it does not transparently expose every theme or research API. It accepts JSON scalar/list parameters only and returns Arrow IPC so timestamps, nullable columns, indexes, and dtypes survive transport. Use `get_oneMin` for the canonical TDX one-minute OHLCV/amount series. `get_minute` reads the legacy policy SQLite minute price/volume table; `get_ticks` reads the active v2 tick store; `get_ticks_legacy` separately reads the preserved v1 tick archive. Historical integrity/coverage for the legacy minute and v1 tick stores remains under audit, so a nonempty result does not establish correctness. Providers exposing `source` are forced to `source="database_only"`; the minute-partition providers and `get_ticks_legacy` are intrinsically database-only. Unsupported providers, arbitrary paths, and empty results requested with `--require-nonempty` fail explicitly. SSH errors never fall back to a local snapshot. A local TradingDatabase copy is a migrated snapshot and does not automatically stay current with the Mac mini; use the explicit remote query when current remote data is required.
 
 ```sh
 python -m coreClient.remote_data_provider get_day \

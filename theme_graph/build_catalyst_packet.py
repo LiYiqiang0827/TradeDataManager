@@ -15,6 +15,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from coreClient._paths import manager_root, research_root
+from coreClient.history_sqlite import connect as history_connect
 ROOT = manager_root(__file__, 1)
 RESEARCH_ROOT = research_root()
 sys.path.insert(0, str(ROOT / "offlineDataManager" / "scripts"))
@@ -171,7 +172,7 @@ def _search_terms(context: dict[str, Any]) -> list[str]:
 
 def _query_news(news_db: Path, start: str, end: str, terms: list[str], focus_dates: list[str],
                 per_term: int = 18) -> list[dict]:
-    conn = sqlite3.connect(str(news_db))
+    conn = history_connect(str(news_db))
     conn.row_factory = sqlite3.Row
     rows: dict[tuple, dict] = {}
     try:

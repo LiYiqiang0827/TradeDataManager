@@ -12,6 +12,7 @@ import duckdb
 import pandas as pd
 
 from audit_core_daily_tables import _write_json
+from coreClient.history_sqlite import connect as history_connect
 
 
 TABLES = {
@@ -59,7 +60,7 @@ def run(database: Path, output: Path, temp_dir: Path, start: str, end: str,
     con.execute("SET threads=2")
     for key in TABLES:
         con.execute(f'CREATE TABLE "{key}" (ts_code VARCHAR, trade_date VARCHAR)')
-    with sqlite3.connect(sqlite_uri, uri=True, timeout=30) as source:
+    with history_connect(sqlite_uri, uri=True, timeout=30) as source:
         source.execute("PRAGMA query_only=ON")
         source.execute("BEGIN")
         for key, table in TABLES.items():

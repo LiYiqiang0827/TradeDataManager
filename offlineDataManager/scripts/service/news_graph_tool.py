@@ -8,6 +8,7 @@ import fcntl
 import json
 from pathlib import Path
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 import subprocess
 import sys
 import time
@@ -34,7 +35,7 @@ def _run_module(module: str, args: list[str]) -> None:
 
 
 def _source_days(start: str, end: str) -> list[str]:
-    conn = sqlite3.connect(f"file:{DB_PATH_NEWS.resolve()}?mode=ro", uri=True)
+    conn = history_connect(f"file:{DB_PATH_NEWS.resolve()}?mode=ro", uri=True)
     try:
         return [row[0].replace("-", "") for row in conn.execute(
             """SELECT DISTINCT substr(datetime,1,10) FROM tbl_major_news
@@ -46,7 +47,7 @@ def _source_days(start: str, end: str) -> list[str]:
 
 
 def _source_count(day: str) -> int:
-    conn = sqlite3.connect(f"file:{DB_PATH_NEWS.resolve()}?mode=ro", uri=True)
+    conn = history_connect(f"file:{DB_PATH_NEWS.resolve()}?mode=ro", uri=True)
     try:
         iso = _day(day)
         return int(conn.execute("""SELECT count(*) FROM tbl_major_news

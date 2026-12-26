@@ -7,6 +7,7 @@ SQLite 多数据库管理 + 通用 upsert/ctrl 断点
   - db_cn_news.db (新闻)
 """
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 import argparse
 from datetime import date, datetime
 from pathlib import Path
@@ -62,7 +63,7 @@ def init_db(db_name: str = "basic", verbose: bool = True) -> sqlite3.Connection:
     schema_sql = SCHEMA_SQLS[db_name]
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    conn = sqlite3.connect(str(db_path))
+    conn = history_connect(str(db_path))
     conn.executescript(schema_sql)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.commit()
@@ -76,7 +77,7 @@ def get_conn(db_name: str = "basic") -> sqlite3.Connection:
     db_path = DB_PATHS[db_name]
     if not db_path.is_file():
         raise FileNotFoundError(f"数据库不存在: {db_path}")
-    return sqlite3.connect(str(db_path))
+    return history_connect(str(db_path))
 
 
 # ============================================================
@@ -415,7 +416,7 @@ def _show_status_one(db_path: Path, db_name: str = None):
     if not db_path.exists():
         print(f"\n[{db_name}] {db_path.name}: 不存在")
         return
-    conn = sqlite3.connect(str(db_path))
+    conn = history_connect(str(db_path))
     tables = [r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
     ).fetchall()]
@@ -593,7 +594,8 @@ def get_day(
                 params.append(ed)
 
         where_sql = (" WHERE " + " AND ".join(wheres)) if wheres else ""
-        sql = f"SELECT {','.join(select_cols)} FROM {DAY_TABLE}{where_sql} ORDER BY ts_code, trade_date"
+        query_cols = list(dict.fromkeys([*select_cols, "ts_code", "trade_date"])) if qfq else select_cols
+        sql = f"SELECT {','.join(query_cols)} FROM {DAY_TABLE}{where_sql} ORDER BY ts_code, trade_date"
 
         df = pd.read_sql_query(sql, conn, params=params)
 
@@ -607,8 +609,8 @@ def get_day(
             placeholders = ",".join(["?"] * len(ts_codes_in_df))
             df_adj = pd.read_sql_query(
                 f"SELECT ts_code, trade_date, adj_factor FROM {ADJ_TABLE} "
-                f"WHERE ts_code IN ({placeholders})",
-                conn, params=ts_codes_in_df,
+                f"WHERE trade_date >= ? AND ts_code IN ({placeholders}) ORDER BY ts_code, trade_date",
+                conn, params=[str(df["trade_date"].min()), *ts_codes_in_df],
             )
             if df_adj is not None and len(df_adj) > 0:
                 # 每只股票最新 adj_factor 作为基准
@@ -3569,7 +3571,7 @@ def _conn(db_kind: str) -> sqlite3.Connection:
     db_path = KIND_SCHEMAS[kind]["db_path"]
     if not db_path.is_file():
         raise FileNotFoundError(f"数据库不存在: {db_path}")
-    return sqlite3.connect(str(db_path))
+    return history_connect(str(db_path))
 
 
 TEXT_COLS = ("ts_code", "trade_date", "datetime", "time", "fetched_at", "fetched_host")
@@ -3641,7 +3643,7 @@ def ensure_schema(db_kind: Optional[str] = None, verbose: bool = False) -> None:
     for kind in kinds:
         schema = KIND_SCHEMAS[kind]
         db_path = schema["db_path"]
-        conn = sqlite3.connect(str(db_path))
+        conn = history_connect(str(db_path))
         try:
             conn.executescript(_create_table_sql(kind))
             conn.executescript(_create_ctrl_sql(kind))
@@ -3676,7 +3678,7 @@ def table_exists(db_path, table_name: str) -> bool:
     """
     if not Path(db_path).is_file():
         return False
-    conn = sqlite3.connect(str(db_path))
+    conn = history_connect(str(db_path))
     try:
         cur = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
@@ -3692,7 +3694,7 @@ def get_downloaded_pairs(db_kind: str) -> Set[Tuple[str, str]]:
     """读 ctrl 表,返回已下载 (ts_code, trade_date) 的集合(dash 格式)"""
     kind = _resolve_kind(db_kind)
     ctrl_table = KIND_SCHEMAS[kind]["ctrl_table"]
-    conn = sqlite3.connect(str(KIND_SCHEMAS[kind]["db_path"]))
+    conn = history_connect(str(KIND_SCHEMAS[kind]["db_path"]))
     try:
         cur = conn.execute(f"SELECT ts_code, trade_date FROM {ctrl_table}")
         return {(row[0], row[1]) for row in cur.fetchall()}
@@ -3712,7 +3714,7 @@ def mark_status(db_kind: str, status: str, pairs: Iterable[Tuple[str, str]]) -> 
     """
     kind = _resolve_kind(db_kind)
     ctrl_table = KIND_SCHEMAS[kind]["ctrl_table"]
-    conn = sqlite3.connect(str(KIND_SCHEMAS[kind]["db_path"]))
+    conn = history_connect(str(KIND_SCHEMAS[kind]["db_path"]))
     try:
         inserted = 0
         for ts_code, trade_date in pairs:
@@ -3763,7 +3765,7 @@ def has_data(
     """
     kind = _resolve_kind(db_kind)
     ctrl_table = KIND_SCHEMAS[kind]["ctrl_table"]
-    conn = sqlite3.connect(str(KIND_SCHEMAS[kind]["db_path"]))
+    conn = history_connect(str(KIND_SCHEMAS[kind]["db_path"]))
     try:
         td = _ymd_compact_to_dash(trade_date)
         cur = conn.execute(
@@ -3806,7 +3808,7 @@ def upsert_rows(db_kind: str, df: pd.DataFrame) -> int:
     df = df.copy()
     df["created_at"] = _now_iso()
 
-    conn = sqlite3.connect(str(schema["db_path"]))
+    conn = history_connect(str(schema["db_path"]))
     try:
         placeholders = ",".join(["?"] * (len(insert_cols) + 1))
         all_cols = insert_cols + ["created_at"]
@@ -3869,7 +3871,7 @@ def _read(
 
     sql = f"SELECT * FROM {data_table}{where_sql} ORDER BY {order_by}"
 
-    conn = sqlite3.connect(str(schema["db_path"]))
+    conn = history_connect(str(schema["db_path"]))
     try:
         return pd.read_sql_query(sql, conn, params=params)
     finally:
@@ -3881,7 +3883,7 @@ def list_tickers(db_kind: str) -> List[str]:
     """列出 db_kind db 里所有有数据的 ts_code(从 ctrl 表读)"""
     kind = _resolve_kind(db_kind)
     ctrl_table = KIND_SCHEMAS[kind]["ctrl_table"]
-    conn = sqlite3.connect(str(KIND_SCHEMAS[kind]["db_path"]))
+    conn = history_connect(str(KIND_SCHEMAS[kind]["db_path"]))
     try:
         cur = conn.execute(f"SELECT DISTINCT ts_code FROM {ctrl_table} ORDER BY ts_code ASC")
         return [r[0] for r in cur.fetchall()]
@@ -3893,7 +3895,7 @@ def list_ticker_dates(db_kind: str, ts_code: str) -> List[str]:
     """列出某只股票在 db_kind db 里所有有数据的 trade_date(YYYY-MM-DD 升序,从 ctrl 表读)"""
     kind = _resolve_kind(db_kind)
     ctrl_table = KIND_SCHEMAS[kind]["ctrl_table"]
-    conn = sqlite3.connect(str(KIND_SCHEMAS[kind]["db_path"]))
+    conn = history_connect(str(KIND_SCHEMAS[kind]["db_path"]))
     try:
         cur = conn.execute(
             f"SELECT DISTINCT trade_date FROM {ctrl_table} WHERE ts_code=? ORDER BY trade_date ASC",
@@ -3908,7 +3910,7 @@ def count_rows(db_kind: str) -> dict:
     """统计 db_kind 的数据表 + ctrl 表行数"""
     kind = _resolve_kind(db_kind)
     schema = KIND_SCHEMAS[kind]
-    conn = sqlite3.connect(str(schema["db_path"]))
+    conn = history_connect(str(schema["db_path"]))
     try:
         d_count = conn.execute(f"SELECT COUNT(*) FROM {schema['data_table']}").fetchone()[0]
         c_count = conn.execute(f"SELECT COUNT(*) FROM {schema['ctrl_table']}").fetchone()[0]

@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 from contextlib import closing
 from pathlib import Path
 
@@ -27,7 +28,7 @@ class LimitupLadderStore:
 
     def connect(self):
         # Read-only mode must never create an empty database on a clean clone.
-        c = sqlite3.connect(self.database.resolve().as_uri()+'?mode=ro', uri=True, timeout=2)
+        c = history_connect(self.database.resolve().as_uri()+'?mode=ro', uri=True, timeout=2)
         c.row_factory = sqlite3.Row
         return c
 

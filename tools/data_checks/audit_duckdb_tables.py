@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
+import sys
 from typing import Any
 
 import duckdb
@@ -697,13 +698,26 @@ def _markdown(audit: dict[str, Any]) -> str:
 def run_audit(database_root: Path, calendar_db: Path) -> dict[str, Any]:
     calendar = _load_calendar(calendar_db)
     databases = {}
+    scripts = Path(__file__).resolve().parents[2] / "offlineDataManager/scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    from core import fifteen_history
+    sources = []
     for name, relative_path in DATABASES.items():
         path = database_root / relative_path
+        cold = fifteen_history.archive(path)
+        if cold:
+            if name == "theme_graph_2025_snapshot":
+                path = cold
+            else:
+                sources.append((name + "_before_2026", name, cold))
+        sources.append((name, name, path))
+    for name, key, path in sources:
         if not path.exists():
             databases[name] = {"path": str(path), "status": "not_audited_missing"}
             continue
         try:
-            databases[name] = audit_database(name, path, calendar)
+            databases[name] = audit_database(key, path, calendar)
         except Exception as exc:
             databases[name] = {
                 "path": str(path), "status": "scan_failed",

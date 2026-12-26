@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 from collections import defaultdict
 
 INDEX_CODES = (
@@ -62,7 +63,7 @@ def read_index_bars(ts_code, period=1, trade_date=None, start_date=None, end_dat
         for key, value, operator in (("start_date", start_date, ">="), ("end_date", end_date, "<=")):
             if value:
                 clauses.append(f"trade_date{operator}?"); params.append(day_key(value))
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30) as conn:
+    with history_connect(path.as_uri() + "?mode=ro", uri=True, timeout=30) as conn:
         return pd.read_sql_query("SELECT " + ",".join(columns) + " FROM tbl_cn_index_minute WHERE " + " AND ".join(clauses) + " ORDER BY datetime", conn, params=params)
 
 
@@ -228,7 +229,7 @@ class IndexMinuteDownloader:
         fetched_at = dt.datetime.now(SHANGHAI).isoformat(timespec="seconds")
         fields = ("ts_code", "period", "trade_date", "datetime", "open", "high", "low", "close", "raw_volume", "amount", "up_count", "down_count", "quality_flags")
         days = sorted({row["trade_date"] for row in rows})
-        with sqlite3.connect(path, timeout=60) as conn:
+        with history_connect(path, timeout=60) as conn:
             ensure_schema(conn)
             conn.executemany("INSERT OR REPLACE INTO tbl_cn_index_minute (" + ",".join(fields) + ",source,source_host,fetched_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                              [tuple(row[field] for field in fields) + (SOURCE, report["source_host"], fetched_at) for row in rows])

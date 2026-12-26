@@ -59,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("providers", help="list public get_* provider functions")
 
+    subparsers.add_parser("storage", help="check split storage and print the registered tables as JSON")
     query = subparsers.add_parser("query", help="call one provider and save its result")
     query.add_argument("provider", help="public get_* function name")
     params = query.add_mutually_exclusive_group()
@@ -71,6 +72,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "storage":
+            from coreClient.storage_status import storage_status
+            status = storage_status()
+            print(json.dumps(status, ensure_ascii=False, indent=2))
+            return int(status["mode"] == "split" and not status["archive_available"])
         providers = _provider_functions()
         if args.command == "providers":
             print(f"{len(providers)} public providers")

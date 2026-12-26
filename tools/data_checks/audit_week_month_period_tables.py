@@ -11,9 +11,16 @@ import argparse
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import time
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from coreClient.history_sqlite import connect as history_connect
+
 
 import duckdb
 import numpy as np
@@ -167,7 +174,7 @@ def run(database: Path, staging_db: Path, report_path: Path, spill_dir: Path, *,
     else:
         uri = "file:" + str(database).replace("?", "%3F") + "?mode=ro"
         source_before = (database.stat().st_size, database.stat().st_mtime_ns)
-        src = sqlite3.connect(uri, uri=True, timeout=30)
+        src = history_connect(uri, uri=True, timeout=30)
         src.execute("PRAGMA query_only=ON")
         src.execute("PRAGMA cache_size=-262144")
         src.execute("BEGIN")

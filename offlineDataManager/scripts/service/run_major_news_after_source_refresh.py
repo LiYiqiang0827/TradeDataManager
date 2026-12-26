@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from coreClient.history_sqlite import connect as history_connect
 import subprocess
 import sys
 import time
@@ -41,7 +42,7 @@ def audit_refresh(source_status: Path, database: Path, start: str, end: str) -> 
         raise ValueError("源数据复核状态未覆盖全部自然日")
     if state.get("failed_dates") or state.get("remaining_missing"):
         raise ValueError("源数据复核仍有失败或空白日期")
-    with sqlite3.connect(f"file:{database.resolve()}?mode=ro", uri=True) as conn:
+    with history_connect(f"file:{database.resolve()}?mode=ro", uri=True) as conn:
         counts = dict(conn.execute("""SELECT substr(datetime,1,10), count(*)
             FROM tbl_major_news WHERE datetime>=? AND datetime<?
             GROUP BY 1""", (first.isoformat(), (last + timedelta(days=1)).isoformat())))

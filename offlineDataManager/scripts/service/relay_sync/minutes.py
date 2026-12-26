@@ -1,7 +1,7 @@
 """Resumable Tushare 1min raw archive with a local catalog and verified cold storage."""
 
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -311,6 +311,14 @@ def read_minutes(code, start, end, api=STOCK, *, root=None, control=None, as_of=
     """Exact local 1min bars, incl. 09:30. Fail closed on missing media or inconsistent content."""
     import pandas as pd
 
+    def day_key(value):
+        value = str(value).strip().split(" ", 1)[0].replace("-", "").replace("/", "")
+        if len(value) != 8 or not value.isdigit():
+            raise ValueError(f"invalid minute date: {value!r}")
+        datetime.strptime(value, "%Y%m%d")
+        return value
+
+    start, end = day_key(start), day_key(end)
     if api not in MINUTE_APIS or start > end:
         raise ValueError("invalid minute selection")
     if as_of is not None:
@@ -326,7 +334,20 @@ def read_minutes(code, start, end, api=STOCK, *, root=None, control=None, as_of=
     control = control or BASE / ".runtime/relay_control"
     result = []
     checked = []
+    blocks = []
+    gaps = []
     with read_db(root / "catalog.sqlite3") as db:
+        planned = db.execute(
+            """SELECT lo,hi,state,checked FROM jobs WHERE api=? AND code=?
+            AND lo<=? AND hi>=? ORDER BY lo,hi""",
+            (api, code, end, start),
+        ).fetchall()
+        incomplete = [
+            (lo, hi, state, checked) for lo, hi, state, checked in planned
+            if state != "ok" or (as_of is not None and (not checked or checked > as_of))
+        ]
+        if incomplete:
+            raise KeyError(("incomplete minute relay range", api, code, start, end, incomplete))
         for lo, hi, name, pos, size, digest, at in db.execute(
             """SELECT lo,hi,file,pos,size,digest,checked FROM published
             WHERE api=? AND code=? AND lo<=? AND hi>=? AND (? IS NULL OR checked<=?) ORDER BY lo""",
@@ -341,10 +362,16 @@ def read_minutes(code, start, end, api=STOCK, *, root=None, control=None, as_of=
                     raise ValueError("corrupt minute data")
             result.extend(r for r in rows if start <= r[1][:10].replace("-", "") <= end)
             checked.append(at)
+            blocks.append((lo, hi))
+        gaps = db.execute(
+            "SELECT day,kind FROM gaps WHERE api=? AND code=? AND day BETWEEN ? AND ? ORDER BY day,kind",
+            (api, code, start, end),
+        ).fetchall()
     if not result:
         raise KeyError((api, code, start, end))
     df = pd.DataFrame(result, columns=COLUMNS).sort_values("trade_time").reset_index(drop=True)
-    df.attrs.update(source="tushare_relay", checked_at=max(checked), freq="1min", adjusted=False)
+    df.attrs.update(source="tushare_relay", checked_at=max(checked), freq="1min", adjusted=False,
+                    requested_range=(start, end), published_blocks=blocks, gaps=gaps)
     return df
 
 
@@ -375,6 +402,10 @@ def upcoming(db, online, clock, denied=()):
         if etfs:
             ordered.append(etfs.pop(0))
     return ordered[:100]
+
+
+def worker_count():
+    return max(1, min(24, int(os.environ.get("TDM_MINUTE_WORKERS", "12"))))
 
 
 def worker(root, control, db, dates, report, checkpoint):
@@ -413,77 +444,92 @@ def worker(root, control, db, dates, report, checkpoint):
                 [x or 0 for x in values],
             )
         )
+    workers = report["workers"] = worker_count()
     checkpoint()
     try:
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            while time.monotonic() < until:
-                if not outside_daily(datetime.now(CST)) or is_running(control):
-                    return "deferred"
-                if shutil.disk_usage(root).free < 18 * GIB:
-                    return "low_disk"
-                try:
-                    path_for(root, control, "20150101")
-                    report["archive"] = "online"
-                except (OSError, RelayError):
-                    report["archive"] = "unavailable"
-                jobs = upcoming(db, report["archive"] == "online", time.time(), denied)
-                if not jobs:
-                    return "idle" if report["archive"] == "online" else "archive_offline"
-                for i in range(0, len(jobs), 5):
-                    if (
-                        time.monotonic() >= until
-                        or not outside_daily(datetime.now(CST))
-                        or is_running(control)
-                    ):
-                        return "deferred"
-                    batch = [j for j in jobs[i : i + 5] if j[1] not in denied]
-                    if not batch:
-                        continue
-                    futures = [pool.submit(fetch, j) for j in batch]
-                    stop = None
-                    for job, future in zip(batch, futures):
-                        idx, api, code, lo, hi = job
-                        stats = report[api]
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tdm-minute") as pool:
+            # Refill each free slot independently, including across queue pages.
+            # Only this coordinator writes SQLite. Drain outstanding work on stop.
+            queue = iter(())
+            pending = {}
+            stop = None
+            next_check = 0.0
+            since_checkpoint = 0
+            while True:
+                clock = time.monotonic()
+                if not stop and (clock >= until or clock >= next_check):
+                    if clock >= until or not outside_daily(datetime.now(CST)) or is_running(control):
+                        stop = "deferred"
+                    next_check = clock + 1
+                while not stop and len(pending) < workers:
+                    job = next(queue, None)
+                    if job is None:
+                        if shutil.disk_usage(root).free < 18 * GIB:
+                            stop = "low_disk"
+                            break
                         try:
-                            page = future.result()
-                            n, d, s, b = publish(db, root, control, job, page, valid)
-                            for k, v in zip(
-                                ("published", "rows", "symbol_days", "short_days", "bytes"),
-                                (1, n, d, s, b),
-                            ):
-                                stats[k] += v
-                            state = "ok"
-                        except RelayError as e:
-                            state = e.kind
-                            if state == "permission":
-                                denied.add(api)
-                                report["permission_blocked"] = sorted(denied)
-                            elif state in (
-                                "rate",
-                                "budget",
-                                "transient",
-                                "state",
-                                "archive_offline",
-                                "low_disk",
-                            ):
-                                stop = state
-                            else:
-                                with db:
-                                    db.execute(
-                                        "UPDATE jobs SET state=?,checked=?,attempts=attempts+1,retry=? WHERE id=?",
-                                        (state, now(), time.time() + 43200, idx),
-                                    )
-                        report["last"] = [api, code, lo, hi, state]
-                        totals = report["outcomes"]
-                        totals[state] = totals.get(state, 0) + 1
+                            path_for(root, control, "20150101")
+                            report["archive"] = "online"
+                        except (OSError, RelayError):
+                            report["archive"] = "unavailable"
+                        online = report["archive"] == "online"
+                        busy = {item[0] for item in pending.values()}
+                        jobs = upcoming(db, online, time.time(), denied)
+                        queue = iter([item for item in jobs if item[0] not in busy])
+                        job = next(queue, None)
+                        if job is None:
+                            if not pending:
+                                stop = "idle" if online else "archive_offline"
+                            break
+                    if job[1] not in denied:
+                        pending[pool.submit(fetch, job)] = job
+                if not pending:
+                    return stop
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    job = pending.pop(future)
+                    idx, api, code, lo, hi = job
+                    stats = report[api]
+                    try:
+                        page = future.result()
+                        n, d, s, b = publish(db, root, control, job, page, valid)
+                        for k, v in zip(
+                            ("published", "rows", "symbol_days", "short_days", "bytes"),
+                            (1, n, d, s, b),
+                        ):
+                            stats[k] += v
+                        state = "ok"
+                    except RelayError as e:
+                        state = e.kind
+                        if state == "permission":
+                            denied.add(api)
+                            report["permission_blocked"] = sorted(denied)
+                        elif state in (
+                            "rate",
+                            "budget",
+                            "transient",
+                            "state",
+                            "archive_offline",
+                            "low_disk",
+                        ):
+                            stop = state
+                        else:
+                            with db:
+                                db.execute(
+                                    "UPDATE jobs SET state=?,checked=?,attempts=attempts+1,retry=? WHERE id=?",
+                                    (state, now(), time.time() + 43200, idx),
+                                )
+                    report["last"] = [api, code, lo, hi, state]
+                    totals = report["outcomes"]
+                    totals[state] = totals.get(state, 0) + 1
+                since_checkpoint += len(done)
+                if since_checkpoint >= 5 or not pending or stop:
                     report["gaps"] = dict(db.execute("SELECT kind,count(*) FROM gaps GROUP BY kind"))
                     checkpoint()
-                    if stop:
-                        return stop
+                    since_checkpoint = 0
     finally:
         for c in clients:
             c.close()
-    return "deferred"
 
 
 def make_client(control):
