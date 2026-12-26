@@ -141,12 +141,13 @@ def test_tushare_calendar_cache_rolls_forward(tmp_path):
     client = Mock()
     cols = ["exchange", "cal_date", "is_open"]
     rows = [["SSE", "2015010" + str(i), int(i >= 5)] for i in range(1, 7)]
-    client.fetch.side_effect = [(cols, rows[:5], False), (cols, rows, False)]
+    client.fetch.side_effect = [(cols, rows[:5], False), (cols, rows[5:], False)]
     for _ in range(2):
         assert sessions(tmp_path, date(2015, 1, 5), client) == ["20150105"]
     assert sessions(tmp_path, date(2015, 1, 6), client) == ["20150105", "20150106"]
     assert client.fetch.call_count == 2
     assert client.fetch.call_args.args[0] == "trade_cal"
+    assert client.fetch.call_args.args[1]["start_date"] == "20150106"
 
 
 def test_early_empty_does_not_publish_or_requeue(store):
@@ -216,3 +217,39 @@ def test_auction_override_is_scoped(tmp_path, monkeypatch):
     g.fetch("etf_auction", {}, rpm=10)
     raw.fetch.assert_called_with("etf_auction", {}, rpm=10)
     assert catalog()[TICK]["rpm"] == 5
+
+
+def test_one_time_history_survives_new_session_and_restarts(store):
+    from offlineDataManager.scripts.service.relay_sync.auction import history_end
+    from offlineDataManager.scripts.service.relay_sync.auction_ticks import pending
+    from offlineDataManager.scripts.service.relay_sync.__main__ import due
+    from datetime import timedelta
+
+    source(store)
+    assert history_end(store, [DAY]) == DAY
+    later = "20261228"
+    assert history_end(store, [DAY, later]) == DAY
+    store.record(TJOB, "no_event")
+    future = datetime.now(CST) + timedelta(days=10)
+    for _ in range(2):
+        assert not list(pending(store, [DAY], False, future))
+    # A changed symbol list adds the missing code only.
+    source(store, DAY, 2)
+    assert [j.variant for j in pending(store, [DAY], False, future)] == ["000002.SZ"]
+    source(store, later)
+    assert [j.day for j in pending(store, [later], False, future)] == [later]
+    previous = Job("stk_auction", DAY, {"trade_date": DAY})
+    store.record(previous, "transient")
+    assert not list(due(store, [previous], future))
+    assert list(due(store, [previous], future, force=True)) == [previous]
+
+
+def test_daily_catchup_only_schedules_unpublished_days(store):
+    later = "20261228"
+    for name in FIRST:
+        store.save(Job(name, DAY, {}), ["ts_code"], [[CODE]], 1)
+    jobs, _ = bar_queue(store, [DAY, later], CLOCK)
+    assert len(jobs) == 4 and all(j.day == later for j in jobs)
+    for job in jobs:
+        store.save(job, ["ts_code"], [[CODE]], 1)
+    assert not bar_queue(store, [DAY, later], CLOCK)[0]

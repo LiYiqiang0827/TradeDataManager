@@ -48,25 +48,46 @@ def checked_days(rows, start, end):
 
 
 def sessions(control, cutoff, client):
-    # Only Tushare determines the scope, including sessions absent from the local calendar.
+    # Both workers reach the same cutoff. Only one may extend the shared calendar.
+    with (control / "auction_calendar.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _sessions(control, cutoff, client)
+
+
+def _sessions(control, cutoff, client):
     opened = set()
     for year in range(START.year, cutoff.year + 1, 6):
         start = date(year, 1, 1)
         end = min(date(year + 5, 12, 31), cutoff)
         cache = control / f"auction_sse_{year}_{year+5}.json"
         rows = json.loads(cache.read_text()) if cache.exists() else []
-        if not rows or max(r[1] for r in rows) < ymd(end):
-            cols, rows, more = client.fetch(
+        missing = start
+        if rows:
+            last = datetime.strptime(max(r[1] for r in rows), "%Y%m%d").date()
+            checked_days(rows, start, last)
+            missing = last + timedelta(days=1)
+        if missing <= end:
+            cols, extra, more = client.fetch(
                 "trade_cal",
-                dict(exchange="SSE", start_date=ymd(start), end_date=ymd(end), limit=3000),
+                dict(exchange="SSE", start_date=ymd(missing), end_date=ymd(end), limit=3000),
                 fields="exchange,cal_date,is_open",
             )
             if more or cols != ["exchange", "cal_date", "is_open"]:
                 raise RelayError("calendar_schema")
-            checked_days(rows, start, end)
+            checked_days(extra, missing, end)
+            rows.extend(extra)
             save_json(cache, rows)
         opened.update(checked_days([r for r in rows if r[1] <= ymd(end)], start, end))
     return sorted(opened)
+
+
+def history_end(store, dates):
+    """Freeze the initial backfill boundary. Later sessions are daily increments."""
+    with store.db:
+        store.db.execute(
+            "INSERT OR IGNORE INTO settings VALUES ('auction_history_end',?)", (dates[-1],)
+        )
+    return store.db.execute("SELECT value FROM settings WHERE name='auction_history_end'").fetchone()[0]
 
 
 def outside_daily(clock):
@@ -163,7 +184,7 @@ def run_bars(store, dates, client, meta, report, checkpoint):
     checkpoint()
     failures = Counter()
     for job in jobs:
-        if failures[job.name] >= 3:
+        if failures[job.name] >= 3 or store.published(job):
             continue
         try:
             state = fetch_partition(store, client, job, meta[job.name])
@@ -250,6 +271,7 @@ def main():
                 client = Guard(raw, store.root, control, time.monotonic() + args.minutes * 60)
                 client.check()
                 dates = sessions(control, cutoff, client)
+                report["history_end"] = history_end(store, dates)
                 if args.action == "ticks":
                     from .auction_ticks import run_ticks
 

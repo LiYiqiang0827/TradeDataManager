@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .plan import catalog, default_names, plan, ymd, EVENTS, MONTHS, SNAP
 from .store import Job, Store, CST, encode, now, fetch_partition
-from .transport import Client, RelayError
+from .transport import AUCTION_APIS, Client, RelayError
 from .monitor import inspect, DAILY_CAP
 
 
@@ -100,6 +100,9 @@ def due(store, jobs, clock, force=False, manual=False):
             yield job
             continue
         state, checked = prev
+        # A newer failed attempt must not cause a replay of a published auction.
+        if job.name in AUCTION_APIS and (state == "ok" or store.published(job)):
+            continue
         if state.startswith("quarantine_") and (
             checked >= slot or (len(job.day) == 8 and job.day < recent)
         ):

@@ -32,12 +32,17 @@ def reference(store, source, digest):
     return {r[code]: (r[price], r[volume] if volume is not None else None, r[amount]) for r in rows}
 
 
-def universe(store, day):
+def source_partition(store, day):
     source = "stk_auction"
     part = store.published(Job(source, day, {}))
     if not part and day < FIRST["stk_auction"]:
         source = "stk_auction_o"
         part = store.published(Job(source, day, {}))
+    return source, part
+
+
+def universe(store, day):
+    source, part = source_partition(store, day)
     return reference(store, source, part[1]) if part else {}
 
 
@@ -115,8 +120,22 @@ def restore(store):
 
 
 def pending(store, days, probes, clock):
+    boundary = store.db.execute(
+        "SELECT value FROM settings WHERE name='auction_history_end'"
+    ).fetchone()
     for day in days:
-        codes = universe(store, day)
+        source, part = source_partition(store, day)
+        if not part:
+            continue
+        # Memoize a completed pass, not a claim of full coverage. A new day,
+        # changed reference or promotion from probe to full scan invalidates it.
+        key = "auction_pass_" + day
+        signature = encode([source, part[1], probes])
+        if store.db.execute(
+            "SELECT 1 FROM settings WHERE name=? AND value=?", (key, signature)
+        ).fetchone():
+            continue
+        codes = reference(store, source, part[1])
         if not codes:
             continue
         seen = {
@@ -136,18 +155,28 @@ def pending(store, days, probes, clock):
         # Probe up to three actively traded names before bulk fetching an unconfirmed day.
         if probes:
             order = [c for c in order if codes[c][0] and codes[c][1] != 0][:3]
+        settled = True
         for code in order:
             if code in done:
                 continue
             if code in seen:
                 state, at, attempts = seen[code]
-                if attempts >= 3 or at > (clock - timedelta(hours=12)).isoformat():
+                if attempts >= 3 or (state == "no_event" and boundary and day <= boundary[0]):
+                    continue
+                if at > (clock - timedelta(hours=12)).isoformat():
+                    settled = False
                     continue
             job = next(dated_jobs(TICK, datetime.strptime(day, "%Y%m%d").date(), [code]))
             job.optional = True
             yield job
-            if probes and store.published(job):
+            if not store.published(job):
+                settled = False
+            elif probes:
                 break
+        else:
+            if settled:
+                with store.db:
+                    store.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, signature))
 
 
 def schedule(store, dates, clock, coverage):
