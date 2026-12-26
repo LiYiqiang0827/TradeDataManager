@@ -241,7 +241,7 @@ def collect(client, req, meta, max_pages=400):
                         value = str(row[pos[k]])
                         if len(value) >= 10 and re.sub(r"[^0-9]", "", value)[:8] != job.day:
                             raise RelayError("stale_live")
-            for k in ("exchange", "ts_code", "freq", "type", "curr_type", "list_status", "factor_name", "index_type"):
+            for k in ("exchange", "ts_code", "opt_code", "freq", "type", "curr_type", "list_status", "factor_name", "index_type"):
                 if k not in job.params:
                     continue
                 column = "code" if job.name == "rt_fut_min" and k == "ts_code" else k
@@ -272,7 +272,7 @@ def collect(client, req, meta, max_pages=400):
             break
     else:
         raise RelayError("page_limit")
-    if job.name == "fut_basic" and buckets:
+    if job.name in ("fut_basic", "opt_basic") and buckets:
         instruments = [row[fields.index("ts_code")] for row in buckets[job.day]]
         if len(instruments) != len(set(instruments)):
             raise RelayError("duplicate_contract")

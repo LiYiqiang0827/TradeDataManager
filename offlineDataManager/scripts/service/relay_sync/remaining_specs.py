@@ -60,7 +60,12 @@ def rule(api, meta):
         return make("date_range", "trade_date", dict(ts_code="{code}", start_date="{day}", end_date="{day}"), "SSE")
     if api == "stk_nineturn":
         return make("daily_date", "trade_date", dict(freq="daily", trade_date="{iso} 00:00:00"), "SSE")
-    if api in {"mkt_idx_bmk", "opt_basic", "opt_undl", "us_basic", "fut_basic", "us_etf_basic"}:
+    if api == "opt_basic":
+        return make("snapshot", "", dict(opt_code="{code}"), "snapshot",
+                    "按期权品种查询合约清单，保留各品种实际采集时间。")
+    if api == "etf_sh_cons":
+        return make("date_range", "trade_date", dict(ts_code="{code}", start_date="{day}", end_date="{day}"), "SSE")
+    if api in {"mkt_idx_bmk", "opt_undl", "us_basic", "fut_basic", "us_etf_basic"}:
         return make("snapshot", "", {}, "snapshot", "仅保留实际采集日快照和版本。")
     if api in {"broker_recommend", "margin_mkt_m", "opt_mkt_m", "sdr_reserves"}:
         return make("monthly", "month", {"month": "{month}"}, note="按完整自然月请求，月末为分区日。")

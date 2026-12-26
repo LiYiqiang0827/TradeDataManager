@@ -25,6 +25,8 @@ SOURCES = {
     "cyq_chips": ("local_stock", "ts_code"),
     "margin_coll": ("local_stock", "ts_code"),
     "ft_mins": ("fut_basic", "ts_code"),
+    "opt_basic": ("opt_undl", "opt_code"),
+    "etf_sh_cons": ("etf_basic", "ts_code"),
     "opt_mins": ("opt_basic", "ts_code"),
     "hk_mins": ("hk_basic", "ts_code"),
     "rt_sw_k": ("sw_daily", "ts_code"),
@@ -101,10 +103,26 @@ def scopes(name, db, cache, today):
         if source == "local_stock" and not (root.parent / "db_cn_basic.db").is_file():
             return []
         cache[source] = universe(db, root, source)
+    if name == "etf_sh_cons" and "fund_basic_E" not in cache:
+        # The ETF master omits delisting dates. Bound historical queries with
+        # the exchange fund master, retaining codes with unknown end dates.
+        day = db.execute("SELECT max(day) FROM heads WHERE api='fund_basic' AND variant='E'").fetchone()[0]
+        root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+        cache["fund_basic_E"] = {
+            row.ts_code: _day(row.delist_date, "99991231")
+            for row in read("fund_basic", day, "E", root=root).itertuples(index=False)
+            if getattr(row, "status", None) == "D" and hasattr(row, "delist_date")
+        } if day else {}
     rows = {}
     for r in cache[source]:
-        code = r.get(field)
+        # opt_undl.ts_code is the underlying identifier. The option
+        # snapshot uses opt_code for that identifier and ts_code for contracts.
+        code = r.get("ts_code" if name == "opt_basic" else field)
         if not isinstance(code, str) or not code.strip() or len(code) > 120:
+            continue
+        if name == "opt_basic" and not re.fullmatch(r"OP[A-Za-z0-9]+[.][A-Z]+", code):
+            continue
+        if name == "etf_sh_cons" and not code.endswith(".SH"):
             continue
         if name == "rt_etf_sz_iopv" and not code.endswith(".SZ"):
             continue
@@ -112,7 +130,14 @@ def scopes(name, db, cache, today):
             continue
         start = _day(r.get("list_date", r.get("start_date", r.get("value_date"))), "20150101")
         end = _day(r.get("delist_date", r.get("maturity_date")), "99991231")
+        if name == "etf_sh_cons":
+            start = _day(r.get("list_date"), _day(r.get("setup_date"), start))
+            if r.get("list_status") == "D":
+                end = cache["fund_basic_E"].get(code, end)
         if name.startswith("rt_") and (r.get("list_status", "L") != "L" or not start <= today <= end):
             continue
         rows[code] = (code, start, end)
+    if name == "etf_sh_cons":
+        listed = {r.get("ts_code") for r in cache[source] if r.get("list_status") == "L"}
+        return sorted(rows.values(), key=lambda row: (row[0] not in listed, row[2] < today, row[0]))
     return sorted(rows.values(), key=lambda row: (row[2] < today, row[0]))

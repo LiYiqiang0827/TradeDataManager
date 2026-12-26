@@ -234,3 +234,64 @@ def test_overseas_adjustments_require_one_published_symbol(
         assert s.latest(store.db)[name, "20260105", code][0] == "ok"
         assert s.latest(store.db)[name, "20260106", code][0] == "no_event"
         assert s.latest(store.db)[name, "20260106", ""][0] == "invalid"
+
+
+def test_option_snapshot_uses_underlying_code_and_preserves_contract_codes(tmp_path, monkeypatch):
+    from offlineDataManager.scripts.service.relay_sync import scope_sources
+
+    name = "opt_basic"
+    monkeypatch.setattr(scope_sources, "universe", lambda *args: [
+        {"ts_code": "OP510050.SH"}, {"ts_code": "OP510050.SH"}, {"ts_code": "510050.SH"}
+    ])
+    with closing(s.Store(tmp_path)) as store:
+        store.record(s.Job(name, "20260106", {}), "invalid")
+        req, = s.candidates(store.db, CLOCK, [], CLOCK.date(), {name: s.SPECS[name]})
+        assert req.job.params == {"opt_code": "OP510050.SH"}
+        assert req.job.variant == "OP510050.SH"
+        fields = ["ts_code", "opt_code", "name"]
+        client = Mock()
+        client.fetch.return_value = fields, [["10000001.SH", "OP510300.SH", "A"]], False
+        with pytest.raises(s.RelayError, match="scope_opt_code"):
+            s.collect(client, req, s.catalog()[name])
+        rows = [["10000001.SH", req.job.variant, value] for value in ("A", "B")]
+        client.fetch.return_value = fields, rows, False
+        with pytest.raises(s.RelayError, match="duplicate_contract"):
+            s.collect(client, req, s.catalog()[name])
+        rows[1][0] = "10000002.SH"
+        assert s.publish(store, req, *s.collect(client, req, s.catalog()[name])) == "ok"
+        assert store.published(req.job)[0] == 2
+        assert not store.published(s.Job(name, "20260106", {}))
+
+
+def test_shanghai_basket_scoped_by_fund_and_open_days(tmp_path, monkeypatch):
+    from offlineDataManager.scripts.service.relay_sync import scope_sources
+
+    name = "etf_sh_cons"
+    monkeypatch.setattr(scope_sources, "universe", lambda *args: [
+        {"ts_code": "159901.SZ"}, {"ts_code": "510050.SH", "list_date": "20260105"}
+    ])
+    with closing(s.Store(tmp_path)) as store:
+        store.record(s.Job(name, "20260106", {"trade_date": "20260106"}), "invalid")
+        req, = s.candidates(store.db, CLOCK, ["20260102", "20260105", "20260106"],
+                            CLOCK.date(), {name: s.SPECS[name]})
+        assert req.job.params == {"ts_code": "510050.SH", "start_date": "20260105", "end_date": "20260106"}
+        assert req.dates == ("20260106", "20260105")
+        client = Mock()
+        fields = ["ts_code", "trade_date", "con_code"]
+        client.fetch.return_value = fields, [["510300.SH", "20260106", "600519.SH"]], False
+        with pytest.raises(s.RelayError, match="scope_ts_code"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = fields, [["510050.SH", "20260106", "600519.SH"]], False
+        assert s.publish(store, req, *s.collect(client, req, s.catalog()[name])) == "ok"
+        assert s.latest(store.db)[name, "20260105", "510050.SH"][0] == "no_event"
+        assert s.latest(store.db)[name, "20260106", "510050.SH"][0] == "ok"
+
+
+def test_sh_basket_respects_confirmed_delisting_only(tmp_path):
+    with closing(s.Store(tmp_path)) as store:
+        cache = {"etf_basic": [{"ts_code": "510000.SH", "setup_date": "20240101", "list_status": "D"},
+                               {"ts_code": "510001.SH", "list_status": "L"}],
+                 "fund_basic_E": {"510000.SH": "20250201", "510001.SH": "20250201"}}
+        assert s.scopes("etf_sh_cons", store.db, cache, "20260106") == [
+            ("510001.SH", "20150101", "99991231"), ("510000.SH", "20240101", "20250201")
+        ]
