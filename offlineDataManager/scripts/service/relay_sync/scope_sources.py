@@ -46,7 +46,19 @@ def live_slot(api, clock, opened, db):
         path = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
         session = read("hk_tradecal", day, root=path)
         return len(session) == 1 and str(session.iloc[0]["is_open"]) == "1"
-    return day in opened
+    if day in opened:
+        return True
+    # Historical backfill stops at yesterday before the evening cut-off.
+    # The live-session decision needs today's independently published calendar.
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    basic = Path(path).parent.parent / "db_cn_basic.db"
+    if not path or not basic.is_file():
+        return False
+    with read_db(basic) as cal:
+        return bool(cal.execute(
+            "SELECT 1 FROM tbl_cn_tradecal WHERE exchange='SSE' AND cal_date=? AND is_open=1",
+            (day,),
+        ).fetchone())
 
 
 def _day(value, default):

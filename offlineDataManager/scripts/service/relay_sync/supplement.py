@@ -95,6 +95,8 @@ def eligible(previous, day, kind, clock):
         return True
     state, checked = previous
     elapsed = (clock - datetime.fromisoformat(checked)).total_seconds()
+    if state == "deferred":
+        return elapsed >= 1800
     if state in STOP or state == "transient":
         return True
     if state not in ("ok", "no_event", "empty"):
@@ -200,6 +202,8 @@ def collect(client, req, meta, max_pages=400):
     more = False
     live = req.kind == "realtime_no_history"
     for index in range(max_pages):
+        if isinstance(client, ProgressGuard):
+            client.page_checkpoint(index, len(seen))
         params = job.params if live else dict(job.params, limit=size, offset=len(seen))
         cols, rows, hint = client.fetch(job.name, params,
                                         rpm=min(10, meta["rpm"]), fields=job.fields)
@@ -301,6 +305,14 @@ def publish(store, req, fields, buckets, pages):
     return "ok" if buckets else "no_event"
 
 
+class ProgressGuard(Guard):
+    def page_checkpoint(self, index, row_count):
+        if (self.control / "supplement.pause").exists():
+            raise RelayError("deferred")
+        self.progress.update(at=now(), pages_seen=index, staged_rows=row_count)
+        save_json(self.control / "supplement.json", self.progress)
+
+
 def run(store, client, control, summary, seconds):
     meta = catalog()
     if set(SPECS) != set(meta) - set(default_names(meta)) - {"etf_mins"}:
@@ -308,7 +320,8 @@ def run(store, client, control, summary, seconds):
     deadline = time.monotonic() + seconds
     clock = datetime.now(CST)
     cutoff = clock.date() - DAY * int((clock.hour, clock.minute) < (21, 30))
-    bound = Guard(client, store.root, control, deadline)
+    bound = ProgressGuard(client, store.root, control, deadline)
+    bound.progress = summary
     bound.check()
     # Read the trading calendar cached by the priority workers. Do not create
     # a second set of calendar requests for this queue.
@@ -360,7 +373,7 @@ def run(store, client, control, summary, seconds):
                     return "archive_offline"
             if datetime.now(CST).date() != clock.date():
                 return "day_changed"
-            summary.update(at=now(), active=list(job.id))
+            summary.update(at=now(), active=list(job.id), pages_seen=0, staged_rows=0)
             save_json(control / "supplement.json", summary)
             try:
                 fields, buckets, pages = collect(bound, req, meta[job.name])
@@ -369,11 +382,15 @@ def run(store, client, control, summary, seconds):
                 summary["accepted_partitions"] += len(buckets)
             except RelayError as exc:
                 state = exc.kind
+                if state == "deferred" and summary.get("pages_seen", 0) > 0:
+                    # A large uncommitted response must not monopolize the
+                    # beginning of every new run. Re-read later from page one.
+                    store.record(job, state, pages=summary["pages_seen"])
                 if state not in STOP:
                     denied.add(job.name)
                     store.record(job, state)
             summary["outcomes"][state] += 1
-            summary.update(at=now(), active=None, last=[*job.id, state])
+            summary.update(at=now(), active=None, last=[*job.id, state], staged_rows=0)
             save_json(control / "supplement.json", summary)
             if state in STOP or state == "transient":
                 return state

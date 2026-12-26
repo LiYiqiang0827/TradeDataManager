@@ -127,3 +127,21 @@ def test_exchange_snapshot_and_duplicate_symbol_guard():
     client.fetch.return_value[1].append(["CZCE", "C0.ZCE", "other"])
     with pytest.raises(tr.RelayError, match="duplicate_contract"):
         s.collect(client, req, s.catalog()[name])
+
+
+def test_live_calendar_is_independent_of_yesterday_cutoff(tmp_path):
+    import sqlite3
+    with closing(sqlite3.connect(tmp_path / "db_cn_basic.db")) as calendar, calendar:
+        calendar.execute("CREATE TABLE tbl_cn_tradecal(exchange,cal_date,is_open)")
+        calendar.execute("INSERT INTO tbl_cn_tradecal VALUES('SSE','20260106',1)")
+        calendar.execute("INSERT INTO tbl_cn_tradecal VALUES('SSE','20260107',0)")
+    with closing(s.Store(tmp_path / "tushare_relay")) as store:
+        today = CLOCK.replace(hour=10)
+        assert s.live_slot("rt_etf_min", today, ["20260105"], store.db)
+        assert not s.live_slot("rt_etf_min", today + timedelta(days=1), ["20260105"], store.db)
+
+
+def test_deferred_does_not_monopolize_next_batch():
+    previous = ("deferred", CLOCK.isoformat())
+    assert not s.eligible(previous, "20260105", "daily_date", CLOCK + timedelta(minutes=5))
+    assert s.eligible(previous, "20260105", "daily_date", CLOCK + timedelta(minutes=31))
