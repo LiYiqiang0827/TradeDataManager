@@ -11,9 +11,15 @@ from .store import read
 FINANCIAL = {"income", "balancesheet", "cashflow", "express", "forecast", "fina_indicator", "fina_audit", "fina_mainbz"}
 OVERSEAS = {market + "_" + name for market in ("hk", "us")
             for name in ("income", "balancesheet", "cashflow", "fina_indicator")}
+ADJUSTED_OVERSEAS = {
+    f"{market}_{series}_{direction}"
+    for market in ("hk", "us")
+    for series in ("adjfactor", "daily_adj")
+    for direction in ("forward", "backward")
+}
 SOURCES = {
     **{n: ("local_stock", "ts_code") for n in FINANCIAL},
-    **{n: (n[:2] + "_basic", "ts_code") for n in OVERSEAS},
+    **{n: (n[:2] + "_basic", "ts_code") for n in OVERSEAS | ADJUSTED_OVERSEAS},
     "aichain_data": ("aichain_ind", "ts_code"),
     "factor_value": ("factor_list", "factor_name"),
     "cyq_chips": ("local_stock", "ts_code"),

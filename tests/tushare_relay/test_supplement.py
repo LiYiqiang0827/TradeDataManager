@@ -204,3 +204,33 @@ def test_kofia_company_aum_is_one_day_and_still_rejects_overlap(tmp_path):
         result = s.collect(client, req, s.catalog()[name])
         assert s.publish(store, req, *result) == "ok"
         assert store.published(req.job)[0] == 1
+
+
+@pytest.mark.parametrize("market,code", [("hk", "00001.HK"), ("us", "AAPL")])
+@pytest.mark.parametrize("series", ["adjfactor", "daily_adj"])
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_overseas_adjustments_require_one_published_symbol(
+    tmp_path, monkeypatch, market, code, series, direction
+):
+    name = f"{market}_{series}_{direction}"
+    specs = {name: s.SPECS[name]}
+    with closing(s.Store(tmp_path)) as store:
+        store.record(s.Job(name, "20260106", {"trade_date": "20260106"}), "invalid")
+        waiting = {}
+        assert not s.candidates(store.db, CLOCK, [], CLOCK.date(), specs, waiting)
+        assert waiting[name] == f"needs_{market}_basic"
+        monkeypatch.setattr(s, "scopes", lambda *args: [(code, "20260102", "99991231")])
+        req, = s.candidates(store.db, CLOCK, [], CLOCK.date(), specs)
+        assert req.job.variant == code
+        assert req.job.params == {"ts_code": code, "start_date": "20260102", "end_date": "20260106"}
+        client = Mock()
+        fields = ["trade_date", "ts_code"]
+        client.fetch.return_value = fields, [["20260105", "OTHER"]], False
+        with pytest.raises(s.RelayError, match="scope_ts_code"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = fields, [["20260105", code]], False
+        result = s.collect(client, req, s.catalog()[name])
+        assert s.publish(store, req, *result) == "ok"
+        assert s.latest(store.db)[name, "20260105", code][0] == "ok"
+        assert s.latest(store.db)[name, "20260106", code][0] == "no_event"
+        assert s.latest(store.db)[name, "20260106", ""][0] == "invalid"

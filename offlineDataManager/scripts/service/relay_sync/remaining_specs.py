@@ -1,7 +1,7 @@
 """Explicit date, scope and snapshot contracts for supplemental feeds."""
 from dataclasses import dataclass
 from .plan import catalog, default_names
-from .scope_sources import FINANCIAL, OVERSEAS, SOURCES
+from .scope_sources import ADJUSTED_OVERSEAS, FINANCIAL, OVERSEAS, SOURCES
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,10 @@ def rule(api, meta):
         if "freq" in meta["params"]:
             query["freq"] = "1MIN"
         return make("realtime_no_history", "", query, "snapshot", "仅按当天实采时间及证券记快照，不回放。")
+    if api in ADJUSTED_OVERSEAS:
+        return make("date_range", "trade_date",
+                    dict(ts_code="{code}", start_date="{day}", end_date="{day}"), "other",
+                    "按单一证券代码查询。日线按交易日分区，复权因子按除权除息日分区。")
     if api in FINANCIAL or api in OVERSEAS:
         key = "end_date" if api in OVERSEAS or api == "fina_mainbz" else "ann_date"
         return make("date_range", key, dict(ts_code="{code}", start_date="{day}", end_date="{day}"),
