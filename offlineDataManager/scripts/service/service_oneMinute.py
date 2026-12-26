@@ -279,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.limit and not args.ts_codes:
         existing_dates = {
-            day for day in list_one_min_dates(output_root)
+            day for day in list_one_min_dates(output_root, start_date=start_date, end_date=end_date)
             if start_date <= day <= end_date
         }
         stale_dates = sorted(

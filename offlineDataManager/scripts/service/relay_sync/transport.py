@@ -87,6 +87,9 @@ def _decode(response):
     return columns, items, more
 
 
+MINUTE_CAP = 240_000  # rolling 24h, including retries
+MINUTE_RPM = 180
+MINUTE_APIS = {"stk_mins": 180, "etf_mins": 60}
 AUCTION_CAP = 100_000
 TICK_API = "stk_auction_tick"
 TICK_MAX = 60
@@ -107,6 +110,7 @@ class Client:
         daily_cap=3000,
         timeout=25,
         auction=False,
+        minutes=False,
     ):
         try:
             parts = urlsplit(url)
@@ -130,7 +134,11 @@ class Client:
             or timeout <= 0
         ):
             raise RelayError("invalid")
-        self._pool = "auction" if auction else "regular"
+        if auction and minutes:
+            raise RelayError("invalid")
+        self._pool = "minute" if minutes else "auction" if auction else "regular"
+        if minutes:
+            rpm, daily_cap = min(rpm, MINUTE_RPM), min(daily_cap, MINUTE_CAP)
         self._url, self._token = url, token
         self._rpm, self._cap, self._timeout = rpm, daily_cap, timeout
         self._session = requests.Session()
@@ -148,7 +156,7 @@ class Client:
                 scope TEXT, kind TEXT, until REAL, failures INTEGER, PRIMARY KEY(scope, kind))"""
             )
 
-            if auction:
+            if auction or minutes:
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS auction_pace (
                     api TEXT PRIMARY KEY, rpm INTEGER NOT NULL, successes INTEGER NOT NULL,
@@ -171,8 +179,8 @@ class Client:
         raise RelayError("state")
 
     def _pace(self, db, name, requested, now):
-        # This profile is only used by the independent auction jobs.
-        start = 30 if name == TICK_API else 10
+        # Spacing is shared across processes for each backfill API.
+        start = 60 if name in MINUTE_APIS else (30 if name == TICK_API else 10)
         db.execute(
             "INSERT OR IGNORE INTO auction_pace VALUES(?,?,0,?,NULL,NULL)", (name, start, now + 30)
         )
@@ -189,7 +197,7 @@ class Client:
         if not row:
             return
         rpm, successes, after = row
-        maximum = TICK_MAX if name == TICK_API else 10
+        maximum = MINUTE_APIS.get(name, TICK_MAX if name == TICK_API else 10)
         if kind in ("rate", "transient"):
             # Keep the slower rate across process restarts and midnight.
             cooldown = max(1800, _retry_after(retry_after) + 300) if kind == "rate" else 300
@@ -203,7 +211,7 @@ class Client:
         elif rpm < maximum:
             successes += 1
             if now >= after and successes >= 12:
-                rpm = min(maximum, rpm + min(15, max(1, rpm // 2)))
+                rpm = min(maximum, rpm + min(30 if name in MINUTE_APIS else 15, max(1, rpm // 2)))
                 successes, after = 0, now + 30
             db.execute(
                 "UPDATE auction_pace SET rpm=?,successes=?,raise_after=? WHERE api=?",
@@ -215,8 +223,8 @@ class Client:
         while True:
             with self._transaction() as db:
                 now = time()
-                start = _midnight(now)
-                db.execute("DELETE FROM calls WHERE at < ?", (min(start, now - 60),))
+                start = now - 86400 if self._pool == "minute" else _midnight(now)
+                db.execute("DELETE FROM calls WHERE at < ?", (now - 86400,))
                 if (
                     db.execute(
                         "SELECT COUNT(*) FROM calls WHERE pool=? AND at >= ?", (self._pool, start)
@@ -233,15 +241,18 @@ class Client:
                         raise RelayError(kind)
                     wait = max(wait, until - now)
                 effective = rpm
-                if self._pool == "auction":
+                if self._pool in ("auction", "minute"):
                     effective, delay = self._pace(db, name, rpm, now)
                     wait = max(wait, delay)
-                for scope, limit in ((None, self._rpm), (name, effective)):
-                    sql = "SELECT at FROM calls WHERE at > ?"
-                    args = [now - 60]
-                    if scope:
-                        sql += " AND api = ?"
-                        args.append(scope)
+                # A shared ceiling and disjoint rate windows keep both queues productive.
+                pool_clause = "pool='minute'" if self._pool == "minute" else "pool!='minute'"
+                for clause, params, limit in (
+                    ("1", (), AUCTION_RPM + MINUTE_RPM),
+                    (pool_clause, (), self._rpm),
+                    ("api=?", (name,), effective),
+                ):
+                    sql = "SELECT at FROM calls WHERE at > ? AND " + clause
+                    args = [now - 60, *params]
                     row = db.execute(
                         sql + " ORDER BY at DESC LIMIT 1 OFFSET ?", (*args, limit - 1)
                     ).fetchone()
@@ -255,7 +266,7 @@ class Client:
     def _record(self, name, kind, retry_after):
         with self._transaction() as db:
             now = time()
-            if self._pool == "auction":
+            if self._pool in ("auction", "minute"):
                 self._feedback(db, name, kind, now, retry_after)
             scope, failures = "", 0
             if kind == "transient":
@@ -270,7 +281,7 @@ class Client:
             elif kind == "rate":
                 delay = _retry_after(retry_after)
             elif kind == "budget":
-                delay = _midnight(now) + 86400 - now
+                delay = 86400 if self._pool == "minute" else _midnight(now) + 86400 - now
             elif kind == "permission":
                 scope, delay = name, 3600
             else:
@@ -289,6 +300,7 @@ class Client:
         if (
             not isinstance(name, str)
             or (self._pool == "auction" and name not in AUCTION_APIS)
+            or (self._pool == "minute" and name not in MINUTE_APIS)
             or not re.fullmatch(r"[a-zA-Z0-9_]+", name)
             or type(rpm) is not int
             or rpm <= 0

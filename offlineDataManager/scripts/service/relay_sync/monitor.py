@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 
 from .plan import default_names
 from .store import encode
-from .transport import AUCTION_CAP
+from .transport import AUCTION_CAP, MINUTE_CAP, MINUTE_APIS
 from datetime import datetime
 
 DAILY_CAP = 1500
@@ -46,11 +46,15 @@ def quota(control, clock):
         used, latest = db.execute(
             "SELECT count(*),max(at) FROM calls WHERE at>=?", (midnight,)
         ).fetchone()
-        auction = 0
+        auction = minute = rolling = 0
         if "pool" in {r[1] for r in db.execute("PRAGMA table_info(calls)")}:
             auction = db.execute(
                 "SELECT count(*) FROM calls WHERE pool='auction' AND at>=?", (midnight,)
             ).fetchone()[0]
+            minute, rolling = db.execute(
+                "SELECT count(CASE WHEN at>=? THEN 1 END),count(*) FROM calls WHERE pool='minute' AND at>=?",
+                (midnight, clock.timestamp() - 86400),
+            ).fetchone()
         pace = {}
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auction_pace'"
@@ -66,10 +70,13 @@ def quota(control, clock):
         ).fetchall()
     return dict(
         calls=used,
-        regular_calls=used - auction,
-        remaining=max(0, DAILY_CAP - used + auction),
+        regular_calls=used - auction - minute,
+        remaining=max(0, DAILY_CAP - used + auction + minute),
         auction_calls=auction,
-        auction_pace=pace,
+        auction_pace={k: v for k, v in pace.items() if k not in MINUTE_APIS},
+        minute_pace={k: v for k, v in pace.items() if k in MINUTE_APIS},
+        minute_calls_24h=rolling,
+        minute_remaining=max(0, MINUTE_CAP - rolling),
         auction_remaining=max(0, AUCTION_CAP - auction),
         gates=gates,
         last_call=latest,
@@ -173,6 +180,7 @@ def inspect(root, control, meta, jobs, gaps, clock):
         at=clock.isoformat(),
         running=running,
         auction=auction_progress(control),
+        minutes=minute_progress(control),
         quota=q,
         last_checkpoint=checked,
         stalled=bool(running and last_activity and clock.timestamp() - last_activity > 600),
@@ -237,3 +245,13 @@ def markets(db, control):
         out.writerows(entries)
 
     atomic_write(target, write)
+
+
+def minute_progress(control):
+    path = control / "minutes.json"
+    if not path.is_file():
+        return {}
+    try:
+        return dict(json.loads(path.read_text()), locked=is_running(control, "minutes.lock"))
+    except (TypeError, ValueError):
+        return {"state": "invalid_checkpoint"}

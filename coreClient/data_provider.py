@@ -485,7 +485,7 @@ def get_oneMin(
     data_root: Optional[Union[str, Path]] = None,
     date_ranges: Optional[list] = None,
 ) -> pd.DataFrame:
-    """读取全市场完整1分钟OHLC Parquet数据。
+    """读取全市场完整1分钟OHLC数据。
 
     这是独立于 ``get_minute`` / ``policy_minute.db`` 的接口，不读取旧SQLite，
     也不进行在线回退。支持全市场单日、单股/多股单日和股票日期范围查询。
@@ -586,6 +586,9 @@ def _one_min_quality_summary(trade_date, quality, *, data_root=None, code_scoped
         except (OSError, ValueError):
             manifest = {}
 
+    if not manifest:
+        from core import one_min_years
+        manifest = one_min_years.manifest(base, day) or {}
     historical = manifest.get("historical_quality_audit") or {}
     source_audit = manifest.get("quality_audit") or {}
     source_audit_exceptions = None
@@ -782,34 +785,8 @@ def get_oneMin_quality(
     day = _to_yyyymmdd(trade_date)
     if ts_code and not ts_codes:
         frame = frame[frame["ts_code"].astype(str).str.upper() == str(ts_code).upper()].reset_index(drop=True)
-    partition_glob = str(base / f"year={day[:4]}" / f"month={day[4:6]}" /
-                          f"trade_date={day}" / "part-*.parquet")
-    # Older partitions lack per-bar sidecars. Expose the known zero-volume /
-    # positive-amount condition from stored values, clearly labeled as derived.
-    partition_files = list((base / f"year={day[:4]}" / f"month={day[4:6]}" /
-                            f"trade_date={day}").glob("part-*.parquet"))
-    if partition_files:
-        import duckdb
-        predicates = []
-        parameters = [partition_glob]
-        selected_codes = [str(code).upper() for code in ts_codes] if ts_codes else None
-        if selected_codes:
-            predicates.append("upper(ts_code) IN (" + ",".join("?" for _ in selected_codes) + ")")
-            parameters.extend(selected_codes)
-        elif ts_code:
-            predicates.append("upper(ts_code)=?")
-            parameters.append(str(ts_code).upper())
-        where_sql = " WHERE " + " AND ".join(predicates) if predicates else ""
-        with duckdb.connect(":memory:") as conn:
-            derived = conn.execute(
-                "SELECT trade_date, ts_code, time_idx, datetime, vol, amount "
-                "FROM read_parquet(?)" + where_sql +
-                (" AND " if where_sql else " WHERE ") +
-                "vol=0 AND amount>0 ORDER BY ts_code,time_idx",
-                parameters,
-            ).fetchdf()
-    else:
-        derived = pd.DataFrame(columns=["trade_date", "ts_code", "time_idx", "datetime", "vol", "amount"])
+    from offlineDataManager.scripts.core.one_min_store import zero_volume_warnings
+    derived = zero_volume_warnings(base, day, ts_code, ts_codes)
     if not derived.empty:
         existing_warning_keys = set()
         if not frame.empty:

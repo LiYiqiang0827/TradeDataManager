@@ -1,12 +1,4 @@
-"""全市场1分钟OHLC Parquet存储。
-
-数据与旧的 ``policy_minute.db`` 完全独立：
-
-* 原始CSV按交易日导入一个Parquet分区；
-* Parquet文件内部按 ``ts_code, datetime`` 排序；
-* 查询同时支持全市场单日和单股/多股日期范围；
-* 不提供SQLite或在线数据回退。
-"""
+"""全市场 1 分钟 OHLC。年度 DuckDB 启用后优先读取正式表，兼容尚未入库的日分区。"""
 from __future__ import annotations
 
 from collections import Counter
@@ -29,6 +21,7 @@ except ImportError as exc:  # pragma: no cover - environment error is explicit
     raise ImportError("oneMin存储需要 pyarrow，请先安装项目依赖") from exc
 
 from config.settings import ONE_MIN_CATALOG_PATH, ONE_MIN_PARQUET_ROOT
+from core import one_min_years as years
 from core.minute_control import connect_minute_writer, ensure_minute_control, record_minute_update
 
 
@@ -218,6 +211,7 @@ def scan_one_min_sources(
     pending = 0
     unchanged = 0
     groups = _select_source_files(source_root, start, end)
+    stored = years.days(base, [(day, day) for day in groups]) if groups else set()
     present_dates = set(groups)
     source_paths_seen = {str(path) for group in groups.values() for path in group["paths"]}
     duplicate_files = sum(max(0, len(group["paths"]) - 1) for group in groups.values())
@@ -255,6 +249,8 @@ def scan_one_min_sources(
                     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     manifest = None
+            if day in stored and not manifest:
+                manifest = years.manifest(base, day)
             row = conn.execute(
                 "SELECT source_path, source_size, source_mtime_ns, schema_version, status "
                 "FROM one_min_ingest_catalog WHERE trade_date=?",
@@ -268,13 +264,16 @@ def scan_one_min_sources(
                 and row[4] == "imported"
             )
             relocated_existing_source = bool(
-                row
+                (row or day in stored)
                 and manifest
                 and manifest.get("schema_version") == SCHEMA_VERSION
                 and int(manifest.get("source_size", -1)) == stat.st_size
-                and manifest.get("source_file") != str(path)
+                and (manifest.get("source_file") != str(path) or
+                     (day in stored and manifest.get("source_mtime_ns") == stat.st_mtime_ns))
                 and manifest.get("status") == "ok"
             )
+            if day in stored:
+                target = years.year_path(base, int(day[:4]))
             is_current = bool(target.is_file() and (same_registered_source or relocated_existing_source))
             new_status = "source_conflict" if group["conflict"] else ("imported" if is_current else "pending")
             if row is None:
@@ -416,16 +415,57 @@ def _discover_files(root: Path, start_date: str, end_date: str) -> list[Path]:
     return sorted(files)
 
 
-def list_one_min_dates(root: Optional[Union[str, Path]] = None) -> list[str]:
+def list_one_min_dates(root: Optional[Union[str, Path]] = None, *,
+                       start_date=None, end_date=None) -> list[str]:
     base = Path(root) if root is not None else ONE_MIN_PARQUET_ROOT
-    dates = set()
-    if not base.exists():
-        return []
-    for path in base.glob("year=*/month=*/trade_date=*"):
-        match = _DATE_RE.search(path.name)
-        if match and any(path.glob("part-*.parquet")):
-            dates.add(match.group(1))
+    start = normalize_trade_date(start_date) if start_date is not None else "00000000"
+    end = normalize_trade_date(end_date) if end_date is not None else "99999999"
+    dates = years.days(base, [(start, end)])
+    for folder in base.glob("year=*"):
+        year = folder.name[5:]
+        if start[:4] <= year <= end[:4]:
+            for path in folder.glob("month=*/trade_date=*"):
+                match = _DATE_RE.search(path.name)
+                if match and start <= match.group(1) <= end and any(path.glob("part-*.parquet")):
+                    dates.add(match.group(1))
     return sorted(dates)
+
+
+def _read_bars(base, ranges, codes, selected, *, quality_only=False):
+    """Prefer committed days. A legacy file may supply a missing day, never a second copy."""
+    frames = []
+    files = {path for lo, hi in ranges for path in _discover_files(base, lo, hi)}
+
+    def fetch(conn, source, windows, params):
+        where = ["(" + " OR ".join("trade_date BETWEEN ? AND ?" for _ in windows) + ")"]
+        params.extend(int(day) for pair in windows for day in pair)
+        if codes:
+            where.append("ts_code IN (" + ",".join("?" for _ in codes) + ")")
+            params.extend(codes)
+        if quality_only:
+            where.append("vol = 0 AND amount > 0")
+        sql = f"SELECT {','.join(selected)} FROM {source} WHERE {' AND '.join(where)}"
+        frames.append(conn.execute(sql, params).fetchdf())
+
+    for path, windows in years.databases(base, ranges):
+        with duckdb.connect(str(path), read_only=True) as conn:
+            if files:
+                stored = {str(row[0]) for row in conn.execute("SELECT trade_date FROM one_min_days").fetchall()}
+                files = {f for f in files if f.parent.name[-8:] not in stored}
+            fetch(conn, "one_min", windows, [])
+    if files:
+        with duckdb.connect(":memory:") as conn:
+            fetch(conn, "read_parquet(?, hive_partitioning=false)", ranges,
+                  [[str(path) for path in sorted(files)]])
+    if not frames:
+        return _empty_frame(selected)
+    return frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
+
+
+def zero_volume_warnings(base, day, ts_code=None, ts_codes=None):
+    return _read_bars(base, [(day, day)], _normalize_codes(ts_code, ts_codes),
+                      ["trade_date", "ts_code", "time_idx", "datetime", "vol", "amount"],
+                      quality_only=True)
 
 
 def get_one_min(
@@ -441,7 +481,7 @@ def get_one_min(
     """读取全市场1分钟OHLC数据，不访问旧SQLite，不联网补数。
 
     全市场查询必须指定 ``trade_date``；传入股票代码后可以省略日期，
-    此时读取当前Parquet数据集中的全部可用交易日。
+    此时读取全部可用交易日。
     """
     base = Path(root) if root is not None else ONE_MIN_PARQUET_ROOT
     codes = _normalize_codes(ts_code, ts_codes)
@@ -474,12 +514,12 @@ def get_one_min(
         unknown = sorted(set(columns) - set(STANDARD_COLUMNS))
         if unknown:
             raise ValueError(f"未知oneMin字段: {unknown}")
-    if not base.exists():
+    if not base.exists() and not years.active(base):
         raise FileNotFoundError(f"oneMin Parquet目录不存在或外置硬盘未挂载: {base}")
 
     available = None
     if ranges is None and trade_date is None and (start_date is None or end_date is None):
-        available = list_one_min_dates(base)
+        available = list_one_min_dates(base, start_date=start_date, end_date=end_date)
         if not available:
             return _empty_frame(columns)
     if ranges is not None:
@@ -495,27 +535,10 @@ def get_one_min(
         raise ValueError(f"start_date不能晚于end_date: {start}>{end}")
 
     ranges = ranges or [(start, end)]
-    files = sorted({path for lo, hi in ranges for path in _discover_files(base, lo, hi)})
-    if not files:
-        return _empty_frame(columns)
     if not codes and start != end:
         raise ValueError("全市场oneMin查询只允许单个trade_date；日期范围查询必须指定股票代码")
     selected = list(columns) if columns is not None else STANDARD_COLUMNS
-    # DuckDB对跨大量日文件的Parquet行组过滤显著快于逐文件PyArrow Dataset扫描。
-    # 字段名经过白名单校验，条件值始终参数化。
-    # Pass the selected files, not the full-history glob. DuckDB otherwise opens
-    # hundreds of irrelevant Parquet footers before applying the date predicate.
-    where = ["(" + " OR ".join("trade_date BETWEEN ? AND ?" for _ in ranges) + ")"]
-    params: list = [[str(path) for path in files], *[int(day) for pair in ranges for day in pair]]
-    if codes:
-        where.append("ts_code IN (" + ",".join("?" for _ in codes) + ")")
-        params.extend(codes)
-    sql = (
-        f"SELECT {','.join(selected)} FROM read_parquet(?, hive_partitioning=false) "
-        f"WHERE {' AND '.join(where)}"
-    )
-    with duckdb.connect(":memory:") as conn:
-        frame = conn.execute(sql, params).fetchdf()
+    frame = _read_bars(base, ranges, codes, selected)
     if "datetime" in frame.columns:
         # A bounded file set can infer ns instead of us; keep the public type stable.
         frame["datetime"] = frame["datetime"].astype("datetime64[us]")
@@ -607,7 +630,7 @@ def import_one_min_csv(
     *,
     overwrite: bool = False,
 ) -> dict:
-    """幂等导入单个全市场日CSV，成功后原子替换目标Parquet和清单。"""
+    """幂等导入单个全市场日 CSV，校验后发布到当前存储。"""
     source_path = Path(csv_path)
     if not source_path.is_file():
         raise FileNotFoundError(source_path)
@@ -616,8 +639,9 @@ def import_one_min_csv(
     target_dir = _partition_dir(base, trade_date)
     target = target_dir / "part-000.parquet"
     manifest_path = _manifest_path(base, trade_date)
-    if target.exists() and manifest_path.exists() and not overwrite:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    stored = years.manifest(base, trade_date)
+    if not overwrite and (stored or (target.exists() and manifest_path.exists())):
+        manifest = stored or json.loads(manifest_path.read_text(encoding="utf-8"))
         stat = source_path.stat()
         if (
             manifest.get("schema_version") == SCHEMA_VERSION
@@ -684,13 +708,13 @@ def import_one_min_csv(
         with duckdb.connect(":memory:") as conn:
             duplicate_keys = conn.execute(
                 f"SELECT COUNT(*) FROM ("
-                f"SELECT ts_code, datetime FROM read_parquet('{escaped_input}') "
+                f"SELECT ts_code, datetime FROM read_parquet('{escaped_input}', hive_partitioning=false) "
                 f"GROUP BY ts_code, datetime HAVING COUNT(*) > 1)"
             ).fetchone()[0]
             if duplicate_keys:
                 raise ValueError(f"发现重复分钟主键组: {duplicate_keys}")
             conn.execute(
-                f"COPY (SELECT * FROM read_parquet('{escaped_input}') "
+                f"COPY (SELECT * FROM read_parquet('{escaped_input}', hive_partitioning=false) "
                 f"ORDER BY ts_code, datetime) TO '{escaped_output}' "
                 f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 131072)"
             )
@@ -722,7 +746,12 @@ def import_one_min_csv(
             "imported_at": datetime.now(timezone.utc).isoformat(),
         }
         temp_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        temp_target.replace(target)
+        if years.active(base):
+            database = years.publish(base, temp_target, manifest)
+            manifest["target_file"] = str(database)
+            temp_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            temp_target.replace(target)
         temp_manifest.replace(manifest_path)
         manifest["action"] = "imported"
         return manifest

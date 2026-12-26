@@ -1,0 +1,545 @@
+"""Resumable Tushare 1min raw archive with a local catalog and verified cold storage."""
+
+from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timedelta
+from pathlib import Path
+import fcntl, hashlib, json, os, re, shutil, sqlite3, threading, time
+from .auction import BASE, credentials, outside_daily, save_json, sessions
+from .monitor import is_running, read_db
+from .store import CST, now, read
+from .transport import Client, MINUTE_CAP, MINUTE_RPM, MINUTE_APIS, RelayError
+
+STOCK, ETF = "stk_mins", "etf_mins"
+COLUMNS = "ts_code trade_time open close high low vol amount".split()
+CLOCKS = {f"{m//60:02}:{m%60:02}:00" for m in [*range(570, 691), *range(781, 901)]}
+STANDARD = CLOCKS - {"09:30:00"}
+CUT = "20260101"
+GIB = 1024**3
+
+
+def cold_root(control):
+    cfg = json.loads((control / "minute_storage.json").read_text())
+    mount = Path(cfg["mount"])
+    root = mount / "TradingDatabase"
+    if (
+        cfg.get("cutover") != CUT
+        or not mount.is_absolute()
+        or not mount.is_mount()
+        or mount.is_symlink()
+        or root.is_symlink()
+        or not (root / ".tdm-volume").is_file()
+        or (root / ".tdm-volume").read_text() != cfg["marker"]
+    ):
+        raise RelayError("archive_offline")
+    path = root / "offline/tushare_minutes"
+    if not path.is_dir() or path.resolve() != path or path.stat().st_dev != mount.stat().st_dev:
+        raise RelayError("archive_offline")
+    return path
+
+
+def catalog(root):
+    root.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(root / "catalog.sqlite3", timeout=20)
+    db.executescript(
+        """
+    PRAGMA journal_mode=WAL;
+    PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS plan(day TEXT PRIMARY KEY, end TEXT);
+    CREATE TABLE IF NOT EXISTS jobs(
+        id INTEGER PRIMARY KEY, api TEXT, code TEXT, lo TEXT, hi TEXT, priority INTEGER,
+        state TEXT DEFAULT 'pending',attempts INTEGER DEFAULT 0,retry REAL DEFAULT 0,
+        n INTEGER DEFAULT 0,days INTEGER DEFAULT 0,short INTEGER DEFAULT 0,
+        checked TEXT, file TEXT, pos INTEGER, size INTEGER, digest TEXT,
+        UNIQUE(api,code,lo,hi));
+    CREATE INDEX IF NOT EXISTS queue ON jobs(priority,id) WHERE state!='ok' AND attempts<3;
+    CREATE INDEX IF NOT EXISTS lookup ON jobs(api,code,hi);
+    CREATE INDEX IF NOT EXISTS by_api_queue ON jobs(api,priority,id) WHERE state!='ok' AND attempts<3;
+    CREATE TABLE IF NOT EXISTS gaps(
+        api TEXT, code TEXT, day TEXT, kind TEXT, job_id INTEGER,
+        PRIMARY KEY(api,code,day)) WITHOUT ROWID;
+    CREATE VIEW IF NOT EXISTS published AS SELECT * FROM jobs WHERE state='ok';
+    """
+    )
+    return db
+
+
+def windows(dates):
+    # No range straddles the storage boundary or exceeds 32 * 241 = 7712 rows.
+    for group in ([d for d in dates if d < CUT], [d for d in dates if d >= CUT]):
+        for i in range(0, len(group), 32):
+            block = group[i : i + 32]
+            yield block[0], block[-1]
+
+
+def universe(offline):
+    stocks = {}
+    with read_db(offline / "db_cn_basic.db") as src:
+        for code, lo in src.execute("SELECT ts_code,list_date FROM tbl_cn_basic"):
+            stocks[code] = (lo or "20150101", "99991231")
+    root = offline / "tushare_relay"
+    etfs = {}
+    with read_db(root / "catalog.sqlite3") as db:
+        for api, status in (("stock_basic", "D"), ("etf_basic", "D"), ("etf_basic", "L")):
+            day = db.execute(
+                "SELECT max(day) FROM heads WHERE api=? AND variant=?", (api, status)
+            ).fetchone()[0]
+            if not day:
+                raise RelayError("missing_universe")
+            for r in read(api, day, status, root=root).itertuples(index=False):
+                if not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", r.ts_code):
+                    continue
+                dest = stocks if api == "stock_basic" else etfs
+                if r.ts_code not in dest:
+                    dest[r.ts_code] = (
+                        (
+                            r.list_date
+                            if isinstance(r.list_date, str) and r.list_date.isdigit()
+                            else (getattr(r, "setup_date", None) or "20150101")
+                        ),
+                        (
+                            r.delist_date
+                            if isinstance(getattr(r, "delist_date", None), str)
+                            and r.delist_date.isdigit()
+                            else "99991231"
+                        ),
+                    )
+    if len(stocks) < 1000 or len(etfs) < 200:
+        raise RelayError("short_universe")
+    return {STOCK: stocks, ETF: etfs}
+
+
+def plan(db, dates, lists):
+    last = db.execute("SELECT max(end) FROM plan").fetchone()[0]
+    todo = [d for d in dates if not last or d > last]
+    if not todo:
+        return
+    spans = list(windows(todo)) if not last else [(d, d) for d in todo]
+    # Alternate newest and earliest blocks within each asset. New trading days always win.
+    with db:
+        for i, (lo, hi) in enumerate(spans):
+            priority = min(2 * i + 1, 2 * (len(spans) - 1 - i))
+            for api, symbols in lists.items():
+                db.executemany(
+                    "INSERT OR IGNORE INTO jobs(api,code,lo,hi,priority) VALUES(?,?,?,?,?)",
+                    (
+                        (
+                            api,
+                            code,
+                            lo,
+                            hi,
+                            (
+                                -int(lo)
+                                if last
+                                else priority + (0 if api == STOCK else 100000) + (rank // 48) * 2
+                            ),
+                        )
+                        for rank, (code, (start, end)) in enumerate(sorted(symbols.items()))
+                        if start <= hi and end >= lo
+                    ),
+                )
+            db.execute("INSERT INTO plan VALUES(?,?)", (lo, hi))
+
+
+def encode_page(fields, rows, more, code, lo, hi, valid):
+    if more or len(rows) >= 8000:
+        raise RelayError("truncated")
+    if not rows:
+        raise RelayError("empty")
+    if set(fields) != set(COLUMNS) or len(fields) != len(COLUMNS):
+        raise RelayError("schema")
+    ix = [fields.index(c) for c in COLUMNS]
+    cols = list(zip(*rows))
+    sym, times, *values = [cols[i] for i in ix]
+    if set(sym) != {code}:
+        raise RelayError("scope")
+    if len(set(times)) != len(rows):
+        raise RelayError("duplicate")
+    byday = {}
+    for t in times:
+        day = t[:10].replace("-", "")
+        if len(t) != 19 or not lo <= day <= hi or day not in valid or t[11:] not in CLOCKS:
+            raise RelayError("session")
+        byday.setdefault(day, set()).add(t[11:])
+    short = sum(s != CLOCKS and s != STANDARD for s in byday.values())
+    ordered = sorted(zip(sym, times, *values), key=lambda r: r[1])
+    return ordered, byday, short
+
+
+def path_for(root, control, lo):
+    result = cold_root(control) if lo < CUT else root
+    if shutil.disk_usage(result).free < 18 * GIB:
+        raise RelayError("low_disk")
+    return result
+
+
+def fingerprint(rows):
+    # Stable for numeric columns that SQLite stores as REAL instead of INTEGER.
+    normal = [[r[0], r[1], *[None if v is None else float(v) for v in r[2:]]] for r in rows]
+    raw = json.dumps(normal, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+def load_block(folder, names, code, lo, hi):
+    values = []
+    for name in names.split(","):
+        if not re.fullmatch(r"(stk|etf)_mins-[0-9]{4}\.sqlite3", name):
+            raise ValueError("invalid archive path")
+        with read_db(folder / name) as src:
+            values.extend(
+                src.execute(
+                    """SELECT ts_code,trade_time,open,close,high,low,vol,amount
+                 FROM bars WHERE ts_code=? AND trade_time BETWEEN ? AND ? ORDER BY trade_time""",
+                    (code, stamp(lo) + " 00:00:00", stamp(hi) + " 23:59:59"),
+                )
+            )
+    return values
+
+
+def publish(db, root, control, job, page, valid, *, migrating=False):
+    from itertools import groupby
+
+    idx, api, code, lo, hi = job
+    rows, days, short = encode_page(*page, code, lo, hi, valid)
+    digest, size = fingerprint(rows)
+    names = []
+    if lo < CUT <= hi:
+        raise RelayError("mixed_storage")
+    folder = path_for(root, control, lo)
+    for year, group in groupby(rows, lambda r: r[1][:4]):
+        name = f"{api}-{year}.sqlite3"
+        names.append(name)
+        # One writer, real SQL columns. The catalog checkpoint follows durable readback.
+        with closing(sqlite3.connect(folder / name, timeout=20)) as dst:
+            dst.execute("PRAGMA journal_mode=PERSIST")
+            dst.execute("PRAGMA synchronous=FULL")
+            dst.execute("PRAGMA journal_size_limit=4194304")
+            dst.execute(
+                """CREATE TABLE IF NOT EXISTS bars(
+                ts_code TEXT NOT NULL,trade_time TEXT NOT NULL,open REAL,close REAL,
+                high REAL,low REAL,vol INTEGER,amount REAL,
+                PRIMARY KEY(ts_code,trade_time)) WITHOUT ROWID"""
+            )
+            with dst:
+                dst.executemany("INSERT OR IGNORE INTO bars VALUES(?,?,?,?,?,?,?,?)", group)
+    name = ",".join(names)
+    if load_block(folder, name, code, lo, hi) != rows:
+        raise RelayError("readback")
+    expected = set()
+    basic = root.parent / "db_cn_basic.db"
+    if api == STOCK and basic.exists():
+        with read_db(basic) as prices:
+            expected = {
+                d
+                for (d,) in prices.execute(
+                    "SELECT trade_date FROM tbl_cn_day WHERE ts_code=? AND trade_date BETWEEN ? AND ? AND vol>0",
+                    (code, lo, hi),
+                )
+            }
+    with db:
+        db.executemany(
+            "DELETE FROM gaps WHERE api=? AND code=? AND day=?", ((api, code, d) for d in days)
+        )
+        db.executemany(
+            "INSERT OR REPLACE INTO gaps VALUES(?,?,?,?,?)",
+            (
+                (api, code, d, "short", idx)
+                for d, clocks in days.items()
+                if clocks != CLOCKS and clocks != STANDARD
+            ),
+        )
+        for day in expected - days.keys():
+            db.execute(
+                "INSERT OR REPLACE INTO gaps VALUES(?,?,?,?,?)", (api, code, day, "missing", idx)
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO jobs(api,code,lo,hi,priority,retry) VALUES(?,?,?,?,?,?)",
+                (api, code, day, day, -1, time.time() + 43200),
+            )
+        db.execute(
+            """UPDATE jobs SET state='ok',attempts=attempts+?,n=?,days=?,short=?,
+            checked=CASE WHEN ? THEN checked ELSE ? END,file=?,pos=NULL,size=?,digest=? WHERE id=?""",
+            (
+                0 if migrating else 1,
+                len(rows),
+                len(days),
+                short,
+                int(migrating),
+                now(),
+                name,
+                size,
+                digest,
+                idx,
+            ),
+        )
+    return len(rows), len(days), short, size
+
+
+def unpack_legacy(data):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pq.ParquetFile(pa.BufferReader(data)).read()
+    return table.column_names, list(zip(*(c.to_pylist() for c in table.columns))), False
+
+
+def read_pack(folder, name, pos, size, digest):
+    if not re.fullmatch(r"(stk|etf)_mins-\d{4}-\d{5}\.pack", name):
+        raise ValueError("bad pack name")
+    with open(folder / name, "rb") as f:
+        f.seek(pos)
+        data = f.read(size)
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("corrupt pack")
+    return unpack_legacy(data)
+
+
+def migrate(db, root, control, dates):
+    existing = db.execute(
+        """SELECT id,api,code,lo,hi,file,pos,size,digest FROM published
+        WHERE file LIKE '%.pack' ORDER BY id"""
+    ).fetchall()
+    for r in existing:
+        folder = path_for(root, control, r[3])
+        page = read_pack(folder, *r[5:])
+        publish(db, root, control, r[:5], page, set(dates), migrating=True)
+    return len(existing)
+
+
+def read_minutes(code, start, end, api=STOCK, *, root=None, control=None, as_of=None):
+    """Exact local 1min bars, incl. 09:30. Fail closed on missing media or inconsistent content."""
+    import pandas as pd
+
+    if api not in MINUTE_APIS or start > end:
+        raise ValueError("invalid minute selection")
+    if as_of is not None:
+        at = datetime.fromisoformat(as_of)
+        if at.tzinfo is None:
+            raise ValueError("as_of needs offset")
+        as_of = at.astimezone(CST).isoformat(timespec="microseconds")
+    root = (
+        root
+        or Path(os.environ.get("TRADING_DATABASE_ROOT", Path.home() / "TradingDatabase"))
+        / "offline/tushare_minutes"
+    )
+    control = control or BASE / ".runtime/relay_control"
+    result = []
+    checked = []
+    with read_db(root / "catalog.sqlite3") as db:
+        for lo, hi, name, pos, size, digest, at in db.execute(
+            """SELECT lo,hi,file,pos,size,digest,checked FROM published
+            WHERE api=? AND code=? AND lo<=? AND hi>=? AND (? IS NULL OR checked<=?) ORDER BY lo""",
+            (api, code, end, start, as_of, as_of),
+        ):
+            folder = cold_root(control) if lo < CUT else root
+            if name.endswith(".pack"):
+                rows = read_pack(folder, name, pos, size, digest)[1]
+            else:
+                rows = load_block(folder, name, code, lo, hi)
+                if fingerprint(rows)[0] != digest:
+                    raise ValueError("corrupt minute data")
+            result.extend(r for r in rows if start <= r[1][:10].replace("-", "") <= end)
+            checked.append(at)
+    if not result:
+        raise KeyError((api, code, start, end))
+    df = pd.DataFrame(result, columns=COLUMNS).sort_values("trade_time").reset_index(drop=True)
+    df.attrs.update(source="tushare_relay", checked_at=max(checked), freq="1min", adjusted=False)
+    return df
+
+
+def stamp(day):
+    return f"{day[:4]}-{day[4:6]}-{day[6:]}"
+
+
+def upcoming(db, online, clock, denied=()):
+    # New daily work first, then one ETF range for every four stock ranges.
+    clause = "" if online else " AND lo>='20260101'"
+    groups = {}
+    for api in MINUTE_APIS:
+        if api in denied:
+            groups[api] = []
+            continue
+        groups[api] = db.execute(
+            """SELECT id,api,code,lo,hi FROM jobs WHERE api=?
+            AND state!='ok' AND attempts<3 AND retry<=?"""
+            + clause
+            + " ORDER BY priority,id LIMIT 100",
+            (api, clock),
+        ).fetchall()
+    stocks, etfs = groups[STOCK], groups[ETF]
+    ordered = []
+    while (stocks or etfs) and len(ordered) < 100:
+        ordered.extend(stocks[:4])
+        del stocks[:4]
+        if etfs:
+            ordered.append(etfs.pop(0))
+    return ordered[:100]
+
+
+def worker(root, control, db, dates, report, checkpoint):
+    valid = set(dates)
+    until = time.monotonic() + 25 * 60
+    local = threading.local()
+    clients = []
+    denied = set()
+
+    def fetch(job):
+        _, api, code, lo, hi = job
+        if not hasattr(local, "client"):
+            local.client = make_client(control)
+            clients.append(local.client)
+        return local.client.fetch(
+            api,
+            dict(
+                ts_code=code,
+                freq="1min",
+                start_date=stamp(lo) + " 09:00:00",
+                end_date=stamp(hi) + " 15:00:00",
+                limit=8000,
+            ),
+            rpm=MINUTE_APIS[api],
+        )
+
+    for api in MINUTE_APIS:
+        values = db.execute(
+            """SELECT count(*),sum(state='ok'),sum(n),sum(days),sum(short),sum(size),
+        sum(state!='ok' AND attempts>=3) FROM jobs WHERE api=?""",
+            (api,),
+        ).fetchone()
+        report[api] = dict(
+            zip(
+                ("planned", "published", "rows", "symbol_days", "short_days", "bytes", "unresolved"),
+                [x or 0 for x in values],
+            )
+        )
+    checkpoint()
+    try:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            while time.monotonic() < until:
+                if not outside_daily(datetime.now(CST)) or is_running(control):
+                    return "deferred"
+                if shutil.disk_usage(root).free < 18 * GIB:
+                    return "low_disk"
+                try:
+                    path_for(root, control, "20150101")
+                    report["archive"] = "online"
+                except (OSError, RelayError):
+                    report["archive"] = "unavailable"
+                jobs = upcoming(db, report["archive"] == "online", time.time(), denied)
+                if not jobs:
+                    return "idle" if report["archive"] == "online" else "archive_offline"
+                for i in range(0, len(jobs), 5):
+                    if (
+                        time.monotonic() >= until
+                        or not outside_daily(datetime.now(CST))
+                        or is_running(control)
+                    ):
+                        return "deferred"
+                    batch = [j for j in jobs[i : i + 5] if j[1] not in denied]
+                    if not batch:
+                        continue
+                    futures = [pool.submit(fetch, j) for j in batch]
+                    stop = None
+                    for job, future in zip(batch, futures):
+                        idx, api, code, lo, hi = job
+                        stats = report[api]
+                        try:
+                            page = future.result()
+                            n, d, s, b = publish(db, root, control, job, page, valid)
+                            for k, v in zip(
+                                ("published", "rows", "symbol_days", "short_days", "bytes"),
+                                (1, n, d, s, b),
+                            ):
+                                stats[k] += v
+                            state = "ok"
+                        except RelayError as e:
+                            state = e.kind
+                            if state == "permission":
+                                denied.add(api)
+                                report["permission_blocked"] = sorted(denied)
+                            elif state in (
+                                "rate",
+                                "budget",
+                                "transient",
+                                "state",
+                                "archive_offline",
+                                "low_disk",
+                            ):
+                                stop = state
+                            else:
+                                with db:
+                                    db.execute(
+                                        "UPDATE jobs SET state=?,checked=?,attempts=attempts+1,retry=? WHERE id=?",
+                                        (state, now(), time.time() + 43200, idx),
+                                    )
+                        report["last"] = [api, code, lo, hi, state]
+                        totals = report["outcomes"]
+                        totals[state] = totals.get(state, 0) + 1
+                    report["gaps"] = dict(db.execute("SELECT kind,count(*) FROM gaps GROUP BY kind"))
+                    checkpoint()
+                    if stop:
+                        return stop
+    finally:
+        for c in clients:
+            c.close()
+    return "deferred"
+
+
+def make_client(control):
+    return Client(
+        credentials(control.parent / "relay.url"),
+        credentials(control.parent / "relay.token"),
+        control,
+        minutes=True,
+        rpm=MINUTE_RPM,
+        daily_cap=MINUTE_CAP,
+    )
+
+
+def main():
+    os.umask(0o077)
+    offline = Path(os.environ.get("TRADING_DATABASE_ROOT", Path.home() / "TradingDatabase")) / "offline"
+    root = offline / "tushare_minutes"
+    control = BASE / ".runtime/relay_control"
+    with (control / "minutes.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 75
+        report = dict(started=now(), state="planning", outcomes={})
+
+        def checkpoint():
+            report["at"] = now()
+            save_json(control / "minutes.json", report)
+
+        try:
+            clock = datetime.now(CST)
+            cutoff = clock.date() - timedelta(days=int((clock.hour, clock.minute) < (21, 30)))
+            with closing(catalog(root)) as db, closing(
+                Client(
+                    credentials(control.parent / "relay.url"),
+                    credentials(control.parent / "relay.token"),
+                    control,
+                    auction=True,
+                    rpm=100,
+                    daily_cap=100000,
+                )
+            ) as calendar:
+                dates = sessions(control, cutoff, calendar)
+                report["migrated"] = migrate(db, root, control, dates)
+                if db.execute("SELECT max(end) FROM plan").fetchone()[0] != dates[-1]:
+                    plan(db, dates, universe(offline))
+                report.update(state="running", latest=dates[-1])
+                report["state"] = worker(root, control, db, dates, report, checkpoint)
+        except RelayError as e:
+            report["state"] = e.kind
+        except Exception as e:
+            report["state"] = type(e).__name__
+        checkpoint()
+        print(json.dumps(report), flush=True)
+        return 0 if report["state"] in ("idle", "deferred") else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

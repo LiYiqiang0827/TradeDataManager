@@ -10,15 +10,19 @@ from pathlib import Path
 import duckdb
 
 from audit_core_daily_tables import _write_json
+from core import one_min_years as years
 
 
 def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _manifest_inventory(root: Path) -> tuple[list[tuple[str, Path, dict]], dict]:
+def _manifest_inventory(root: Path, *, include=None) -> tuple[list[tuple[str, Path, dict]], dict]:
     parts = sorted(root.glob("year=*/month=*/trade_date=*/part-*.parquet"))
     manifests = sorted((root / "_manifest").glob("trade_date=*.json"))
+    if include is not None:
+        parts = [p for p in parts if include(p.parent.name.split("=", 1)[1])]
+        manifests = [p for p in manifests if include(p.stem.split("=", 1)[1])]
     by_date = {}
     for path in manifests:
         item = json.loads(path.read_text(encoding="utf-8"))
@@ -70,16 +74,69 @@ def _manifest_inventory(root: Path) -> tuple[list[tuple[str, Path, dict]], dict]
     return canonical_rows, summary
 
 
+def _scan_year(con, path, lo, hi, state, output):
+    """Count physical rows and codes per day independently of the stored day metadata."""
+    state["current_date"] = lo
+    _write_json(output, state)
+    con.execute("ATTACH '" + str(path).replace("'", "''") + "' AS bars_db (READ_ONLY)")
+    try:
+        bounds = [int(lo), int(hi)]
+        expected = con.execute(
+            "SELECT trade_date,row_count,stock_count,manifest FROM bars_db.one_min_days "
+            "WHERE trade_date BETWEEN ? AND ? ORDER BY trade_date", bounds
+        ).fetchall()
+        con.execute(
+            "CREATE OR REPLACE TEMP TABLE year_counts AS "
+            "SELECT trade_date,ts_code,count(*) AS n FROM bars_db.one_min "
+            "WHERE trade_date BETWEEN ? AND ? GROUP BY trade_date,ts_code", bounds
+        )
+        actual = con.execute(
+            "SELECT trade_date,sum(n),count(*) FROM year_counts GROUP BY trade_date ORDER BY trade_date"
+        ).fetchall()
+        if [row[:3] for row in expected] != actual:
+            raise RuntimeError(f"one_min / one_min_days count mismatch: {path} {lo}..{hi}")
+        for day, rows, stocks, raw in expected:
+            meta = json.loads(raw)
+            if (str(meta["trade_date"]) != str(day) or meta["status"] != "ok" or
+                    int(meta["rows"]) != rows or int(meta["stock_count"]) != stocks):
+                raise RuntimeError(f"one_min_days manifest mismatch: {path} {day}")
+            state["per_date"][str(day)] = {
+                "physical_rows": rows, "distinct_code_days": stocks, "manifest_rows": meta["rows"],
+                "manifest_stock_count": meta["stock_count"], "manifest_status": meta["status"],
+            }
+            state["physical_rows_scanned"] += rows
+            state["code_day_rows_inserted"] += stocks
+            state["completed_dates"] += 1
+        con.execute("INSERT INTO one_min_code_days SELECT ts_code,trade_date::VARCHAR FROM year_counts")
+        con.execute("DROP TABLE year_counts")
+        state["current_date"] = None
+        _write_json(output, state)
+    finally:
+        con.execute("DETACH bars_db")
+
+
 def run(parquet_root: Path, duckdb_keys: Path, output: Path, start: str, end: str,
         memory_limit: str = "1GB") -> dict:
     output.parent.mkdir(parents=True, exist_ok=True)
-    partitions, inventory = _manifest_inventory(parquet_root)
+    active = years.active(parquet_root)
+    databases = list(years.databases(parquet_root, [(start, end)]))
+    if active:
+        stored = years.days(parquet_root, [(start, end)])
+        partitions, inventory = _manifest_inventory(
+            parquet_root, include=lambda day: start <= day <= end and day not in stored
+        )
+        inventory.update({"year_databases": [str(path) for path, _ in databases],
+                          "year_database_dates": len(stored),
+                          "parquet_scope": "only dates in range absent from the year databases"})
+    else:
+        partitions, inventory = _manifest_inventory(parquet_root)
     issues = inventory["path_issues"]
     if any(issues.values()) or inventory["canonical_glob_part_files"] != inventory["manifest_dates"]:
         raise RuntimeError("canonical part/manifest inventory is inconsistent; no Parquet scan started")
     state = {
         "status": "running",
-        "mode": "canonical_parquet_code_day_projection_only",
+        "mode": ("canonical_duckdb_code_day_projection" if active
+                 else "canonical_parquet_code_day_projection_only"),
         "parquet_root": str(parquet_root),
         "daily_keys_duckdb": str(duckdb_keys),
         "start_date": start,
@@ -99,6 +156,9 @@ def run(parquet_root: Path, duckdb_keys: Path, output: Path, start: str, end: st
     existing = con.execute("SELECT COUNT(*) FROM one_min_code_days").fetchone()[0]
     if existing:
         raise RuntimeError("temporary one_min_code_days table is not empty; choose a fresh DuckDB key file")
+    for path, windows in databases:
+        for lo, hi in windows:
+            _scan_year(con, path, lo, hi, state, output)
     for day, path, manifest in partitions:
         if day < start or day > end:
             continue

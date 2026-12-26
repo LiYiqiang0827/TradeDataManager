@@ -58,5 +58,39 @@ class OneMinuteCodeDayCoverageTests(unittest.TestCase):
             self.assertEqual(result["comparison"]["one_min_code_days_missing_daily"], 1)
 
 
+    def test_active_uses_annual_bars_ignores_old_paths_and_checks_physical_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "parquet/schema_v2"
+            hot = Path(tmp) / "years"
+            hot.mkdir()
+            (hot / "ACTIVE").touch()
+            manifest = {"trade_date": "20260512", "rows": 3, "stock_count": 2, "status": "ok",
+                        "target_file": "retired-part.parquet"}
+            folder = root / "_manifest"
+            folder.mkdir(parents=True)
+            (folder / "trade_date=20260512.json").write_text(json.dumps(manifest))
+            with duckdb.connect(str(hot / "2026.duckdb")) as db:
+                db.execute("CREATE TABLE one_min(ts_code VARCHAR, trade_date INTEGER)")
+                db.execute("INSERT INTO one_min VALUES ('A',20260512),('A',20260512),('B',20260512)")
+                db.execute("CREATE TABLE one_min_days AS SELECT 20260512 AS trade_date, "
+                           "3 AS row_count, 2 AS stock_count, ? AS manifest", [json.dumps(manifest)])
+            def audit(name):
+                keys = Path(tmp) / name
+                with duckdb.connect(str(keys)) as db:
+                    db.execute("CREATE TABLE daily(ts_code VARCHAR,trade_date VARCHAR)")
+                    db.execute("INSERT INTO daily VALUES ('A','20260512'),('C','20260512')")
+                return AUDIT.run(root, keys, Path(tmp)/"result.json", "20260512", "20260512", "128MB")
+            result = audit("first.duckdb")
+            self.assertEqual(result["inventory"]["year_database_dates"], 1)
+            self.assertEqual(result["physical_rows_scanned"], 3)
+            self.assertEqual(result["code_day_rows_inserted"], 2)
+            self.assertEqual(result["comparison"]["daily_code_days_missing_one_min"], 1)
+            self.assertEqual(result["comparison"]["one_min_code_days_missing_daily"], 1)
+            with duckdb.connect(str(hot / "2026.duckdb")) as db:
+                db.execute("INSERT INTO one_min VALUES ('B',20260512)")
+            with self.assertRaisesRegex(RuntimeError, "count mismatch"):
+                audit("corrupt.duckdb")
+
+
 if __name__ == "__main__":
     unittest.main()

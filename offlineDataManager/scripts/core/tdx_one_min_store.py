@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from config.settings import ONE_MIN_CATALOG_PATH, ONE_MIN_PARQUET_ROOT
+from core import one_min_years as years
 from core.minute_control import connect_minute_writer, record_minute_update
 from core.one_min_store import (
     SCHEMA_VERSION, STANDARD_COLUMNS, _manifest_path, _open_catalog,
@@ -90,6 +91,8 @@ def remove_one_min_partition(
     base = Path(root) if root is not None else ONE_MIN_PARQUET_ROOT
     partition = _partition_dir(base, day)
     manifest = _manifest_path(base, day)
+    if years.manifest(base, day):
+        raise RuntimeError(f"拒绝自动删除正式年度库中的交易日，请核对交易日历: {day}")
     existed = partition.exists() or manifest.exists()
     shutil.rmtree(partition, ignore_errors=True)
     manifest.unlink(missing_ok=True)
@@ -463,11 +466,25 @@ def finalize_tdx_one_min_day(
         trade_date=day, columns=["ts_code", "trade_date", "adj_factor"]
     )
     references = []
-    if target.is_file():
-        escaped_old = str(target).replace("'", "''")
+    stored = years.manifest(base, day)
+    previous = None
+    if stored:
+        path = years.year_path(base, int(day[:4]))
+        previous = f"(SELECT * FROM previous_year.one_min WHERE trade_date={int(day)})"
+        if not manifest_path.exists():
+            manifest_path.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
+    elif target.is_file():
+        previous = "read_parquet('" + str(target).replace("'", "''") + "')"
+
+    def attach_previous(conn):
+        if stored:
+            conn.execute("ATTACH '" + str(path).replace("'", "''") + "' AS previous_year (READ_ONLY)")
+
+    if previous:
         with duckdb.connect(":memory:") as conn:
+            attach_previous(conn)
             references.append(conn.execute(
-                f"SELECT DISTINCT ts_code, name, adj_factor FROM read_parquet('{escaped_old}')"
+                f"SELECT DISTINCT ts_code, name, adj_factor FROM {previous}"
             ).fetchdf())
     old_ref = pd.concat(references, ignore_index=True).drop_duplicates("ts_code", keep="last") \
         if references else pd.DataFrame(columns=["ts_code", "name", "adj_factor"])
@@ -548,13 +565,12 @@ def finalize_tdx_one_min_day(
             raise ValueError(f"TDX oneMin {day}包含日线表无记录且非可证实零成交占位的股票: {unresolved[:20]}")
         stage_codes -= excluded_codes
     missing_codes = sorted(expected_codes - stage_codes)
-    if missing_codes and not target.is_file():
+    if missing_codes and not previous:
         raise ValueError(
             f"TDX oneMin {day}缺{len(missing_codes)}只且没有历史CSV分区可补齐"
         )
     missing_ref = pd.DataFrame({"ts_code": missing_codes})
     if missing_codes:
-        escaped_old = str(target).replace("'", "''")
         combined_sql = f"""
             SELECT ts_code, trade_date, datetime, time_idx,
                    open, high, low, close, vol, amount
@@ -562,7 +578,7 @@ def finalize_tdx_one_min_day(
             UNION ALL
             SELECT p.ts_code, p.trade_date, p.datetime, p.time_idx,
                    p.open, p.high, p.low, p.close, p.vol, p.amount
-            FROM read_parquet('{escaped_old}') p
+            FROM {previous} p
             JOIN missing_ref m USING(ts_code)
             WHERE (strftime(p.datetime, '%H:%M') BETWEEN '09:31' AND '11:30')
                OR (strftime(p.datetime, '%H:%M') BETWEEN '13:01' AND '15:00')
@@ -574,6 +590,8 @@ def finalize_tdx_one_min_day(
             FROM dedup
         """
     with duckdb.connect(":memory:") as conn:
+        if missing_codes:
+            attach_previous(conn)
         conn.register("old_ref", old_ref)
         conn.register("basic_ref", basic_ref)
         conn.register("factor_ref", factor_ref)
@@ -623,7 +641,7 @@ def finalize_tdx_one_min_day(
     quality_frames = []
     if quality_files:
         quality_frames.extend(pd.read_parquet(path) for path in quality_files)
-    if target.is_file() and quality_path.is_file() and missing_codes:
+    if previous and quality_path.is_file() and missing_codes:
         old_quality = pd.read_parquet(quality_path)
         quality_frames.append(old_quality[old_quality["ts_code"].isin(missing_codes)])
     quality_path.parent.mkdir(parents=True, exist_ok=True)
@@ -670,7 +688,12 @@ def finalize_tdx_one_min_day(
     pending_path = manifest_path.with_suffix(".json.pending")
     pending_path.write_text(json.dumps(pending_manifest, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     pending_path.replace(manifest_path)
-    temp.replace(target)
+    if years.active(base):
+        target = years.publish(base, temp, manifest)
+        manifest["target_file"] = str(target)
+        temp.unlink()
+    else:
+        temp.replace(target)
     if quality_temp.is_file():
         quality_temp.replace(quality_path)
     else:
@@ -717,7 +740,14 @@ def normalize_existing_one_min_partitions(
     start = normalize_trade_date(start_date) if start_date else "00000000"
     end = normalize_trade_date(end_date)
     results = []
-    for day in [item for item in list_one_min_dates(base) if start <= item <= end]:
+    for day in list_one_min_dates(base, start_date=start_date, end_date=end):
+        stored = years.manifest(base, day)
+        if stored:
+            if stored.get("schema_version") != SCHEMA_VERSION:
+                raise ValueError(f"{day} 年度库版本不匹配，请先迁移到 {SCHEMA_VERSION}")
+            results.append({"trade_date": day, "action": "skipped_normalized",
+                            "rows": stored["rows"], "stock_count": stored["stock_count"]})
+            continue
         target = _partition_dir(base, day) / "part-000.parquet"
         temp = target.with_suffix(".parquet.inprogress")
         temp.unlink(missing_ok=True)

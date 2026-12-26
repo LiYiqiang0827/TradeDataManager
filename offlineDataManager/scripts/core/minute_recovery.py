@@ -3,6 +3,7 @@
 import json, os, sqlite3, fcntl, datetime, hashlib
 from pathlib import Path
 import duckdb, pandas as pd
+from core import one_min_years as years
 from core.minute_backup import root, cache, collect, universe
 from core.tdx_one_min_store import _record_tdx_partition, _partition_stats
 from core.one_min_store import _partition_dir, _manifest_path, SCHEMA_VERSION
@@ -235,7 +236,7 @@ def publish_one(day, work, stats, ref):
     target.parent.mkdir(parents=True, exist_ok=True)
     manifest.parent.mkdir(parents=True, exist_ok=True)
     src = work / (day + ".parquet")
-    if target.exists():
+    if target.exists() or years.manifest(ONE_MIN_PARQUET_ROOT, day):
         raise FileExistsError(target)
     gaps = work / (day + ".gaps.parquet")
     quality = (
@@ -285,7 +286,13 @@ def publish_one(day, work, stats, ref):
     )
     temp = manifest.with_suffix(".tmp")
     temp.write_text(json.dumps(meta, ensure_ascii=False, indent=2, default=str))
-    os.link(src, target)
+    use_db = years.active(ONE_MIN_PARQUET_ROOT)
+    if use_db:
+        target = years.publish(ONE_MIN_PARQUET_ROOT, src, meta, replace=False)
+        meta["target_file"] = str(target)
+        temp.write_text(json.dumps(meta, ensure_ascii=False, indent=2, default=str))
+    else:
+        os.link(src, target)
     try:
         temp.replace(manifest)
         _record_tdx_partition(
@@ -297,6 +304,9 @@ def publish_one(day, work, stats, ref):
             catalog_path=ONE_MIN_CATALOG_PATH,
         )
     except Exception:
+        if use_db:
+            # The year is already committed. Keep the staging file for catalog recovery.
+            raise
         if os.path.samefile(src, target):
             target.unlink()
         if manifest.exists() and manifest.read_text() == json.dumps(
@@ -307,12 +317,19 @@ def publish_one(day, work, stats, ref):
     src.unlink()
 
 
-def aggregate(c, path, gaps):
+def aggregate(c, path, gaps, *, stored_day=None):
+    if stored_day:
+        c.execute("ATTACH '" + str(path).replace("'", "''") + "' AS minute_year (READ_ONLY)")
+        relation = "(SELECT * FROM minute_year.one_min WHERE trade_date=?)"
+        key = int(stored_day)
+    else:
+        relation = "read_parquet(?,hive_partitioning=false)"
+        key = str(path)
     # Skip explicitly marked grid placeholders when a 15-minute bucket has trades.
     c.execute(
-        """create or replace temp table derived as
+        f"""create or replace temp table derived as
     with x as (select a.*,a.time_idx//15 slot,b.ts_code is null realbar
-       from read_parquet(?,hive_partitioning=false) a left join read_parquet(?) b using(ts_code,datetime)
+       from {relation} a left join read_parquet(?) b using(ts_code,datetime)
        where not ends_with(a.ts_code,'.BJ'))
     select ts_code,max(name) as name,trade_date,max(datetime) as datetime,slot::smallint time_idx,
     coalesce(arg_min(open,datetime) filter(realbar),min(open)) as open,
@@ -321,20 +338,23 @@ def aggregate(c, path, gaps):
     arg_max(close,datetime) as close, sum(vol)::double as vol,sum(amount) as amount,max(adj_factor) adj_factor,
     'sina_1min_agg' as source,timezone('UTC',now()) as updated_at
     from x group by ts_code,trade_date,slot order by ts_code,slot""",
-        [str(path), str(gaps)],
+        [key, str(gaps)],
     )
 
 
 def publish_fifteen(day, ref):
     target = _partition_dir(ONE_MIN_PARQUET_ROOT, day) / "part-000.parquet"
-    meta = json.loads(_manifest_path(ONE_MIN_PARQUET_ROOT, day).read_text())
+    stored = years.manifest(ONE_MIN_PARQUET_ROOT, day)
+    if stored:
+        target = years.year_path(ONE_MIN_PARQUET_ROOT, int(day[:4]))
+    meta = stored or json.loads(_manifest_path(ONE_MIN_PARQUET_ROOT, day).read_text())
     if meta.get("data_source") != "sina_1min":
         raise ValueError("not a backup partition")
     gaps = Path(meta["gap_keys"])
     if hashlib.sha256(gaps.read_bytes()).hexdigest() != meta["gap_sha256"]:
         raise ValueError("gap ledger changed")
     with connect_minute_writer(FIFTEEN_MIN_DB_PATH) as c:
-        aggregate(c, target, gaps)
+        aggregate(c, target, gaps, stored_day=day if stored else None)
         counts = dict(
             c.execute(
                 "select ts_code,count(*) from derived group by ts_code"
