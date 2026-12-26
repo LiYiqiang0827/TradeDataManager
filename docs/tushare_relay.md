@@ -1,0 +1,78 @@
+# TradingDataManager 中转数据每日更新
+
+本任务由 TradingDataManager 的离线服务维护。现有在线、离线两个守护进程继续使用原配置。新服务在同一工程、同一 Python 环境内单独运行，避免耗时分页阻塞新闻、交易日历和分钟服务。服务读取本地交易日历，写入独立的 `$TRADING_DATABASE_ROOT/offline/tushare_relay/catalog.sqlite3`，缺省根目录为 `~/TradingDatabase`。不改写原表。
+
+## 调度与首轮
+
+macOS 用户 LaunchAgent 为 `com.tradingdatamanager.scheduler.tushareRelay`。登录加载时运行一次，之后每天 09:50 与 21:35 运行，主机应使用北京时间。机器关机或账户未登录时无法保证按点运行。每次运行扫描自建库起的独立分区，补过去未完成的日期。重复启动通过进程锁拒绝，退出码 75。任务有 45 分钟软预算，剩余磁盘低于 12 GiB 暂停。每个分区完成后单独提交，分页中断不提交半份数据，下一轮从该分区开头重新读取。
+
+- 首次建立基线从本机日历的最近完成交易日开始。未指定日期时 21:30 前按前一天截止，21:30 后包含当天。SSE 休市日继续更新自然日公告与宏观快照。交易日历缺日单独报告，不用星期几推算开市。
+- [字典](../offlineDataManager/scripts/service/relay_sync/catalog.json) 覆盖 256 个新增候选，含 4,403 个字段条目。默认自动更新 39 个首批接口和 21 个二期接口，另补现有 stock_basic 的退市状态。其余 196 个新接口可用显式批次或可选规则，未默认全量订阅。字典的 mode 是参考查询形态，实际排程以 [计划器](../offlineDataManager/scripts/service/relay_sync/plan.py) 为准。
+- 日线、板块、竞价终态等按交易日取。东财区分概念、行业和地域。TS 成分按板块逐一核对 count。东财成分核对同日板块代码集，这不能证明板块内部一股不缺。两者按代码组分页，避免深度 offset。TS 历史截面的名称和分类仍可能反映当前名称和分类。
+- ETF 主档分 L、D、P。份额至少等到次日再取，重复核查最近四天。ETF 份额单位为万份，规模为万元，NAV 与规模可暂缺，保留空值。基金日线成交额千元、申万行业行情成交额万元。社融增量亿元，期末存量万亿元。全部保留原值。
+- 财报 VIP、基金持仓按 ann_date 增量，分红兼查实施公告。公告 rec_time 为 00:00:00 表示具体时间未知。报告期、交易日、首次本机采集日与实际发布时间不可互相代替。无事件观察记 no_event，近期回看，没有生成零值或空快照。超过回看期的更正需指定历史日期重核。单独的报告期回补可用 batch，避免将整季反复写入每日库。
+- 宏观按统计月/季度及版本保留，回看近期；LPR、无历史参数的名单按采集日保存。旧月份的新采集不代表当时已知。国债曲线请求 1001.CB，接收返回码 101 时要求名称为中债国债收益率曲线，分别核对曲线类型 0 到期、1 即期。编码和数值不强制转换。
+- 竞价 tick 默认仅对公开示例 000001.SZ 采集；可配置 TDM_RELAY_TICK_CODES 逗号分隔，最多 30 只，用户 LaunchAgent 需显式设置环境变量。时标重复、起止覆盖明显异常时隔离原响应，保留上次合格版本。09:30 前抓到的成交摘要不代表能够参与已经完成的开盘撮合。盘后开收盘标签仅供回顾。
+
+## 本机配置
+
+在仓库根目录使用项目虚拟环境。将中转 HTTP(S) 根地址与凭证分别放到 `.runtime/relay.url`、`.runtime/relay.token`，仅文件所有者可访问（0600）。配置文件不进入 Git，不读取旧客户端凭证。请求禁止自动重定向及环境代理。明文 HTTP 存在链路泄露风险，生产建议优先使用服务商可验证的 HTTPS。不要在命令行参数、URL、plist、工单或日志中填写密钥。
+
+```bash
+.venv/bin/python -m offlineDataManager.scripts.service.service_tushare_relay plan
+.venv/bin/python -m offlineDataManager.scripts.service.service_tushare_relay describe --apis sf_month,etf_share_size
+.venv/bin/python -m offlineDataManager.scripts.service.service_tushare_relay daily
+.venv/bin/python -m offlineDataManager.scripts.service.service_tushare_relay status
+.venv/bin/python scripts/install_relay_job.py
+```
+
+plan 展示计划范围，daily 按断点过滤后执行。status 检查未尝试和未通过的分区。日志位于 `.runtime/relay-scheduler.log` 和 `.runtime/relay-scheduler.err`。最近结果在 `.runtime/relay_control/daily.json`。退出码 2 表示有缺口、隔离、限流或失败，查看明细。历史告警和本轮状态须区分。移除任务可执行 `launchctl bootout gui/$(id -u)/com.tradingdatamanager.scheduler.tushareRelay`，再将对应 plist 移出 ~/Library/LaunchAgents。保留库文件和原调度器。
+
+## 批次与增量扩展
+
+已审核计划按指定日期补漏。日期为闭区间，--force 会复核已有版本。无历史参数的接口始终只保存真实采集日的快照。
+
+```bash
+.venv/bin/python -m offlineDataManager.scripts.service.service_tushare_relay daily --apis ts_index,ts_member --start 20261217 --end 20261218
+```
+
+显式批次使用 `batch --requests /path/to/jobs.json`。最多 500 项。day 是批次标签，实际过滤条件放在 params。同名同日按参数摘要生成独立 manual 分区，避免覆盖每日分区。可在 status 或 latest 视图查到 variant。实时和指定标的接口需要逐项确认服务商的分页、交易时段和可用范围。若网关忽略 limit 并超量返回，任务会停止该分区。
+
+```json
+[{"api":"income_vip","day":"20260930","params":{"period":"20260930"}},
+ {"api":"cyq_chips","day":"20261225","params":{"ts_code":"000001.SZ","trade_date":"20261225"}}]
+```
+
+如需加入每日任务，将经过样本核验的规则保存为 `.runtime/relay.extra.json`，无需编辑调度代码。先运行 plan，确认日期和标的范围。使用独立 id，规则范围改变时使用新 id。SSE 跟随上交所日历，natural 遍历自然日，snapshot 只采当日状态。sparse 只用于确有空日的序列，空表仍不发布。境外市场不能套用 A 股休市日，需考虑当地时区、收市时间和节假日。大范围、高频和逐标的接口请先估算每日请求数与存储增量。
+
+```json
+[{"id":"example-chips","api":"cyq_chips","calendar":"SSE",
+  "params":{"ts_code":"000001.SZ","trade_date":"{day}"}}]
+```
+
+## 查询和验收
+
+```python
+from coreClient.tushare_relay import get_relay_partition, get_relay_schema
+schema = get_relay_schema("sf_month")
+df = get_relay_partition("dc_index", "20261225", "概念板块")
+print(df.attrs["checked_at"], df.attrs["params"])
+```
+
+`as_of` 可用带时区的 ISO 时间限制本机采集版本。没有通过校验的版本时抛 KeyError，绝不自动联网。结果的行序不表示事件先后，请显式按时间及业务标识排序。SQLite 的 latest 是最近尝试，published 是最近通过的版本，events 是全历史，objects 以压缩 JSON 保存来源字段和原始值。相同内容按摘要复用；读取校验摘要。原始记录的可选列、字段类型、估算值和缺报要结合来源说明。20 个仅见 MCP 的候选缺独立官网文档，释义有推定成分。
+
+```sql
+SELECT api,day,variant,state,n,pages,checked_at FROM latest
+WHERE state NOT IN ('ok','no_event') ORDER BY checked_at DESC;
+SELECT api,max(day),count(*),sum(n) FROM published GROUP BY api;
+```
+
+共享限流器使用本机 SQLite 滑动窗口。所有新任务合计最多 30 次/分钟、北京时间每日 1,500 次，每接口最多 10 次/分钟，部分更低。实际限制取决于中转商和[官方权限](https://tushare.pro/document/1?doc_id=290)，这些数字是本机保护值，不能约束同一密钥在别处的调用。每次重试消耗额度。429 全局退避，403 只熔断该接口，超时至多三次。HTTP 200 不代表成功，业务 code 需为 0。业务码 200 为请求失败，不能记作无数据。未完成的分页、重复页、类型或范围不一致、异常缩量不更新已发布版本。详见 [批次校验](../offlineDataManager/scripts/service/relay_sync/store.py) 和 [请求控制](../offlineDataManager/scripts/service/relay_sync/transport.py)。
+
+测试使用 `.venv/bin/python -m pytest tests/tushare_relay -q`。在无原始盘点 CSV 的独立仓库里，来源逐项比对会跳过，其余离线测试无需联网或凭证。
+
+## 直连与异常复查
+
+中转客户端通过独立 Session 禁用环境代理。原 Tushare SDK 客户端初始化时把 api.waditu.com 和 api.tushare.pro 追加到本进程的 NO_PROXY，不关闭系统代理，也不改变其他服务的路由。若 VPN 使用全局路由或透明隧道，应用内例外无法保证绕开网络层，应以系统实际出口为准。
+
+若 TS 目录的 count 与成分组不一致，整日成分只保留在隔离区。若仅缺少不超过 30 个完整分组，最近四天的复查只请求缺失分组，其他分组保留原始来源日期。超过自动复查期可用 --force 定向重试。若主表口径发生变化，需复核对应 ts_index 后再校验。具体缺口见 daily.json 的 health.ts_incomplete。正常查询不会返回未通过验收的数据。当前完整率与历史问题请分别查看本轮 outcomes、health.blocked 和 status 的逐项结果。

@@ -80,6 +80,8 @@ class TushareClient:
     def _init(self):
         os.environ["TUSHARE_TOKEN"] = TUSHARE_TOKEN
         import tushare as ts
+        from coreClient.tushare_network import direct_tushare
+        direct_tushare()
         self.pro = ts.pro_api()
         self.rate_limiter = RateLimiter(TUSHARE_RATE_LIMIT_PER_MIN)
         logger.info("TushareClient 初始化完成")

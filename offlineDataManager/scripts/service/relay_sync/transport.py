@@ -1,0 +1,245 @@
+"""Tushare relay. Share one local state_dir and limit settings across workers."""
+
+from __future__ import annotations
+
+import math
+import re
+import sqlite3
+from contextlib import closing, contextmanager
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from time import sleep, time
+from urllib.parse import urlsplit
+
+import requests
+
+
+class RelayError(RuntimeError):
+    """Safe to log. Never include exception text, server messages or input data."""
+
+    def __init__(self, kind: str):
+        self.kind = kind
+        super().__init__(kind)
+
+
+def _midnight(now):
+    # China Standard Time, independent of the worker's system timezone.
+    return (now + 28800) // 86400 * 86400 - 28800
+
+
+def _retry_after(header):
+    try:
+        delay = int(header) if header.isdigit() else parsedate_to_datetime(header).timestamp() - time()
+        return min(86400, max(60, delay))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 60
+
+
+def _decode(response):
+    status = response.status_code
+    if status in (401, 403):
+        raise RelayError("permission")
+    if status == 429:
+        raise RelayError("rate")
+    if status == 408 or status >= 500:
+        raise RelayError("transient")
+    if status != 200:
+        raise RelayError("invalid" if 400 <= status < 500 else "protocol")
+
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        body = None
+    if not isinstance(body, dict) or type(body.get("code")) not in (str, int):
+        raise RelayError("protocol")
+    code = str(body["code"])
+    if not re.fullmatch(r"-?\d+", code):
+        raise RelayError("protocol")
+    if code != "0":
+        msg = str(body.get("msg", "")).lower()
+        if code in ("401", "403"):
+            raise RelayError("permission")
+        if re.search("每天最多|每日最多|日上限|daily limit", msg):
+            raise RelayError("budget")
+        if code == "429" or re.search("每分钟|每小时|限流|频率|频繁|rate limit|too many requests", msg):
+            raise RelayError("rate")
+        if re.search("权限|无权|积分不足|token无效|token不对|invalid token|permission|forbidden", msg):
+            raise RelayError("permission")
+        if code in ("500", "502", "503", "504"):
+            raise RelayError("transient")
+        # In particular, business code 200 means unsupported request.
+        raise RelayError("invalid")
+
+    data = body.get("data")
+    if not isinstance(data, dict):
+        raise RelayError("protocol")
+    columns, items, more = data.get("fields"), data.get("items"), data.get("has_more")
+    if (
+        not isinstance(columns, list)
+        or not all(isinstance(c, str) and c.strip() for c in columns)
+        or len(set(columns)) != len(columns)
+        or not isinstance(items, list)
+        or (items and not columns)
+        or any(not isinstance(row, list) or len(row) != len(columns) for row in items)
+        or (more is not None and not isinstance(more, bool))
+    ):
+        raise RelayError("protocol")
+    return columns, items, more
+
+
+class Client:
+    def __init__(self, url: str, token: str, state_dir: Path, *, rpm=30, daily_cap=3000, timeout=25):
+        try:
+            parts = urlsplit(url)
+            valid = (
+                parts.scheme in ("http", "https")
+                and parts.hostname
+                and parts.username is None
+                and not parts.query
+                and not parts.fragment
+                and parts.port != 0
+            )
+        except (ValueError, TypeError, AttributeError):
+            valid = False
+        if (
+            not valid
+            or not isinstance(token, str)
+            or not token.strip()
+            or any(type(x) is not int or x <= 0 for x in (rpm, daily_cap))
+            or type(timeout) not in (float, int)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise RelayError("invalid")
+        self._url, self._token = url, token
+        self._rpm, self._cap, self._timeout = rpm, daily_cap, timeout
+        self._session = requests.Session()
+        self._session.trust_env = False
+        self._db = Path(state_dir) / "relay_quota.sqlite3"
+        with self._transaction() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS calls (at REAL, api TEXT)")
+            db.execute("CREATE INDEX IF NOT EXISTS calls_at ON calls(at)")
+            db.execute("CREATE INDEX IF NOT EXISTS calls_api ON calls(api, at)")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS gates (
+                scope TEXT, kind TEXT, until REAL, failures INTEGER, PRIMARY KEY(scope, kind))"""
+            )
+
+    def close(self):
+        self._session.close()
+
+    @contextmanager
+    def _transaction(self):
+        try:
+            self._db.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self._db, timeout=10)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+            return
+        except (sqlite3.Error, OSError):
+            pass
+        raise RelayError("state")
+
+    def _reserve(self, name, rpm):
+        # Commit each attempt before I/O. Never hold the lock during sleep or HTTP.
+        while True:
+            with self._transaction() as db:
+                now = time()
+                start = _midnight(now)
+                db.execute("DELETE FROM calls WHERE at < ?", (min(start, now - 60),))
+                if (
+                    db.execute("SELECT COUNT(*) FROM calls WHERE at >= ?", (start,)).fetchone()[0]
+                    >= self._cap
+                ):
+                    raise RelayError("budget")
+                wait = 0
+                for kind, until, failures in db.execute(
+                    "SELECT kind, until, failures FROM gates WHERE scope IN ('', ?) AND until > ?",
+                    (name, now),
+                ):
+                    if kind != "transient" or failures >= 3:
+                        raise RelayError(kind)
+                    wait = max(wait, until - now)
+                for scope, limit in ((None, self._rpm), (name, rpm)):
+                    sql = "SELECT at FROM calls WHERE at > ?"
+                    args = [now - 60]
+                    if scope:
+                        sql += " AND api = ?"
+                        args.append(scope)
+                    row = db.execute(
+                        sql + " ORDER BY at DESC LIMIT 1 OFFSET ?", (*args, limit - 1)
+                    ).fetchone()
+                    if row:
+                        wait = max(wait, row[0] + 60 - now)
+                if wait <= 0:
+                    db.execute("INSERT INTO calls VALUES (?, ?)", (now, name))
+                    return
+            sleep(wait)
+
+    def _record(self, name, kind, retry_after):
+        with self._transaction() as db:
+            now = time()
+            scope, failures = "", 0
+            if kind == "transient":
+                row = db.execute(
+                    """SELECT failures, until FROM gates
+                    WHERE scope = '' AND kind = 'transient'"""
+                ).fetchone()
+                if row and row[1] > now - 60 and (row[0] < 3 or row[1] > now):
+                    failures = row[0]
+                failures += 1
+                delay = 60 if failures >= 3 else failures
+            elif kind == "rate":
+                delay = _retry_after(retry_after)
+            elif kind == "budget":
+                delay = _midnight(now) + 86400 - now
+            elif kind == "permission":
+                scope, delay = name, 3600
+            else:
+                db.execute("DELETE FROM gates WHERE kind='transient' AND failures < 3")
+                return
+            db.execute(
+                """INSERT INTO gates VALUES (?, ?, ?, ?)
+                ON CONFLICT(scope, kind) DO UPDATE SET
+                until = MAX(until, excluded.until), failures = excluded.failures""",
+                (scope, kind, now + delay, failures),
+            )
+
+    def fetch(
+        self, name: str, params: dict, *, rpm=10, fields=""
+    ) -> tuple[list[str], list[list], bool | None]:
+        if (
+            not isinstance(name, str)
+            or not re.fullmatch(r"[a-zA-Z0-9_]+", name)
+            or type(rpm) is not int
+            or rpm <= 0
+            or not isinstance(params, dict)
+            or not isinstance(fields, str)
+        ):
+            raise RelayError("invalid")
+        payload = dict(api_name=name, params=params, fields=fields, token=self._token)
+        for attempt in range(3):
+            self._reserve(name, rpm)
+            retry_after = ""
+            timed_out = False
+            try:
+                response = self._session.post(
+                    self._url, json=payload, timeout=self._timeout, allow_redirects=False
+                )
+                retry_after = getattr(response, "headers", {}).get("Retry-After", "")
+                result = _decode(response)
+            except requests.Timeout:
+                kind, timed_out = "transient", True
+            except (requests.exceptions.InvalidJSONError, ValueError, TypeError, OverflowError):
+                kind = "invalid"
+            except requests.RequestException:
+                kind = "transient"
+            except RelayError as exc:
+                kind = exc.kind
+            else:
+                self._record(name, None, "")
+                return result
+            self._record(name, kind, retry_after)
+            # Raise outside except blocks to avoid retaining a request exception as context.
+            if not timed_out or attempt == 2:
+                raise RelayError(kind)

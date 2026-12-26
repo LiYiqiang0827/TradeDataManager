@@ -38,3 +38,4 @@ namespaces = true
 "coreClient" = ["neo4j_schema.cypher"]
 "theme_graph.daily_limitup_graph" = ["schema.sql", "prompts/*.md"]
 "theme_graph" = ["prompts/*.md"]
+"offlineDataManager.scripts.service.relay_sync" = ["catalog.json"]

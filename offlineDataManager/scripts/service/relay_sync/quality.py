@@ -1,0 +1,85 @@
+"""Read-only controls independent of launchd exit status."""
+
+from contextlib import closing
+from collections import Counter
+from datetime import datetime
+import sqlite3
+
+from .store import read, CST, pending_members
+
+
+def health(root):
+    uri = (root / "catalog.sqlite3").resolve().as_uri() + "?mode=ro"
+    out = {"observed": {}, "warnings": [], "blocked": []}
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        for n, d, t, state in db.execute(
+            "SELECT api,day,variant,state FROM latest WHERE state NOT IN ('ok','no_event')"
+        ):
+            out["blocked"].append([n, d, t, state])
+        out["last_outcomes"] = dict(db.execute("SELECT state,count(*) FROM latest GROUP BY state"))
+        out["partitions"], out["interfaces"], out["rows"] = db.execute(
+            "SELECT count(*), count(distinct api), coalesce(sum(n),0) FROM published"
+        ).fetchone()
+        days = dict(
+            db.execute(
+                "SELECT api,max(day) FROM published WHERE variant NOT LIKE 'manual-%' AND variant NOT LIKE 'extra-%' GROUP BY api"
+            )
+        )
+        out["observed"] = days
+
+        def frame(n, tag=""):
+            return read(n, days[n], tag, root=root)
+
+        if "ts_index" in days:
+            q = pending_members(db, days["ts_index"])
+            if q:
+                cols, rows = q
+                counts = Counter(r[cols.index("ts_code")] for r in rows)
+                base = frame("ts_index")
+                out["ts_incomplete"] = {
+                    "date": days["ts_index"],
+                    "received": len(rows),
+                    "expected": int(base["count"].sum()),
+                    "mismatch": {
+                        k: [counts[k], int(v)]
+                        for k, v in zip(base.ts_code, base["count"])
+                        if counts[k] != v
+                    },
+                }
+        if "etf_share_size" in days:
+            f = frame("etf_share_size")
+            for col in ("total_share", "total_size", "nav", "close"):
+                missing = int(f[col].isna().sum())
+                if missing:
+                    out["warnings"].append(
+                        ["etf_share_size", days["etf_share_size"], col, "missing", missing, len(f)]
+                    )
+        if "shibor_lpr" in days:
+            f = frame("shibor_lpr")
+            ds = max(f.date)
+            out["lpr_latest"] = ds
+            if (datetime.now(CST).date() - datetime.strptime(ds, "%Y%m%d").date()).days > 34:
+                out["warnings"].append(["shibor_lpr", "stale", ds])
+            months = set(str(v)[:6] for v in f.date)
+            for d in sorted(months)[-12:]:
+                nxt = str(int(d) + 1) if d[-2:] != "12" else str(int(d[:4]) + 1) + "01"
+                if nxt < ds[:6] and nxt not in months:
+                    out["warnings"].append(["shibor_lpr", "month_gap_after", d])
+        for name, ref in [("dc_member", "dc_daily"), ("ts_member", "ts_index")]:
+            if name not in days or ref not in days:
+                continue
+            if days[name] != days[ref]:
+                out["warnings"].append([name, "lag", days[name], days[ref]])
+                continue
+            m = frame(name)
+            universe = frame(ref)
+            counts = Counter(m.ts_code)
+            diff = len(set(counts) ^ set(universe.ts_code))
+            if name == "ts_member":
+                diff += sum(
+                    counts[k] != v for k, v in zip(universe.ts_code, universe["count"]) if k in counts
+                )
+            out[name] = {"date": days[name], "groups": len(counts), "rows": len(m), "differences": diff}
+            if diff:
+                out["warnings"].append([name, "membership", diff])
+    return out
