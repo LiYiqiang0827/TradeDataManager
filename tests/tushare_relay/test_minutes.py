@@ -214,3 +214,26 @@ def test_minute_pool_uses_etf_capacity_during_stock_cooldown(tmp_path):
         db.execute("CREATE TABLE auction_pace(api, rpm)")
         db.executemany("INSERT INTO auction_pace VALUES(?,?)", [(m.STOCK, 45), (m.ETF, 30)])
     assert m.stock_weight(tmp_path) == 2
+
+
+def test_etf_plans_keep_history_and_require_two_retirement_sources(tmp_path):
+    import pandas as pd
+
+    codes = [f"15900{i}.SZ" for i in range(1, 8)]
+    etfs = {code: ("20230101", "99991231") for code in codes}
+    funds = pd.DataFrame({
+        "ts_code": codes + [codes[6]],
+        "status": ["D", "D", "L", "D", "D", "D", "D", "D"],
+        "delist_date": ["20240719", "20240719", "20240719", None, "20240231",
+                        "20220101", "20240719", "20240720"],
+    })
+    with closing(m.catalog(tmp_path)) as db:
+        m.plan(db, ["20240718"], {m.ETF: etfs})
+        m.bound_delisted_etfs(etfs, set(codes), {codes[1]}, funds)
+        assert etfs[codes[0]] == ("20230101", "20240719")
+        assert all(etfs[code][1] == "99991231" for code in codes[1:])
+        m.plan(db, ["20240718", "20240719", "20240722"], {m.ETF: etfs})
+        assert db.execute("select lo from jobs where code=? order by lo", (codes[0],)).fetchall() == [
+            ("20240718",), ("20240719",)
+        ]
+        assert db.execute("select count(*) from jobs where lo='20240722'").fetchone()[0] == 6

@@ -77,6 +77,26 @@ def windows(dates):
             yield block[0], block[-1]
 
 
+def bound_delisted_etfs(etfs, retired, active, funds):
+    """Refine new plans only when both published masters agree on retirement."""
+    duplicates = set(funds.loc[funds.ts_code.duplicated(keep=False), "ts_code"])
+    eligible = retired - active - duplicates
+    for row in funds.itertuples(index=False):
+        code = row.ts_code
+        if code not in eligible or code not in etfs or getattr(row, "status", None) != "D":
+            continue
+        end = getattr(row, "delist_date", None)
+        if not isinstance(end, str) or not re.fullmatch(r"[0-9]{8}", end):
+            continue
+        try:
+            datetime.strptime(end, "%Y%m%d")
+        except ValueError:
+            continue
+        start, previous = etfs[code]
+        if isinstance(start, str) and start <= end and previous == "99991231":
+            etfs[code] = (start, end)
+
+
 def universe(offline):
     stocks = {}
     with read_db(offline / "db_cn_basic.db") as src:
@@ -84,6 +104,7 @@ def universe(offline):
             stocks[code] = (lo or "20150101", "99991231")
     root = offline / "tushare_relay"
     etfs = {}
+    retired, active = set(), set()
     with read_db(root / "catalog.sqlite3") as db:
         for api, status in (("stock_basic", "D"), ("etf_basic", "D"), ("etf_basic", "L")):
             day = db.execute(
@@ -94,6 +115,8 @@ def universe(offline):
             for r in read(api, day, status, root=root).itertuples(index=False):
                 if not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", r.ts_code):
                     continue
+                if api == "etf_basic":
+                    (retired if status == "D" else active).add(r.ts_code)
                 dest = stocks if api == "stock_basic" else etfs
                 if r.ts_code not in dest:
                     dest[r.ts_code] = (
@@ -109,6 +132,11 @@ def universe(offline):
                             else "99991231"
                         ),
                     )
+        fund_day = db.execute(
+            "SELECT max(day) FROM heads WHERE api='fund_basic' AND variant='E'"
+        ).fetchone()[0]
+        if fund_day:
+            bound_delisted_etfs(etfs, retired, active, read("fund_basic", fund_day, "E", root=root))
     if len(stocks) < 1000 or len(etfs) < 200:
         raise RelayError("short_universe")
     return {STOCK: stocks, ETF: etfs}
