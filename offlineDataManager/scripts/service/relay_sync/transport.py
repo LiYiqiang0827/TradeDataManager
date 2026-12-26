@@ -257,9 +257,11 @@ class Client:
                 ).fetchone()
                 if last_gate:
                     # A recent shared rejection takes priority over pool targets.
-                    # Grow only after each uninterrupted half-hour of recovery.
-                    periods = max(0, int((now - last_gate[0]) // 1800))
-                    shared = min(shared, 140 + periods * 10)
+                    # Multiple pools saw rejections at 150 calls per rolling
+                    # minute after a half-hour ramp. Hold 140 until a full day
+                    # without a new rejection, then probe in smaller steps.
+                    periods = max(0, int((now - last_gate[0]) // 86400))
+                    shared = min(shared, 140 + periods * 5)
                 ceilings = [
                     ("1", (), shared),
                     ("pool=?", (self._pool,), self._rpm),

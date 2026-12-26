@@ -185,8 +185,8 @@ def test_theme_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypat
 
 
 
-def test_kofia_company_aum_is_one_day_and_still_rejects_overlap(tmp_path):
-    name = "fund_aum_amc_kofia"
+@pytest.mark.parametrize("name", ["fund_aum_amc_kofia", "stk_trend_kofia"])
+def test_kofia_one_day_still_rejects_overlap(tmp_path, name):
     with closing(s.Store(tmp_path)) as store:
         req = s.candidates(store.db, CLOCK, [], CLOCK.date(), {name: s.SPECS[name]})[0]
         assert req.job.params == {"trade_date": "20260106"}
@@ -296,3 +296,20 @@ def test_sh_basket_respects_confirmed_delisting_only(tmp_path):
         assert s.scopes("etf_sh_cons", store.db, cache, "20260106") == [
             ("510001.SH", "20150101", "99991231"), ("510000.SH", "20240101", "20250201")
         ]
+
+
+def test_rewards_scoped_by_company_and_report_period(tmp_path, monkeypatch):
+    name = "stk_rewards"
+    monkeypatch.setattr(s, "scopes", lambda *args: [("000001.SZ", "19940101", "99991231")])
+    with closing(s.Store(tmp_path)) as store:
+        store.record(s.Job(name, "20251231", {"end_date": "20251231"}), "invalid")
+        req, = s.candidates(store.db, CLOCK, [], CLOCK.date(), {name: s.SPECS[name]})
+        assert req.job.params == {"ts_code": "000001.SZ", "end_date": "20251231"}
+        client = Mock()
+        cols = ["ts_code", "end_date", "ann_date", "name"]
+        client.fetch.return_value = cols, [["000001.SZ", "20250930", "20251231", "A"]], False
+        with pytest.raises(s.RelayError, match="scope_date"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = cols, [["000001.SZ", "20251231", "20260105", "A"]], False
+        assert s.publish(store, req, *s.collect(client, req, s.catalog()[name])) == "ok"
+        assert store.published(req.job)[0] == 1

@@ -281,3 +281,22 @@ def test_relay_range_reports_available_no_event_and_failed_partitions(store):
     before_retry = get_relay_range("stk_auction", old, new, as_of=successful_at, root=store.root)
     assert before_retry.trade_date.tolist() == [old, new]
     assert before_retry.attrs["failed_days"] == {}
+
+
+@pytest.mark.parametrize("elapsed,wait", [(2100, 59), (86399, 59), (86400, 0)])
+def test_shared_recovery_holds_a_day_across_pools(tmp_path, monkeypatch, elapsed, wait):
+    t = [CLOCK.timestamp()]
+    monkeypatch.setattr(tr, "time", lambda: t[0])
+    monkeypatch.setattr(tr, "sleep", lambda seconds: t.__setitem__(0, t[0] + seconds))
+    c = tr.Client("https://example.invalid", "dummy", tmp_path, rpm=tr.AUCTION_RPM, auction=True)
+    try:
+        c._record(TICK, "rate", "120")
+        t[0] += 120 + elapsed
+        with c._transaction() as db:
+            db.executemany("INSERT INTO calls(at,api,pool) VALUES (?,?,?)",
+                           [(t[0] - 1, "stk_mins", "minute")] * 140)
+        start = t[0]
+        c._reserve("stk_auction", 10)
+        assert t[0] == start + wait
+    finally:
+        c.close()

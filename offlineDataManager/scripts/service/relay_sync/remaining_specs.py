@@ -71,15 +71,18 @@ def rule(api, meta):
         return make("monthly", "month", {"month": "{month}"}, note="按完整自然月请求，月末为分区日。")
     if api == "fintech_award":
         return make("annual", "year", {"year": "{year}"}, note="按完整年度请求，年末为分区日。")
-    if api in {"pledge_stat", "stk_rewards"}:
+    if api == "stk_rewards":
+        return make("report_period", "end_date", {"ts_code": "{code}", "end_date": "{day}"},
+                    note="按公司代码和报告期请求，保留公告日与报告期的区别。")
+    if api == "pledge_stat":
         return make("report_period", "end_date", {"end_date": "{day}"})
     if api == "npr":
         return make("date_range", "pubtime", {"start_date": "{iso} 00:00:00", "end_date": "{iso} 23:59:59"})
     ranges = {"monetary_policy": "pub_date", "us_job_offers": "ts_date",
               "wz_index": "date", "gz_index": "date", "libor": "date",
               "fut_trade_cal": "cal_date", "hk_tradecal": "cal_date", "us_tradecal": "cal_date"}
-    if api == "fund_aum_amc_kofia":
-        # The monthly range produced overlapping pages. Keep offset and
+    if api in {"fund_aum_amc_kofia", "stk_trend_kofia"}:
+        # Multi-day queries produced duplicate rows. Keep offset and
         # duplicate checks intact, but isolate each source date.
         return make("daily_date", "trade_date", {"trade_date": "{day}"})
     if api in ranges or api.endswith("_kofia") or api in (
