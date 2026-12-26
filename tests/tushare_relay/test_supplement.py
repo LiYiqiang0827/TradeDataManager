@@ -71,10 +71,10 @@ def test_supplement_has_own_budget_and_obeys_shared_rejections(tmp_path, monkeyp
             client.fetch("stk_mins", {})
 
 
-def test_dynamic_financial_scope_and_retry_after_bad_unscoped_request(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["balancesheet", "forecast"])
+def test_dynamic_financial_scope_and_retry_after_bad_unscoped_request(tmp_path, monkeypatch, name):
     monkeypatch.setattr(s, "scopes", lambda *args: [("000001.SZ", "19940101", "99991231")])
     with closing(s.Store(tmp_path)) as store:
-        name = "balancesheet"
         store.record(s.Job(name, "20260106", {"ann_date": "20260106"}), "invalid")
         req = s.candidates(store.db, CLOCK, [], CLOCK.date(), {name: s.SPECS[name]})[0]
         assert req.job.variant == "000001.SZ"
@@ -182,3 +182,25 @@ def test_theme_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypat
         with pytest.raises(s.RelayError, match="deferred"):
             guard.check()
         assert not store.published(job)
+
+
+
+def test_kofia_company_aum_is_one_day_and_still_rejects_overlap(tmp_path):
+    name = "fund_aum_amc_kofia"
+    with closing(s.Store(tmp_path)) as store:
+        req = s.candidates(store.db, CLOCK, [], CLOCK.date(), {name: s.SPECS[name]})[0]
+        assert req.job.params == {"trade_date": "20260106"}
+        assert req.dates == ("20260106",)
+        client = Mock()
+        fields = ["trade_date", "company_name"]
+        client.fetch.return_value = fields, [["20260106", "A"]], True
+        with pytest.raises(s.RelayError, match="page_overlap"):
+            s.collect(client, req, s.catalog()[name])
+        assert not store.published(req.job)
+        client.fetch.return_value = fields, [["20260105", "A"]], False
+        with pytest.raises(s.RelayError, match="scope_date"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = fields, [["20260106", "A"]], False
+        result = s.collect(client, req, s.catalog()[name])
+        assert s.publish(store, req, *result) == "ok"
+        assert store.published(req.job)[0] == 1

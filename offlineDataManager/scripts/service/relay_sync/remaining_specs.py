@@ -69,6 +69,10 @@ def rule(api, meta):
     ranges = {"monetary_policy": "pub_date", "us_job_offers": "ts_date",
               "wz_index": "date", "gz_index": "date", "libor": "date",
               "fut_trade_cal": "cal_date", "hk_tradecal": "cal_date", "us_tradecal": "cal_date"}
+    if api == "fund_aum_amc_kofia":
+        # The monthly range produced overlapping pages. Keep offset and
+        # duplicate checks intact, but isolate each source date.
+        return make("daily_date", "trade_date", {"trade_date": "{day}"})
     if api in ranges or api.endswith("_kofia") or api in (
         "us_bp", "us_hs", "us_rs", "us_ppi", "us_unemployment", "us_pmi", "us_pce"
     ):

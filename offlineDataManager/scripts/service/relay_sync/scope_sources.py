@@ -8,7 +8,7 @@ from .monitor import read_db
 from .store import read
 
 # name -> published source, value used as the partition variant
-FINANCIAL = {"income", "balancesheet", "cashflow", "express", "fina_indicator", "fina_audit", "fina_mainbz"}
+FINANCIAL = {"income", "balancesheet", "cashflow", "express", "forecast", "fina_indicator", "fina_audit", "fina_mainbz"}
 OVERSEAS = {market + "_" + name for market in ("hk", "us")
             for name in ("income", "balancesheet", "cashflow", "fina_indicator")}
 SOURCES = {
