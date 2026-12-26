@@ -366,3 +366,36 @@ def test_us_basic_split_preserves_issuer_details_and_rejects_duplicate_rows(tmp_
         client.fetch.return_value = cols, [row], False
         assert s.publish(store, req, *s.collect(client, req, s.catalog()[name])) == "ok"
         assert store.published(req.job)[0] == 1 and not store.published(old)
+
+
+def test_dc_constituents_use_matching_day_and_resume_by_theme(tmp_path):
+    name, day = "dc_concept_cons", "20260106"
+    specs = {name: s.SPECS[name]}
+    with closing(s.Store(tmp_path)) as store:
+        def plan(days):
+            return s.candidates(store.db, CLOCK, days, CLOCK.date(), specs)
+
+        store.record(s.Job(name, day, {"trade_date": day}), "page_limit")
+        assert plan([day]) == []
+        store.save(s.Job("dc_concept", day, {}), ["theme_code", "trade_date"],
+                   [["000008.DC", day], ["000012.DC", day]], 1)
+        assert plan(["20260105"]) == []
+        req, = plan(["20260105", day])
+        assert req.job.params == {"theme_code": "000008.DC", "trade_date": day}
+        client = Mock()
+        fields = ["theme_code", "trade_date", "ts_code"]
+        client.fetch.return_value = fields, [["000012.DC", day, "000001.SZ"]], False
+        with pytest.raises(s.RelayError, match="scope_theme_code"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = fields + ["reason"], [
+            ["000008.DC", day, "000001.SZ", reason] for reason in ("A", "B")], False
+        with pytest.raises(s.RelayError, match="duplicate"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = fields, [["000008.DC", day, "000001.SZ"]], False
+        s.publish(store, req, *s.collect(client, req, s.catalog()[name]))
+        assert read_range(name, day, day, "000008.DC", root=tmp_path).ts_code.tolist() == ["000001.SZ"]
+        assert not store.published(s.Job(name, day, {}))
+        next_req, = plan([day])
+        assert next_req.job.variant == "000012.DC"
+        store.record(next_req.job, "no_event")
+        assert plan([day]) == []

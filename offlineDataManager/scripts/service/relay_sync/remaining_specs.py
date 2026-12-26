@@ -55,6 +55,10 @@ def rule(api, meta):
         return make("weekly", "week", {"week": "{week}"}, note="按报告周查询并核对周编号。")
     if api == "aichain_data":
         return make("date_range", "obs_date", dict(ts_code="{code}", start_date="{day}", end_date="{day}"))
+    if api == "dc_concept_cons":
+        return Spec(meta["title"], "daily_date", "trade_date", "SSE",
+                    dict(theme_code="{code}", trade_date="{day}"), "dc_concept",
+                    "仅按同日已发布的东财题材代码请求。每个题材独立发布，不能代表全市场。")
     if api == "factor_value":
         return make("daily_date", "trade_date", dict(factor_name="{code}", trade_date="{day}"), "SSE")
     if api in ("cyq_chips", "margin_coll"):

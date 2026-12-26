@@ -20,7 +20,7 @@ from .auction import BASE, START, Guard, credentials, save_json, sessions
 from .plan import catalog, default_names, ymd
 from .remaining_specs import SPECS, VARIANTS
 from .scope_sources import FINANCIAL, OVERSEAS, SOURCES, live_slot, scopes
-from .store import CST, Job, Store, encode, now
+from .store import CST, Job, Store, encode, now, read
 from .transport import Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
 
 BLOCK = {"manual_review"}
@@ -114,6 +114,33 @@ def eligible(previous, day, kind, clock):
     return age <= 2 and elapsed >= 86400
 
 
+def next_theme(db, dates, seen, clock, waiting):
+    # The unfiltered response exceeds 400 pages. Never project today's
+    # constituents or theme list onto another trading day.
+    name = "dc_concept_cons"
+    masters = {d for d, in db.execute("SELECT day FROM heads WHERE api='dc_concept' AND variant=''")}
+    if not masters.intersection(dates):
+        waiting[name] = "needs_dc_concept"
+        return
+    root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+    for i, day in enumerate(dates):
+        if day not in masters:
+            continue
+        previous = seen.get((name, day, ""))
+        if previous and previous[0] != "page_limit" and not eligible(previous, day, "daily_date", clock):
+            continue
+        frame = read("dc_concept", day, root=root)
+        if (frame.empty or not {"trade_date", "theme_code"} <= set(frame)
+                or not frame.trade_date.astype(str).eq(day).all()
+                or not frame.theme_code.map(lambda c: isinstance(c, str) and 0 < len(c.strip()) <= 120).all()):
+            waiting[name] = "invalid_dc_concept"
+            return
+        choices = sorted(set(frame.theme_code), key=lambda c: ((name, day, c) in seen, c))
+        for code in choices:
+            if eligible(seen.get((name, day, code)), day, "daily_date", clock):
+                return i, day, code
+
+
 def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
     """Offer each API work in rotation. Never build the full code × date product."""
     waiting = {} if waiting is None else waiting
@@ -125,6 +152,9 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
         # An old unscoped request rejected by the source does not block a new
         # company-specific contract. Keep the original event for audit.
         if not variant and api in SOURCES and state == "invalid":
+            continue
+        if not variant and api == "dc_concept_cons" and state == "page_limit":
+            # Local page ceiling applies to the unscoped query only.
             continue
         if not variant and api == "us_basic" and state == "duplicate":
             # Keep the rejected unfiltered snapshot separate from class-specific jobs.
@@ -152,6 +182,13 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
             dates = tuple(day for day in dates if day.endswith(("0630", "1231")))
         if name == "hk_tradecal" and cutoff < clock.date():
             dates = (ymd(clock.date()), *dates)
+        if name == "dc_concept_cons":
+            theme = next_theme(db, dates, seen, clock, waiting)
+            if theme:
+                i, day, code = theme
+                req = build_request(name, spec, (day,), code, {"theme_code": code})
+                queue.append(((bool(last), i > 0, last, len(FIRST), name, code), req))
+            continue
         if name in SOURCES:
             choices = scopes(name, db, sources, ymd(clock.date()))
             if not choices:
@@ -248,7 +285,7 @@ def collect(client, req, meta, max_pages=400):
                         value = str(row[pos[k]])
                         if len(value) >= 10 and re.sub(r"[^0-9]", "", value)[:8] != job.day:
                             raise RelayError("stale_live")
-            for k in ("exchange", "ts_code", "classify", "opt_code", "freq", "type", "curr_type", "list_status", "factor_name", "index_type"):
+            for k in ("exchange", "ts_code", "theme_code", "classify", "opt_code", "freq", "type", "curr_type", "list_status", "factor_name", "index_type"):
                 if k not in job.params:
                     continue
                 column = "code" if job.name == "rt_fut_min" and k == "ts_code" else k
@@ -279,6 +316,12 @@ def collect(client, req, meta, max_pages=400):
             break
     else:
         raise RelayError("page_limit")
+    if job.name == "dc_concept_cons" and buckets:
+        # Date and theme are fixed by the validated request. A second row
+        # for one security violates the key even if its reason differs.
+        codes = [row[fields.index("ts_code")] for row in buckets[job.day]]
+        if len(codes) != len(set(codes)):
+            raise RelayError("duplicate")
     if job.name in ("fut_basic", "opt_basic") and buckets:
         instruments = [row[fields.index("ts_code")] for row in buckets[job.day]]
         if len(instruments) != len(set(instruments)):
@@ -324,7 +367,7 @@ def request_guard(bound, db, job, seconds):
     # The shared request budget can push large constituent queries past a
     # 25-minute rotation. Grant one request enough time for the 400-page
     # ceiling. Explicit CLI deadlines and all per-page safeguards still apply.
-    if seconds is not None or job.name not in {"dc_concept_cons", "ths_member"}:
+    if seconds is not None or job.variant or job.name not in {"dc_concept_cons", "ths_member"}:
         return bound
     large = db.execute(
         "SELECT 1 FROM latest WHERE api=? AND pages>=100 "
