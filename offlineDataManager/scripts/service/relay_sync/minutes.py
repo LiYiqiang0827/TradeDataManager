@@ -78,7 +78,8 @@ def windows(dates):
 
 
 def bound_delisted_etfs(etfs, retired, active, funds):
-    """Refine new plans only when both published masters agree on retirement."""
+    """Return end dates agreed by both masters, for planning and queue selection."""
+    confirmed = {}
     duplicates = set(funds.loc[funds.ts_code.duplicated(keep=False), "ts_code"])
     eligible = retired - active - duplicates
     for row in funds.itertuples(index=False):
@@ -93,11 +94,13 @@ def bound_delisted_etfs(etfs, retired, active, funds):
         except ValueError:
             continue
         start, previous = etfs[code]
-        if isinstance(start, str) and start <= end and previous == "99991231":
+        if isinstance(start, str) and start <= end and previous in ("99991231", end):
             etfs[code] = (start, end)
+            confirmed[code] = end
+    return confirmed
 
 
-def universe(offline):
+def universe(offline, *, confirmed_ends=None):
     stocks = {}
     with read_db(offline / "db_cn_basic.db") as src:
         for code, lo in src.execute("SELECT ts_code,list_date FROM tbl_cn_basic"):
@@ -136,7 +139,9 @@ def universe(offline):
             "SELECT max(day) FROM heads WHERE api='fund_basic' AND variant='E'"
         ).fetchone()[0]
         if fund_day:
-            bound_delisted_etfs(etfs, retired, active, read("fund_basic", fund_day, "E", root=root))
+            ends = bound_delisted_etfs(etfs, retired, active, read("fund_basic", fund_day, "E", root=root))
+            if confirmed_ends is not None:
+                confirmed_ends.update(ends)
     if len(stocks) < 1000 or len(etfs) < 200:
         raise RelayError("short_universe")
     return {STOCK: stocks, ETF: etfs}
@@ -483,7 +488,18 @@ def stock_weight(control):
     return min(4, max(1, round(stock / max(1, rates.get(ETF, MINUTE_APIS[ETF])))))
 
 
-def upcoming(db, online, clock, denied=(), weight=4):
+def register_etf_bounds(db, confirmed_ends):
+    # Connection-local predicate, rebuilt each run. Never rewrite job states,
+    # attempts or published data when a reference snapshot changes.
+    ends = dict(confirmed_ends)
+    db.create_function("after_etf_delist", 2, lambda code, lo: lo > ends.get(code, "99991231"))
+    return dict(db.execute(
+        "SELECT state,count(*) FROM jobs WHERE api=? AND state IN ('pending','empty') "
+        "AND after_etf_delist(code,lo) GROUP BY state", (ETF,)
+    ))
+
+
+def upcoming(db, online, clock, denied=(), weight=4, check_etf_bounds=False):
     # Recent daily jobs retain their ordering within each API.
     clause = "" if online else " AND lo>='20260101'"
     groups = {}
@@ -491,10 +507,14 @@ def upcoming(db, online, clock, denied=(), weight=4):
         if api in denied:
             groups[api] = []
             continue
+        eligible = ""
+        if api == ETF and check_etf_bounds:
+            eligible = " AND NOT (state IN ('pending','empty') AND after_etf_delist(code,lo))"
         groups[api] = db.execute(
             """SELECT id,api,code,lo,hi FROM jobs WHERE api=?
             AND state!='ok' AND attempts<3 AND retry<=?"""
             + clause
+            + eligible
             + " ORDER BY priority,id LIMIT 100",
             (api, clock),
         ).fetchall()
@@ -512,7 +532,9 @@ def worker_count():
     return max(1, min(24, int(os.environ.get("TDM_MINUTE_WORKERS", "12"))))
 
 
-def worker(root, control, db, dates, report, checkpoint):
+def worker(root, control, db, dates, report, checkpoint, confirmed_ends=None):
+    if confirmed_ends:
+        report["after_etf_delist"] = register_etf_bounds(db, confirmed_ends)
     valid = set(dates)
     until = time.monotonic() + 25 * 60
     local = threading.local()
@@ -568,7 +590,7 @@ def worker(root, control, db, dates, report, checkpoint):
                         online = report["archive"] == "online"
                         busy = {item[0] for item in pending.values()}
                         weight = report["stocks_per_etf"] = stock_weight(control)
-                        jobs = upcoming(db, online, time.time(), denied, weight)
+                        jobs = upcoming(db, online, time.time(), denied, weight, bool(confirmed_ends))
                         queue = iter([item for item in jobs if item[0] not in busy])
                         job = next(queue, None)
                         if job is None:
@@ -668,10 +690,12 @@ def main():
             ) as calendar:
                 dates = sessions(control, cutoff, calendar)
                 report["migrated"] = migrate(db, root, control, dates)
+                confirmed_ends = {}
+                symbols = universe(offline, confirmed_ends=confirmed_ends)
                 if db.execute("SELECT max(end) FROM plan").fetchone()[0] != dates[-1]:
-                    plan(db, dates, universe(offline))
+                    plan(db, dates, symbols)
                 report.update(state="running", latest=dates[-1])
-                report["state"] = worker(root, control, db, dates, report, checkpoint)
+                report["state"] = worker(root, control, db, dates, report, checkpoint, confirmed_ends)
         except RelayError as e:
             report["state"] = e.kind
         except Exception as e:

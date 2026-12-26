@@ -237,3 +237,23 @@ def test_etf_plans_keep_history_and_require_two_retirement_sources(tmp_path):
             ("20240718",), ("20240719",)
         ]
         assert db.execute("select count(*) from jobs where lo='20240722'").fetchone()[0] == 6
+
+
+def test_existing_post_delist_windows_are_reversible_and_do_not_hide_live_jobs(tmp_path):
+    code = "159503.SZ"
+    with closing(m.catalog(tmp_path)) as db:
+        records = [(m.ETF, code, "20240722", "20240723", "pending", 0),
+                   (m.ETF, code, "20240724", "20240725", "empty", 1),
+                   (m.ETF, code, "20240718", "20240722", "pending", 0),
+                   (m.ETF, code, "20240719", "20240719", "pending", 0),
+                   (m.ETF, code, "20240726", "20240726", "schema", 1),
+                   (m.ETF, code, "20240729", "20240729", "ok", 1),
+                   (m.STOCK, code, "20240730", "20240730", "pending", 0)]
+        with db:
+            db.executemany("INSERT INTO jobs(api,code,lo,hi,state,attempts) VALUES(?,?,?,?,?,?)", records)
+        before = db.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+        assert m.register_etf_bounds(db, {code: "20240719"}) == {"pending": 1, "empty": 1}
+        assert {j[0] for j in m.upcoming(db, True, 0, check_etf_bounds=True)} == {3, 4, 5, 7}
+        assert m.register_etf_bounds(db, {}) == {}
+        assert {j[0] for j in m.upcoming(db, True, 0, check_etf_bounds=True)} == {1, 2, 3, 4, 5, 7}
+        assert db.execute("SELECT * FROM jobs ORDER BY id").fetchall() == before
