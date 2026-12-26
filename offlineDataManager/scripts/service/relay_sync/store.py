@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from .transport import RelayError
+from . import expanded as ex
 
 CST = ZoneInfo("Asia/Shanghai")
 
@@ -216,6 +217,11 @@ for _n in "moneyflow_cnt_ths moneyflow_dc moneyflow_ind_dc moneyflow_ind_ths mon
     CORE[_n] = "ts_code net_amount"
 
 
+CORE.update(ex.CONTRACTS)
+KEYS.update(ex.UNIQUE)
+MIN_ROWS.update(ex.MINIMUM)
+
+
 def validate_fields(job, fields):
     expected = set(job.fields.split(",")) if job.fields else set()
     if not job.variant.startswith("manual-"):
@@ -242,6 +248,24 @@ def validate_range(job, cols, row):
 
 def check(job, cols, row):
     validate_range(job, cols, row)
+    if job.name in ex.CONTRACTS:
+        if (
+            job.name == "stock_hsgt"
+            and "type" in job.params
+            and ("type" not in cols or row[cols["type"]] != job.params["type"])
+        ):
+            raise RelayError("scope_type")
+        for key in ("month", "date", "report_date", "pub_date", "market", "exchange"):
+            if key in job.params and (key not in cols or str(row[cols[key]]) != str(job.params[key])):
+                raise RelayError("scope_" + key)
+        if job.name == "new_share":
+            ipo = str(row[cols["ipo_date"]])
+            if (
+                not str(job.params.get("start_date", ""))
+                <= ipo
+                <= str(job.params.get("end_date", "99999999"))
+            ):
+                raise RelayError("scope_ipo_date")
     for k in (
         "trade_date",
         "ann_date",
@@ -281,7 +305,9 @@ def check(job, cols, row):
         t = str(row[cols["trade_time"]])
         if not job.params["start_date"] <= t <= job.params["end_date"]:
             raise RelayError("session")
-    for k in KEYS.get(job.name, ("ts_code",) if "ts_code" in cols else ()):
+    # Industry-wide research reports may have no security code.
+    default_keys = ("ts_code",) if "ts_code" in cols and job.name != "research_report" else ()
+    for k in KEYS.get(job.name, default_keys):
         if k not in cols or row[cols[k]] in (None, ""):
             raise RelayError("key_" + k)
 
@@ -291,6 +317,7 @@ def fetch_partition(store, client, job, meta, *, max_pages=400):
     if job.name in ("ts_member", "dc_member") and not job.variant:
         return members(store, client, job, meta)
     page = {
+        **ex.PAGE,
         "income_vip": 3000,
         "balancesheet_vip": 3000,
         "cashflow_vip": 3000,
@@ -309,6 +336,7 @@ def fetch_partition(store, client, job, meta, *, max_pages=400):
     rows, seen, keys, columns = [], set(), set(), None
     more = False
     collision = False
+    cross_page = False
     for i in range(max_pages):
         fields, batch, hint = client.fetch(
             job.name, dict(job.params, limit=page, offset=len(rows)), fields=job.fields, rpm=rpm
@@ -335,27 +363,38 @@ def fetch_partition(store, client, job, meta, *, max_pages=400):
         if signature in seen:
             raise RelayError("repeated_page")
         seen.add(signature)
+        page_keys = set()
         for r in batch:
             check(job, cols, r)
-            if job.name in KEYS or job.name in (
-                "fund_portfolio",
-                "anns_d",
-                "income_vip",
-                "cashflow_vip",
-                "balancesheet_vip",
-                "fina_indicator_vip",
+            if (
+                job.name in ex.CONTRACTS
+                or job.name in KEYS
+                or job.name
+                in (
+                    "fund_portfolio",
+                    "anns_d",
+                    "income_vip",
+                    "cashflow_vip",
+                    "balancesheet_vip",
+                    "fina_indicator_vip",
+                )
             ):
                 if job.name in KEYS and not job.variant.startswith(("manual-", "extra-")):
                     key = tuple(r[cols[k]] for k in KEYS[job.name])
                 else:
                     key = tuple(r)
                 if key in keys:
+                    cross_page = True
+                if key in page_keys:
                     collision = True
-                keys.add(key)
+                page_keys.add(key)
+        keys.update(page_keys)
         rows.extend(batch)
         if len(rows) > 400000:
             raise RelayError("row_limit")
         more = hint is True
+        if job.name == "ths_index" and (more or len(batch) == page):
+            raise RelayError("snapshot_cap")
         if (
             not more
             and len(batch) < page
@@ -377,7 +416,9 @@ def fetch_partition(store, client, job, meta, *, max_pages=400):
             break
     else:
         raise RelayError("page_limit")
-    if collision:
+    if cross_page and job.name in ex.CONTRACTS:
+        return store.isolate(job, columns, rows, i + 1, "page_overlap")
+    if collision or cross_page:
         return store.isolate(job, columns, rows, i + 1, "duplicate")
     if job.name == "stk_auction_tick" and not job.variant.startswith("manual-"):
         stamps = [str(r[cols["trade_time"]])[11:19] for r in rows]

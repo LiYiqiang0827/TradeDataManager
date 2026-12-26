@@ -109,7 +109,7 @@ def test_no_missing_session_hidden(store):
         store.root / "catalog.sqlite3",
         ["000001.SZ"],
     )
-    assert len(default_names(m)) == 61 and gaps == ["20261227"]
+    assert len(default_names(m)) == 122 and gaps == ["20261227"]
     assert len(set(j.id for j in jobs)) == len(jobs)
     assert [j.day for j in jobs if j.name == "ts_member"] == ["20261225"]
     assert len([j for j in jobs if j.name == "anns_d"]) == 3

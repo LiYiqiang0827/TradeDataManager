@@ -54,6 +54,24 @@ def health(root):
                     out["warnings"].append(
                         ["etf_share_size", days["etf_share_size"], col, "missing", missing, len(f)]
                     )
+        if "hibor" in days:
+            last = datetime.strptime(days["hibor"], "%Y%m%d").date()
+            if (datetime.now(CST).date() - last).days > 7:
+                out["warnings"].append(["hibor", "stale", days["hibor"]])
+        if "tdx_daily" in days and days["tdx_daily"] == days.get("tdx_index"):
+            directory = set(frame("tdx_index").ts_code)
+            bars = set(frame("tdx_daily").ts_code)
+            if directory != bars:
+                out["warnings"].append(
+                    [
+                        "tdx_index",
+                        days["tdx_daily"],
+                        "directory_only",
+                        len(directory - bars),
+                        "bars_only",
+                        len(bars - directory),
+                    ]
+                )
         if "shibor_lpr" in days:
             f = frame("shibor_lpr")
             ds = max(f.date)

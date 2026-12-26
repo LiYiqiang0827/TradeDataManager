@@ -6,6 +6,7 @@ from contextlib import closing
 import json, sqlite3
 from pathlib import Path
 from .store import Job
+from . import expanded as ex
 
 CATALOG_FILE = Path(__file__).with_name("catalog.json")
 
@@ -29,6 +30,11 @@ ADDITIONS = """stock_basic etf_limit margin_secs cb_daily repo_daily stk_premark
     moneyflow_cnt_ths moneyflow_dc moneyflow_ind_dc moneyflow_ind_ths moneyflow_mkt_dc
     moneyflow_ths cb_basic hm_list aichain_ind""".split()
 FIELDS = {
+    # The default payload omits the time window, making separate trades look identical.
+    "stk_holdertrade": (
+        "ts_code,ann_date,holder_name,holder_type,in_de,change_vol,change_ratio,"
+        "after_share,after_ratio,avg_price,total_share,begin_date,close_date"
+    ),
     "anns_d": "ann_date,ts_code,name,title,url,rec_time",
     "disclosure_date": "ts_code,ann_date,end_date,pre_date,actual_date,modify_date",
     "etf_share_size": "trade_date,ts_code,etf_name,total_share,total_size,exchange,nav,close",
@@ -41,7 +47,10 @@ MONTHS = set("cn_m cn_cpi cn_ppi cn_pmi sf_month".split())
 SNAP = set(
     "bse_mapping namechange etf_basic etf_index index_classify index_member_all stock_basic shibor_lpr cb_basic hm_list aichain_ind".split()
 )
-SPECIAL = {"dc_index", "yc_cb", "stk_auction_tick"}
+MONTHS.update(ex.MONTHLY)
+SNAP.update(ex.SNAPSHOTS)
+EVENTS.update(ex.ANNOUNCED, ex.NATURAL)
+SPECIAL = set(ex.SESSIONS) | {"dc_index", "yc_cb", "stk_auction_tick"}
 
 
 def ymd(d):
@@ -64,7 +73,11 @@ def calendar(path, start, end):
 
 
 def default_names(meta):
-    return list(dict.fromkeys([n for n, v in meta.items() if v["tier"] == "首批"] + ADDITIONS))
+    return list(
+        dict.fromkeys(
+            [n for n, v in meta.items() if v["tier"] == "首批"] + ADDITIONS + list(ex.CONTRACTS)
+        )
+    )
 
 
 def month_shift(d, diff):
@@ -78,7 +91,28 @@ def dated_jobs(name, day, tick_codes):
     def job(p, tag="", optional=False):
         return Job(name, daystr, p, tag, FIELDS.get(name, ""), optional)
 
-    if name in EVENTS:
+    if name in ex.NATURAL:
+        if name == "new_share":
+            yield job(dict(start_date=daystr, end_date=daystr), optional=True)
+        else:
+            key = "trade_date" if name == "stk_surv" else ex.NATURAL[name].split()[0]
+            yield job({key: daystr}, optional=True)
+    elif name == "stock_hsgt":
+        for channel in ("HK_SZ", "HK_SH", "SZ_HK", "SH_HK"):
+            yield job(dict(trade_date=daystr, type=channel), channel)
+    elif name == "hk_basic":
+        yield job(dict(list_status="L"), "L")
+    elif name == "ci_index_member":
+        yield job(dict(is_new="Y"), "Y")
+    elif name in ex.SESSIONS:
+        yield job(dict(trade_date=daystr), optional=name in ex.SPARSE)
+    elif name == "stock_company":
+        for exchange in ("SSE", "SZSE", "BSE"):
+            yield job(dict(exchange=exchange), exchange)
+    elif name == "fund_basic":
+        for market in ("E", "O"):
+            yield job(dict(market=market), market)
+    elif name in EVENTS:
         yield job({"ann_date": daystr}, optional=True)
         if name == "dividend":
             yield job({"imp_ann_date": daystr}, "implementation", True)
@@ -124,7 +158,8 @@ def plan(meta, names, today, cutoff, start, calendar_path, tick_codes):
             last = month_shift(horizon, -1 if n != "cn_schedule" else 0)
             while m <= last:
                 key = m.strftime("%Y%m")
-                jobs.append(Job(n, key, {"m": key}, optional=m == last and n != "cn_schedule"))
+                param = "month" if n in ex.MONTHLY else "m"
+                jobs.append(Job(n, key, {param: key}, optional=m == last and n != "cn_schedule"))
                 m = month_shift(m, 1)
         elif n == "cn_gdp":
             q = month_shift(start, -((start.month - 1) % 3) - 6)
@@ -133,13 +168,15 @@ def plan(meta, names, today, cutoff, start, calendar_path, tick_codes):
                 jobs.append(Job(n, key, {"q": key}, optional=month_shift(q, 6) > horizon))
                 q = month_shift(q, 3)
         elif (
-            n in EVENTS or n in SPECIAL or (n in default_names(meta) and meta[n]["mode"] == "trade_date")
+            n in EVENTS
+            or n in SPECIAL
+            or (n in default_names(meta) and meta[n]["mode"] == "trade_date")
         ):
             for i in range((cutoff - start).days + 1):
                 ds = start + timedelta(days=i)
                 if n not in EVENTS and ymd(ds) not in sessions:
                     continue
-                if n == "etf_share_size" and ds >= today:
+                if (n == "etf_share_size" or n in ex.LAGGED) and ds >= today:
                     continue
                 jobs.extend(dated_jobs(n, ds, tick_codes))
         else:

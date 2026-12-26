@@ -7,12 +7,22 @@
 macOS 用户 LaunchAgent 为 `com.tradingdatamanager.scheduler.tushareRelay`。登录加载时运行一次，之后每天 09:50 与 21:35 运行，主机应使用北京时间。机器关机或账户未登录时无法保证按点运行。每次运行扫描自建库起的独立分区，补过去未完成的日期。重复启动通过进程锁拒绝，退出码 75。任务有 45 分钟软预算，剩余磁盘低于 12 GiB 暂停。每个分区完成后单独提交，分页中断不提交半份数据，下一轮从该分区开头重新读取。
 
 - 首次建立基线从本机日历的最近完成交易日开始。未指定日期时 21:30 前按前一天截止，21:30 后包含当天。SSE 休市日继续更新自然日公告与宏观快照。交易日历缺日单独报告，不用星期几推算开市。
-- [字典](../offlineDataManager/scripts/service/relay_sync/catalog.json) 覆盖 256 个新增候选，含 4,403 个字段条目。默认自动更新 39 个首批接口和 21 个二期接口，另补现有 stock_basic 的退市状态。其余 196 个新接口可用显式批次或可选规则，未默认全量订阅。字典的 mode 是参考查询形态，实际排程以 [计划器](../offlineDataManager/scripts/service/relay_sync/plan.py) 为准。
+- [字典](../offlineDataManager/scripts/service/relay_sync/catalog.json) 覆盖 256 个新增候选，含 4,403 个字段条目。默认自动更新 39 个首批、66 个二期和 16 个按需接口，另补现有 stock_basic 的退市状态，合计 122 项。其余 135 个新增接口可用显式批次或可选规则。字典的 mode 是参考查询形态，实际排程以 [计划器](../offlineDataManager/scripts/service/relay_sync/plan.py) 为准。
 - 日线、板块、竞价终态等按交易日取。东财区分概念、行业和地域。TS 成分按板块逐一核对 count。东财成分核对同日板块代码集，这不能证明板块内部一股不缺。两者按代码组分页，避免深度 offset。TS 历史截面的名称和分类仍可能反映当前名称和分类。
 - ETF 主档分 L、D、P。份额至少等到次日再取，重复核查最近四天。ETF 份额单位为万份，规模为万元，NAV 与规模可暂缺，保留空值。基金日线成交额千元、申万行业行情成交额万元。社融增量亿元，期末存量万亿元。全部保留原值。
 - 财报 VIP、基金持仓按 ann_date 增量，分红兼查实施公告。公告 rec_time 为 00:00:00 表示具体时间未知。报告期、交易日、首次本机采集日与实际发布时间不可互相代替。无事件观察记 no_event，近期回看，没有生成零值或空快照。超过回看期的更正需指定历史日期重核。单独的报告期回补可用 batch，避免将整季反复写入每日库。
 - 宏观按统计月/季度及版本保留，回看近期；LPR、无历史参数的名单按采集日保存。旧月份的新采集不代表当时已知。国债曲线请求 1001.CB，接收返回码 101 时要求名称为中债国债收益率曲线，分别核对曲线类型 0 到期、1 即期。编码和数值不强制转换。
 - 竞价 tick 默认仅对公开示例 000001.SZ 采集；可配置 TDM_RELAY_TICK_CODES 逗号分隔，最多 30 只，用户 LaunchAgent 需显式设置环境变量。时标重复、起止覆盖明显异常时隔离原响应，保留上次合格版本。09:30 前抓到的成交摘要不代表能够参与已经完成的开盘撮合。盘后开收盘标签仅供回顾。
+
+## 新增 61 个日更接口
+
+[新增规则](../offlineDataManager/scripts/service/relay_sync/expanded.py) 按返回字段、查询日和分页方式分组。所有规则继续共用原来的限速器、分区和隔离库。现有安装更新代码后，下次日更自动使用这些规则。按默认的首次建库日期追补，显式指定 --start 才向前扩展。手工回填不会改变日更起点。
+
+- 回购、解禁、股东变动和业绩预告等按公告日抓取。解禁日、报告期、增减持起止日保留在数据列里。股东增减持显式取 begin_date 和 close_date，默认字段可能无法区分多次变动。股东和质押明细允许同证券多行，同页完全相同的行和跨页重叠分别隔离。两种十大股东查询依赖中转支持省略股票代码的按公告日查询，不能据此断言所有公司都在当日披露。
+- 新股按 ipo_date，风险警示按 pub_date，机构调研按 surv_date，卖方盈利预测按 report_date，研报按 trade_date。行业研报可缺股票代码。实际采集时间和报告日期分开记录。互动问答与调研按自然日回看，内容可晚于业务日。
+- 沪深港通标的按四个通道分别请求，variant 使用 HK_SZ、HK_SH、SZ_HK、SH_HK。通达信板块目录和行情分别发布并检查代码差异，不能把行情独有代码当作已获得成分数据。ETF 申赎清单明细和竞价按交易日保留。
+- 期货、贵金属、港股及境外序列用自然日观察避免套用 A 股日历。外汇、全球指数、VIX、美国利率与全球财经日历留到次日再取。空表只能说明该次查询没有记录，不能推断休市。HIBOR 空表回看 14 天，最新入库日距今超过 7 天会在日更结果提示。黄金与外汇储备使用 month 参数按统计月保存，保留公告日期。
+- 公司基本资料按 SSE、SZSE、BSE 分开保存。基金按 E、O 分开。港股名单只取 L，中信行业成分只取 Y，同花顺板块目录单次提取。无历史日期的接口只记采集日快照。
 
 ## 本机配置
 
@@ -27,6 +37,25 @@ macOS 用户 LaunchAgent 为 `com.tradingdatamanager.scheduler.tushareRelay`。�
 ```
 
 plan 展示计划范围，daily 按断点过滤后执行。status 检查未尝试和未通过的分区。日志位于 `.runtime/relay-scheduler.log` 和 `.runtime/relay-scheduler.err`。最近结果在 `.runtime/relay_control/daily.json`。退出码 2 表示有缺口、隔离、限流或失败，查看明细。历史告警和本轮状态须区分。移除任务可执行 `launchctl bootout gui/$(id -u)/com.tradingdatamanager.scheduler.tushareRelay`，再将对应 plist 移出 ~/Library/LaunchAgents。保留库文件和原调度器。
+
+## 持续查看下载缺口
+
+在 TradingDataManager 根目录执行以下命令。第一条刷新本地报表，第二条可单独注册当前 macOS 用户的五分钟只读监控。
+
+```bash
+.venv/bin/python -m offlineDataManager.scripts.service.service_tushare_relay monitor
+.venv/bin/python scripts/install_relay_job.py --monitor
+```
+
+本机监控使用独立的 com.tradingdatamanager.scheduler.tushareRelay.monitor 任务，无需凭证。它仅读取计划、分区元数据、进程锁与请求计数，无网络请求。监控需要已有中转库和当前用户登录，随主机休眠暂停。停用时执行以下命令并把对应的 plist 移出 ~/Library/LaunchAgents。
+
+```bash
+launchctl bootout gui/$(id -u)/com.tradingdatamanager.scheduler.tushareRelay.monitor
+```
+
+- .runtime/relay_control/coverage.csv 列出 257 项，可筛选未尝试、仅无事件、异常未发布、有发布记录、已发布但有异常。行数按发布版本计算，手工分区也在内，不能据此认定历史完整。
+- .runtime/relay_control/monitor.json 记录运行状态、最近活动、当日剩余请求数、熔断信息、日历缺口、计划内尚无结果的分区数与所有未通过分区。持有写锁且超过十分钟没有新请求或提交时标记 stalled。检查文件的 at 判断刷新时间。局部日期查询会按指定范围计算待尝试数量，默认监控按日更起点重算。
+- 错误输出位于 .runtime/relay-monitor.err。监控只报告状态，重试由日更服务控制，不自行放宽配额或修改已发布数据。
 
 ## 批次与增量扩展
 

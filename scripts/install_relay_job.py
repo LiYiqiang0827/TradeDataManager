@@ -1,5 +1,6 @@
 """Install only the independent user launchd job for TDM's Tushare relay."""
 
+import argparse
 import os
 from pathlib import Path
 import plistlib
@@ -8,9 +9,9 @@ import subprocess
 LABEL = "com.tradingdatamanager.scheduler.tushareRelay"
 
 
-def plist(root, db):
+def plist(root, db, *, monitor=False):
     rt = root / ".runtime"
-    return {
+    job = {
         "Label": LABEL,
         "WorkingDirectory": str(root),
         "ProgramArguments": [
@@ -29,15 +30,30 @@ def plist(root, db):
         "StandardErrorPath": str(rt / "relay-scheduler.err"),
     }
 
+    if monitor:
+        job["Label"] += ".monitor"
+        job["ProgramArguments"][-1] = "monitor"
+        del job["StartCalendarInterval"]
+        job["StartInterval"] = 300
+        job["StandardOutPath"] = "/dev/null"
+        job["StandardErrorPath"] = str(rt / "relay-monitor.err")
+    return job
+
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--monitor", action="store_true", help="Install only the local read-only monitor"
+    )
+    args = parser.parse_args()
     os.umask(0o077)
     root = Path(__file__).resolve().parents[1]
     db = Path(os.environ.get("TRADING_DATABASE_ROOT", Path.home() / "TradingDatabase"))
     rt = root / ".runtime"
     if not db.is_absolute() or not (db / "offline/db_cn_basic.db").is_file():
         raise SystemExit("Missing trading calendar")
-    for f in [rt / "relay.token", rt / "relay.url"]:
+    rt.mkdir(exist_ok=True)
+    for f in [] if args.monitor else [rt / "relay.token", rt / "relay.url"]:
         if (
             not f.is_file()
             or f.is_symlink()
@@ -45,8 +61,10 @@ def main():
             or f.stat().st_mode & 0o077
         ):
             raise SystemExit("Expected private file: " + str(f))
-    target = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
-    content = plistlib.dumps(plist(root, db))
+    job = plist(root, db, monitor=args.monitor)
+    label = job["Label"]
+    target = Path.home() / "Library/LaunchAgents" / (label + ".plist")
+    content = plistlib.dumps(job)
     if target.exists():
         if target.read_bytes() != content:
             raise SystemExit("Existing job differs; preserved")
@@ -54,9 +72,9 @@ def main():
         with open(target, "xb") as file:
             file.write(content)
     domain = "gui/" + str(os.getuid())
-    if subprocess.run(["launchctl", "print", domain + "/" + LABEL], capture_output=True).returncode:
+    if subprocess.run(["launchctl", "print", domain + "/" + label], capture_output=True).returncode:
         subprocess.run(["launchctl", "bootstrap", domain, str(target)], check=True)
-    print("Registered", LABEL)
+    print("Registered", label)
 
 
 if __name__ == "__main__":

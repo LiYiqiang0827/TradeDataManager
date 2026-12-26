@@ -10,6 +10,7 @@ from pathlib import Path
 from .plan import catalog, default_names, plan, ymd, EVENTS, MONTHS, SNAP
 from .store import Job, Store, CST, encode, now, fetch_partition
 from .transport import Client, RelayError
+from .monitor import inspect, DAILY_CAP
 
 
 def parse_day(s):
@@ -20,7 +21,7 @@ def parse_day(s):
 
 def parameters():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=["plan", "daily", "status", "batch", "describe"])
+    p.add_argument("action", choices=["plan", "daily", "status", "batch", "describe", "monitor"])
     p.add_argument("--apis", help="comma-separated registered names, or a single name to describe")
     p.add_argument("--start", type=parse_day, help="inclusive YYYYMMDD")
     p.add_argument("--end", type=parse_day)
@@ -110,6 +111,10 @@ def due(store, jobs, clock, force=False, manual=False):
             continue
         if job.variant.startswith("extra-") and job.optional and job.day >= recent:
             yield job
+        elif job.name == "hibor" and state == "no_event":
+            # Late rate publications can exceed the usual revision window.
+            if job.day >= ymd(clock.date() - timedelta(days=14)):
+                yield job
         elif job.name in EVENTS or job.name in {"etf_share_size", "hm_detail", "limit_cpt_list"}:
             if job.day >= recent:
                 yield job
@@ -248,7 +253,7 @@ def main():
             )
         return jobs, gaps
 
-    if args.action in ("plan", "status"):
+    if args.action in ("plan", "status", "monitor"):
         if (root / "catalog.sqlite3").exists() and not args.end:
             with closing(
                 sqlite3.connect((root / "catalog.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)
@@ -257,6 +262,10 @@ def main():
         else:
             start = args.start or anchor(None, calendar_path, cutoff, False)
         jobs, gaps = build(start)
+        if args.action == "monitor":
+            report = inspect(root, base / ".runtime/relay_control", meta, jobs, gaps, clock)
+            print(encode(report))
+            return 2 if report["stalled"] or gaps else 0
         if args.action == "status":
             return status(root, jobs, gaps)
         print(
@@ -269,11 +278,16 @@ def main():
     control = runtime / "relay_control"
     control.mkdir(parents=True, exist_ok=True)
     with open(control / "worker.lock", "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("relay busy")
-            return 75
+        # A monitor can briefly take a shared lock to detect an active writer.
+        for attempt in range(2):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt:
+                    print("relay busy")
+                    return 75
+                time.sleep(0.1)
         with closing(Store(root)) as store:
             if manual:
                 jobs, gaps = targeted(meta, args.requests), []
@@ -300,7 +314,11 @@ def main():
                     raise ValueError("unsafe endpoint permissions")
                 with closing(
                     Client(
-                        url.read_text().strip(), key.read_text().strip(), control, rpm=30, daily_cap=1500
+                        url.read_text().strip(),
+                        key.read_text().strip(),
+                        control,
+                        rpm=30,
+                        daily_cap=DAILY_CAP,
                     )
                 ) as client:
                     counts = runner(store, client, queue, meta, args.max_minutes)
