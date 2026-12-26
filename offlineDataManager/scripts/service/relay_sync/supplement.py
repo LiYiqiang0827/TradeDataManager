@@ -314,10 +314,10 @@ class ProgressGuard(Guard):
 
 
 def request_guard(bound, db, job, seconds):
-    # At 5 calls/minute the 25-minute rotation cannot finish a large theme
-    # snapshot. Grant only this request enough time for the existing 400-page
+    # The shared request budget can push large constituent queries past a
+    # 25-minute rotation. Grant one request enough time for the 400-page
     # ceiling. Explicit CLI deadlines and all per-page safeguards still apply.
-    if seconds is not None or job.name != "dc_concept_cons":
+    if seconds is not None or job.name not in {"dc_concept_cons", "ths_member"}:
         return bound
     large = db.execute(
         "SELECT 1 FROM latest WHERE api=? AND pages>=100 "

@@ -161,11 +161,12 @@ def test_rate_interrupted_pages_yield_to_unattempted_sources(tmp_path):
                           checked + timedelta(minutes=31))
 
 
-def test_theme_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["dc_concept_cons", "ths_member"])
+def test_theme_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypatch, name):
     with closing(s.Store(tmp_path)) as store:
         bound = s.ProgressGuard(Mock(), tmp_path, tmp_path, 1500)
         bound.progress = {}
-        job = s.Job("dc_concept_cons", "20260106", {"trade_date": "20260106"})
+        job = s.Job(name, "20260106", {"trade_date": "20260106"})
         assert s.request_guard(bound, store.db, job, None) is bound
         store.record(job, "deferred", pages=124)
         assert s.request_guard(bound, store.db, job, 1500) is bound
@@ -175,6 +176,13 @@ def test_theme_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypat
         guard = s.request_guard(bound, store.db, job, None)
         assert guard.until == 6400 and bound.until == 1500
         assert guard.client is bound.client and guard.progress is bound.progress
+        from offlineDataManager.scripts.service.relay_sync import auction
+        with monkeypatch.context() as patch:
+            patch.setattr(auction, "MIN_DISK", 0)
+            patch.setattr(auction, "outside_daily", lambda clock: False)
+            with pytest.raises(s.RelayError, match="deferred"):
+                guard.fetch(name, job.params)
+            bound.client.fetch.assert_not_called()
         (tmp_path / "supplement.pause").touch()
         with pytest.raises(s.RelayError, match="deferred"):
             guard.page_checkpoint(101, 10100)
