@@ -399,3 +399,21 @@ def test_dc_constituents_use_matching_day_and_resume_by_theme(tmp_path):
         assert next_req.job.variant == "000012.DC"
         store.record(next_req.job, "no_event")
         assert plan([day]) == []
+
+
+def test_best_bond_quote_requests_catalog_and_rejects_missing_fields():
+    name, day = "bc_bestotcqt", "20260106"
+    req = s.build_request(name, s.SPECS[name], (day,))
+    meta = s.catalog()[name]
+    cols = list(meta["columns"])
+    row = [{"trade_date": day, "ts_code": "000001.IB"}.get(k, None) for k in cols]
+    client = Mock()
+    client.fetch.return_value = cols, [row], False
+    fields, buckets, pages = s.collect(client, req, meta)
+    assert fields == cols and buckets[day] == [row] and pages == 1
+    assert client.fetch.call_args.kwargs["fields"] == ",".join(cols)
+    for missing in ("ts_code", "trade_date", "best_buy_price"):
+        i = cols.index(missing)
+        client.fetch.return_value = cols[:i] + cols[i+1:], [row[:i] + row[i+1:]], False
+        with pytest.raises(s.RelayError, match="fields"):
+            s.collect(client, req, meta)

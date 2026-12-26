@@ -241,6 +241,9 @@ def collect(client, req, meta, max_pages=400):
     # Its documented 10k contract fits a complete exchange in a single call.
     size = 10000 if job.name == "fut_basic" else min(1000, meta["page"])
     fields = None
+    # The default best-quote projection can omit required identifiers.
+    # Ask for the catalogued columns and verify the response on every page.
+    requested = ",".join(meta["columns"]) if job.name == "bc_bestotcqt" else job.fields
     seen = set()
     buckets = defaultdict(list)
     more = False
@@ -250,7 +253,7 @@ def collect(client, req, meta, max_pages=400):
             client.page_checkpoint(index, len(seen))
         params = job.params if live else dict(job.params, limit=size, offset=len(seen))
         cols, rows, hint = client.fetch(job.name, params,
-                                        rpm=min(10, meta["rpm"]), fields=job.fields)
+                                        rpm=min(10, meta["rpm"]), fields=requested)
         if not rows:
             if hint or more:
                 raise RelayError("truncated")
@@ -259,6 +262,8 @@ def collect(client, req, meta, max_pages=400):
             raise RelayError("truncated")
         if not cols or len(set(cols)) != len(cols) or len(rows) > size:
             raise RelayError("schema")
+        if job.name == "bc_bestotcqt" and not set(meta["columns"]).issubset(cols):
+            raise RelayError("fields")
         if fields is None:
             fields = cols
             if not set(cols).intersection(meta["columns"]) or (req.key and req.key not in cols):
