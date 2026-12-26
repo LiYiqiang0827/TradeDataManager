@@ -12,3 +12,7 @@
 
 - 在 Air 的 TradingDataManager 根目录使用 `~/TideOne/.venv/bin/python`，通过 `RemoteProvider("macmini", "/Users/nickzhang/TradingDataManager/.venv/bin/python", "/Users/nickzhang/TradingDataManager")` 查询。详见[跨机示例](docs/history_access.md#在另一台-mac-上使用)。不需要挂载 My Passport 或登录远端后直接打开外盘文件。
 - 标准分钟使用 `get_oneMin`。指定 Tushare 时使用 `get_relay_minutes`，检查返回的覆盖元数据，未发布时报告缺口。数据库写入和更新统一留在 Mac mini。
+
+## 其余 Tushare 接口
+
+先查 `get_relay_inventory()` 和 `get_relay_partitions(api, start_date, end_date)`，用实际返回的 variant 请求分区或日期区间。Air 通过相同的远端白名单接口读取。已发布个别分区不代表全历史完整。日更、共享限频和故障恢复见[补充队列说明](docs/tushare_relay.md#补充队列与-luna-监管)。

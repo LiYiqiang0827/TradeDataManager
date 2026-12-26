@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 
 from .plan import default_names
 from .store import encode
-from .transport import AUCTION_CAP, MINUTE_CAP, MINUTE_APIS
+from .transport import AUCTION_CAP, MINUTE_CAP, MINUTE_APIS, SUPPLEMENT_CAP
 from datetime import datetime
 
 DAILY_CAP = 1500
@@ -47,8 +47,11 @@ def quota(control, clock):
         used, latest = db.execute(
             "SELECT count(*),max(at) FROM calls WHERE at>=?", (midnight,)
         ).fetchone()
-        auction = minute = rolling = 0
+        auction = minute = rolling = supplement = 0
         if "pool" in {r[1] for r in db.execute("PRAGMA table_info(calls)")}:
+            supplement = db.execute(
+                "SELECT count(*) FROM calls WHERE pool='supplement' AND at>=?", (midnight,)
+            ).fetchone()[0]
             auction = db.execute(
                 "SELECT count(*) FROM calls WHERE pool='auction' AND at>=?", (midnight,)
             ).fetchone()[0]
@@ -71,8 +74,10 @@ def quota(control, clock):
         ).fetchall()
     return dict(
         calls=used,
-        regular_calls=used - auction - minute,
-        remaining=max(0, DAILY_CAP - used + auction + minute),
+        regular_calls=used - auction - minute - supplement,
+        supplement_calls=supplement,
+        supplement_remaining=max(0, SUPPLEMENT_CAP - supplement),
+        remaining=max(0, DAILY_CAP - used + auction + minute + supplement),
         auction_calls=auction,
         auction_pace={k: v for k, v in pace.items() if k not in MINUTE_APIS},
         minute_pace={k: v for k, v in pace.items() if k in MINUTE_APIS},
@@ -99,6 +104,7 @@ def atomic_write(target, emit):
 
 
 def inspect(root, control, meta, jobs, gaps, clock):
+    from .remaining_specs import SPECS
     scheduled = set(default_names(meta))
     q = quota(control, clock)
     running = is_running(control)
@@ -140,7 +146,7 @@ def inspect(root, control, meta, jobs, gaps, clock):
                 api,
                 entry["title"],
                 entry["tier"],
-                "是" if api in scheduled else "否",
+                "是" if api in scheduled else "独立增量" if api in SPECS or api in MINUTE_APIS else "否",
                 status,
                 n,
                 parts,
@@ -177,7 +183,15 @@ def inspect(root, control, meta, jobs, gaps, clock):
     last_activity = max(
         q["last_call"] or 0, datetime.fromisoformat(checked).timestamp() if checked else 0
     )
+    progress = control / "supplement.json"
+    supplement = {}
+    if progress.is_file():
+        try:
+            supplement = dict(json.loads(progress.read_text()), locked=is_running(control, "supplement.lock"))
+        except (TypeError, ValueError):
+            supplement = {"state": "invalid_checkpoint"}
     summary = dict(
+        supplement=supplement,
         at=clock.isoformat(),
         running=running,
         auction=auction_progress(control),

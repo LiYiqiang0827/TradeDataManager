@@ -1,0 +1,129 @@
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from unittest.mock import Mock
+
+import pytest
+
+from offlineDataManager.scripts.service.relay_sync import supplement as s, transport as tr
+from offlineDataManager.scripts.service.relay_sync.store import read_range
+from offlineDataManager.scripts.service.relay_sync.monitor import quota
+from scripts.install_relay_job import plist
+
+
+CLOCK = datetime(2026, 1, 6, 22, tzinfo=s.CST)
+
+
+def test_plans(tmp_path):
+    with closing(s.Store(tmp_path)) as store:
+        jobs = s.candidates(store.db, CLOCK, ["20251231", "20260105"], CLOCK.date())
+    meta = s.catalog()
+    assert not set(j.job.name for j in jobs).intersection(s.default_names(meta))
+    assert len({j.job.id for j in jobs}) == len(jobs)
+    assert not any(j.job.name.startswith("rt_") for j in jobs)
+    for req in jobs:
+        job = req.job
+        assert all(day[:4] == job.day[:4] for day in req.dates)
+        assert set(job.params) <= set(meta[job.name]["params"])
+        assert not req.key or req.key in meta[job.name]["columns"]
+        assert "{" not in str(list(job.params.values()))
+    assert {j.job.variant for j in jobs if j.job.name == "fut_basic"} == set(s.VARIANTS["fut_basic"][1])
+    assert plist(tmp_path, tmp_path, supplement=True)["Label"].endswith(".supplement")
+
+
+def test_split_month_no_fabricated_history_and_resume(tmp_path):
+    with closing(s.Store(tmp_path)) as store:
+        name = "monetary_policy"
+        specs = {name: s.SPECS[name]}
+        first = s.candidates(store.db, CLOCK, [], CLOCK.date(), specs)[0]
+        assert first.job.params == {"start_date": "20260101", "end_date": "20260106"}
+        client = Mock()
+        client.fetch.return_value = ["pub_date", "title"], [["2026-01-02", "report"]], False
+        result = s.collect(client, first, s.catalog()[name])
+        assert s.publish(store, first, *result) == "ok"
+        frame = read_range(name, "20260101", "20260106", root=tmp_path)
+        assert frame.title.tolist() == ["report"] and len(frame.attrs["no_event_days"]) == 5
+        assert s.candidates(store.db, CLOCK, [], CLOCK.date(), specs)[0].job.day == "20251231"
+        tomorrow = CLOCK + timedelta(days=1)
+        assert s.candidates(store.db, tomorrow, [], tomorrow.date(), specs)[0].job.day == "20260107"
+
+
+def test_reject_mixed_dates_and_repeated_pages(tmp_path):
+    name = "us_tradecal"
+    req = s.build_request(name, s.SPECS[name], ("20260106",))
+    client = Mock()
+    for day, error in [("20260105", "scope_date"), ("20260106", "page_overlap")]:
+        client.fetch.return_value = ["cal_date", "is_open"], [[day, "1"]], True
+        with pytest.raises(s.RelayError, match=error):
+            s.collect(client, req, s.catalog()[name])
+
+
+def test_supplement_has_own_budget_and_obeys_shared_rejections(tmp_path, monkeypatch):
+    tick = [CLOCK.timestamp()]
+    monkeypatch.setattr(tr, "time", lambda: tick[0])
+    with closing(tr.Client("https://example.invalid", "test", tmp_path, supplement=True)) as client:
+        client._reserve("us_tradecal", 10)
+        q = quota(tmp_path, CLOCK)
+        assert q["supplement_calls"] == 1 and q["regular_calls"] == 0
+        client._record("us_tradecal", "rate", "120")
+        with pytest.raises(s.RelayError, match="rate"):
+            client._reserve("hk_tradecal", 10)
+        with pytest.raises(s.RelayError, match="invalid"):
+            client.fetch("stk_mins", {})
+
+
+def test_dynamic_financial_scope_and_retry_after_bad_unscoped_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, "scopes", lambda *args: [("000001.SZ", "19940101", "99991231")])
+    with closing(s.Store(tmp_path)) as store:
+        name = "balancesheet"
+        store.record(s.Job(name, "20260106", {"ann_date": "20260106"}), "invalid")
+        req = s.candidates(store.db, CLOCK, [], CLOCK.date(), {name: s.SPECS[name]})[0]
+        assert req.job.variant == "000001.SZ"
+        assert req.job.params == {"ts_code": "000001.SZ", "start_date": "20260101", "end_date": "20260106"}
+        client = Mock()
+        client.fetch.return_value = ["ann_date", "ts_code"], [["20260106", "000002.SZ"]], False
+        with pytest.raises(tr.RelayError, match="scope_ts_code"):
+            s.collect(client, req, s.catalog()[name])
+
+
+def test_live_only_in_open_session_and_fresh(tmp_path, monkeypatch):
+    code = "510300.SH"
+    monkeypatch.setattr(s, "scopes", lambda *args: [(code, "20150101", "99991231")])
+    with closing(s.Store(tmp_path)) as store:
+        name = "rt_etf_k"
+        specs = {name: s.SPECS[name]}
+        session = CLOCK.replace(hour=10)
+        assert not s.candidates(store.db, CLOCK, ["20260106"], CLOCK.date(), specs)
+        assert not s.candidates(store.db, session, [], CLOCK.date(), specs)
+        req = s.candidates(store.db, session, ["20260106"], CLOCK.date(), specs)[0]
+        assert req.job.params == {"ts_code": code}
+        client = Mock()
+        client.fetch.return_value = ["trade_time", "ts_code"], [["2026-01-05 10:01:00", code]], False
+        with pytest.raises(tr.RelayError, match="stale_live"):
+            s.collect(client, req, s.catalog()[name])
+
+
+def test_scoped_minute_range_without_duplicate_timestamps():
+    name = "ft_mins"
+    req = s.build_request(name, s.SPECS[name], ("20260106", "20260105"), "A2605.DCE",
+                          {"ts_code": "A2605.DCE"})
+    assert req.job.params["start_date"] == "2026-01-05 00:00:00"
+    assert req.job.params["end_date"] == "2026-01-06 23:59:59"
+    client = Mock()
+    client.fetch.return_value = ["trade_time", "ts_code", "close"], [
+        ["2026-01-05 10:01:00", "A2605.DCE", close] for close in (11, 12)], False
+    with pytest.raises(tr.RelayError, match="duplicate_time"):
+        s.collect(client, req, s.catalog()[name])
+
+
+def test_exchange_snapshot_and_duplicate_symbol_guard():
+    name = "fut_basic"
+    req = s.build_request(name, s.SPECS[name], ("20260106",), "CZCE", {"exchange": "CZCE"})
+    client = Mock()
+    client.fetch.return_value = ["exchange", "ts_code", "name"], [
+        ["CZCE", f"C{i}.ZCE", str(i)] for i in range(3018)], False
+    result = s.collect(client, req, s.catalog()[name])
+    assert result[2] == 1 and len(result[1]["20260106"]) == 3018
+    assert client.fetch.call_args.args[1]["limit"] == 10000
+    client.fetch.return_value[1].append(["CZCE", "C0.ZCE", "other"])
+    with pytest.raises(tr.RelayError, match="duplicate_contract"):
+        s.collect(client, req, s.catalog()[name])

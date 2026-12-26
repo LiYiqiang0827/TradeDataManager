@@ -90,6 +90,8 @@ def _decode(response):
 MINUTE_CAP = 240_000  # rolling 24h, including retries
 MINUTE_RPM = 180
 MINUTE_APIS = {"stk_mins": 180, "etf_mins": 60}
+SUPPLEMENT_CAP = 12_000
+SUPPLEMENT_RPM = 12
 AUCTION_CAP = 100_000
 TICK_API = "stk_auction_tick"
 TICK_MAX = 60
@@ -111,6 +113,7 @@ class Client:
         timeout=25,
         auction=False,
         minutes=False,
+        supplement=False,
     ):
         try:
             parts = urlsplit(url)
@@ -134,11 +137,14 @@ class Client:
             or timeout <= 0
         ):
             raise RelayError("invalid")
-        if auction and minutes:
+        if sum(map(bool, (auction, minutes, supplement))) > 1:
             raise RelayError("invalid")
         self._pool = "minute" if minutes else "auction" if auction else "regular"
         if minutes:
             rpm, daily_cap = min(rpm, MINUTE_RPM), min(daily_cap, MINUTE_CAP)
+        if supplement:
+            self._pool = "supplement"
+            rpm, daily_cap = min(rpm, SUPPLEMENT_RPM), min(daily_cap, SUPPLEMENT_CAP)
         self._url, self._token = url, token
         self._rpm, self._cap, self._timeout = rpm, daily_cap, timeout
         self._session = requests.Session()
@@ -244,13 +250,29 @@ class Client:
                 if self._pool in ("auction", "minute"):
                     effective, delay = self._pace(db, name, rpm, now)
                     wait = max(wait, delay)
-                # A shared ceiling and disjoint rate windows keep both queues productive.
-                pool_clause = "pool='minute'" if self._pool == "minute" else "pool!='minute'"
-                for clause, params, limit in (
-                    ("1", (), AUCTION_RPM + MINUTE_RPM),
-                    (pool_clause, (), self._rpm),
+                # Preserve the aggregate ceiling and existing daily/auction windows.
+                shared = AUCTION_RPM + MINUTE_RPM
+                last_gate = db.execute(
+                    "SELECT until FROM gates WHERE scope='' AND kind='rate'"
+                ).fetchone()
+                if last_gate:
+                    # A recent shared rejection takes priority over pool targets.
+                    # Grow only after each uninterrupted half-hour of recovery.
+                    periods = max(0, int((now - last_gate[0]) // 1800))
+                    shared = min(shared, 140 + periods * 10)
+                ceilings = [
+                    ("1", (), shared),
+                    ("pool=?", (self._pool,), self._rpm),
                     ("api=?", (name,), effective),
-                ):
+                ]
+                if self._pool != "minute":
+                    combined = AUCTION_RPM if self._pool == "supplement" else min(AUCTION_RPM, self._rpm)
+                    ceilings.append(("pool!='minute'", (), combined))
+                if self._pool == "supplement":
+                    last = db.execute("SELECT max(at) FROM calls WHERE pool='supplement'").fetchone()[0]
+                    if last is not None:
+                        wait = max(wait, last + 60 / self._rpm - now)
+                for clause, params, limit in ceilings:
                     sql = "SELECT at FROM calls WHERE at > ? AND " + clause
                     args = [now - 60, *params]
                     row = db.execute(
@@ -301,6 +323,7 @@ class Client:
             not isinstance(name, str)
             or (self._pool == "auction" and name not in AUCTION_APIS)
             or (self._pool == "minute" and name not in MINUTE_APIS)
+            or (self._pool == "supplement" and (name in MINUTE_APIS or name in AUCTION_APIS))
             or not re.fullmatch(r"[a-zA-Z0-9_]+", name)
             or type(rpm) is not int
             or rpm <= 0

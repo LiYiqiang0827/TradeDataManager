@@ -18,7 +18,7 @@ import sqlite3
 import zlib
 
 CONTROL = Path(__file__).resolve().parents[4] / ".runtime/relay_control"
-LOCKS = ("worker.lock", "auction_bars.lock", "auction_ticks.lock")
+LOCKS = ("worker.lock", "auction_bars.lock", "auction_ticks.lock", "supplement.lock")
 COLD_NAME = "tushare_relay.sqlite3"
 
 

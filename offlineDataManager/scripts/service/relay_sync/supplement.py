@@ -1,0 +1,421 @@
+"""Supplemental Tushare backfill and daily catch-up using TDM's published catalog."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import time
+
+from . import archive
+from .auction import BASE, START, Guard, credentials, save_json, sessions
+from .plan import catalog, default_names, ymd
+from .remaining_specs import SPECS, VARIANTS
+from .scope_sources import FINANCIAL, OVERSEAS, SOURCES, live_slot, scopes
+from .store import CST, Job, Store, encode, now
+from .transport import Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
+
+BLOCK = {"manual_review"}
+STOP = {"rate", "budget", "state", "archive_offline", "low_disk", "deferred"}
+# Avoid letting one large cross section occupy the first pass.
+FIRST = ("hk_tradecal", "us_tradecal", "margin_mkt_m", "sdr_reserves", "monetary_policy",
+         "balancesheet", "cashflow", "fut_basic", "broker_recommend", "opt_undl", "mkt_idx_bmk", "wz_index", "gz_index",
+         "us_pce", "us_pmi", "us_unemployment", "fut_wsr", "fut_holding", "opt_mkt_d")
+DAY = timedelta(days=1)
+
+
+@dataclass(frozen=True)
+class Request:
+    job: Job
+    key: str
+    dates: tuple[str, ...]
+    kind: str
+
+
+def period_dates(kind, calendar, cutoff, today, opened):
+    if kind in ("snapshot", "realtime_no_history"):
+        return (ymd(today),)
+    if kind == "weekly":
+        friday = cutoff - DAY * ((cutoff.weekday() - 4) % 7)
+        return tuple(ymd(friday - DAY * offset) for offset in range(0, (friday - START).days + 1, 7))
+    if kind == "annual":
+        return tuple(f"{year}1231" for year in range(cutoff.year - 1, START.year - 1, -1))
+    if calendar == "SSE" and kind not in ("monthly", "report_period"):
+        return tuple(reversed(opened))
+    if kind in ("monthly", "report_period"):
+        out = []
+        # Only completed months or quarters; late releases are rechecked below.
+        end = cutoff.replace(day=1) - DAY
+        while end >= START:
+            if kind == "monthly" or end.month in (3, 6, 9, 12):
+                out.append(ymd(end))
+            end = end.replace(day=1) - DAY
+        return tuple(out)
+    return tuple(ymd(cutoff - DAY * i) for i in range((cutoff - START).days + 1))
+
+
+def build_request(name, spec, days, variant="", fixed=None):
+    day = days[0]
+    iso = lambda value: datetime.strptime(value, "%Y%m%d").date().isoformat()
+    values = dict(spec.params)
+    if spec.kind == "weekly":
+        values["week"] = datetime.strptime(day, "%Y%m%d").strftime("%G%V")
+    if spec.kind == "symbol_date":
+        values["start_date"] = iso(days[-1]) + " 00:00:00"
+        values["end_date"] = iso(day) + " 23:59:59"
+    values.update(fixed or {})
+    params = {k: v.replace("{day}", day).replace("{month}", day[:6]).replace("{year}", day[:4]).replace("{iso}", iso(day))
+              if isinstance(v, str) else v for k, v in values.items()}
+    if spec.kind == "date_range" and "start_date" in params:
+        params["start_date"] = params["start_date"].replace(day, days[-1]).replace(iso(day), iso(days[-1]))
+    if any("{" in str(v) for v in params.values()):
+        raise ValueError("unresolved request parameter")
+    if spec.kind not in ("snapshot", "realtime_no_history") and not spec.date_key:
+        raise ValueError("missing source date")
+    return Request(Job(name, day, params, variant, optional=True), spec.date_key, days, spec.kind)
+
+
+def latest(db):
+    # A versioned, per-partition checkpoint. Failed attempts never advance heads.
+    return {(name, day, variant): (state, checked) for name, day, variant, state, checked
+            in db.execute("SELECT api,day,variant,state,checked_at FROM latest")
+            if name in SPECS}
+
+
+def eligible(previous, day, kind, clock):
+    if not previous:
+        return True
+    state, checked = previous
+    elapsed = (clock - datetime.fromisoformat(checked)).total_seconds()
+    if state in STOP or state == "transient":
+        return True
+    if state not in ("ok", "no_event", "empty"):
+        return elapsed >= 86400 * 3
+    if kind in ("snapshot", "realtime_no_history"):
+        return state != "ok" and elapsed >= 6 * 3600
+    # Include late disclosures and revisions, but never replay old history daily.
+    age = (clock.date() - datetime.strptime(day, "%Y%m%d").date()).days
+    if kind in ("report_period", "monthly"):
+        return age <= 180 and elapsed >= 86400
+    if state in ("no_event", "empty"):
+        return age <= 7 and elapsed >= 86400
+    return age <= 2 and elapsed >= 86400
+
+
+def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
+    """Offer each API work in rotation. Never build the full code × date product."""
+    waiting = {} if waiting is None else waiting
+    sources = {}
+    specs = SPECS if specs is None else specs
+    seen = latest(db)
+    by_api = defaultdict(list)
+    for (api, day, variant), (state, checked) in seen.items():
+        # An old unscoped request rejected by the source does not block a new
+        # company-specific contract. Keep the original event for audit.
+        if not variant and api in SOURCES and state == "invalid":
+            continue
+        by_api[api].append((checked, state))
+    cache = {}
+    queue = []
+    for name, spec in specs.items():
+        if spec.kind in BLOCK:
+            waiting[name] = spec.reason
+            continue
+        if spec.kind == "realtime_no_history" and not live_slot(name, clock, opened, db):
+            waiting[name] = "outside_confirmed_session"
+            continue
+        last, state = max(by_api[name], default=("", ""))
+        if last and state not in ("ok", "no_event", "empty", "transient", *STOP):
+            if (clock - datetime.fromisoformat(last)).total_seconds() < 86400:
+                waiting[name] = state
+                continue
+        key = spec.kind, spec.calendar
+        if key not in cache:
+            cache[key] = period_dates(*key, cutoff, clock.date(), opened)
+        dates = cache[key]
+        if name == "hk_tradecal" and cutoff < clock.date():
+            dates = (ymd(clock.date()), *dates)
+        if name in SOURCES:
+            choices = scopes(name, db, sources, ymd(clock.date()))
+            if not choices:
+                waiting[name] = "needs_" + SOURCES[name][0]
+                continue
+            available = False
+            for i, day in enumerate(dates):
+                for variant, start, end in choices:
+                    if spec.kind != "snapshot" and not start <= day <= end:
+                        continue
+                    if not eligible(seen.get((name, day, variant)), day, spec.kind, clock):
+                        continue
+                    batch = [day]
+                    limit = 120 if name in FINANCIAL or name in OVERSEAS else {"symbol_date": 4, "date_range": 31}.get(spec.kind, 1)
+                    for d in dates[i+1:i+limit]:
+                        if d[:4] != day[:4] or d < start or (name, d, variant) in seen:
+                            break
+                        batch.append(d)
+                    req = build_request(name, spec, tuple(batch), variant, {SOURCES[name][1]: variant})
+                    rank = FIRST.index(name) if name in FIRST else len(FIRST)
+                    queue.append(((bool(last), i > 0, last, rank, name, variant), req))
+                    available = True
+                    break
+                if available:
+                    break
+            continue
+        param, variants = VARIANTS.get(name, ("", [""]))
+        for variant in variants:
+            for i, day in enumerate(dates):
+                if not eligible(seen.get((name, day, variant)), day, spec.kind, clock):
+                    continue
+                batch = [day]
+                if spec.kind == "date_range":
+                    for d in dates[i+1:i+31]:
+                        if d[:4] != day[:4] or (name, d, variant) in seen:
+                            break
+                        batch.append(d)
+                fixed = {param: variant} if param else {}
+                req = build_request(name, spec, tuple(batch), variant, fixed)
+                rank = FIRST.index(name) if name in FIRST else len(FIRST)
+                queue.append(((bool(last), i > 0, last, rank, name, variant), req))
+                break
+    return [r for _, r in sorted(queue, key=lambda x: (x[1].kind != "realtime_no_history", x[0]))]
+
+
+def collect(client, req, meta, max_pages=400):
+    """Validate the whole response before publishing even one date."""
+    job = req.job
+    # The CZCE multi-page endpoint can repeat rows between offsets.
+    # Its documented 10k contract fits a complete exchange in a single call.
+    size = 10000 if job.name == "fut_basic" else min(1000, meta["page"])
+    fields = None
+    seen = set()
+    buckets = defaultdict(list)
+    more = False
+    live = req.kind == "realtime_no_history"
+    for index in range(max_pages):
+        params = job.params if live else dict(job.params, limit=size, offset=len(seen))
+        cols, rows, hint = client.fetch(job.name, params,
+                                        rpm=min(10, meta["rpm"]), fields=job.fields)
+        if not rows:
+            if hint or more:
+                raise RelayError("truncated")
+            break
+        if live and (hint or len(rows) >= size):
+            raise RelayError("truncated")
+        if not cols or len(set(cols)) != len(cols) or len(rows) > size:
+            raise RelayError("schema")
+        if fields is None:
+            fields = cols
+            if not set(cols).intersection(meta["columns"]) or (req.key and req.key not in cols):
+                raise RelayError("fields")
+            if "ts_code" in meta["columns"] and "ts_code" not in cols:
+                raise RelayError("fields")
+        if fields != cols:
+            raise RelayError("schema")
+        pos = {k: i for i, k in enumerate(fields)}
+        for row in rows:
+            if len(row) != len(cols):
+                raise RelayError("schema")
+            digest = hashlib.sha256(encode(row).encode()).digest()
+            if digest in seen:
+                raise RelayError("duplicate" if index == 0 else "page_overlap")
+            seen.add(digest)
+            if len(seen) > 400000:
+                raise RelayError("row_limit")
+            if "ts_code" in pos and row[pos["ts_code"]] in ("", None):
+                raise RelayError("missing_code")
+            if live:
+                for k in ("trade_time", "time"):
+                    if k in pos:
+                        value = str(row[pos[k]])
+                        if len(value) >= 10 and re.sub(r"[^0-9]", "", value)[:8] != job.day:
+                            raise RelayError("stale_live")
+            for k in ("exchange", "ts_code", "freq", "type", "curr_type", "list_status", "factor_name", "index_type"):
+                if k not in job.params:
+                    continue
+                column = "code" if job.name == "rt_fut_min" and k == "ts_code" else k
+                if column not in pos and (k in {"freq", "type"} and k not in meta["columns"]):
+                    continue
+                if column not in pos or str(row[pos[column]]).upper() != str(job.params[k]).upper():
+                    raise RelayError("scope_" + k)
+            day = job.day
+            if req.key:
+                source = str(row[pos[req.key]])
+                raw = re.sub(r"[-/]", "", source.split(" ")[0].split("T")[0])
+                if req.kind == "weekly":
+                    if raw != job.params["week"]:
+                        raise RelayError("scope_week")
+                elif req.kind == "annual":
+                    if raw != day[:4]:
+                        raise RelayError("scope_year")
+                elif req.kind == "monthly":
+                    if raw != day[:6]:
+                        raise RelayError("scope_month")
+                elif raw not in req.dates:
+                    raise RelayError("scope_date")
+                else:
+                    day = raw
+            buckets[day].append(row)
+        more = hint is True
+        if not more and len(rows) < size:
+            break
+    else:
+        raise RelayError("page_limit")
+    if job.name == "fut_basic" and buckets:
+        instruments = [row[fields.index("ts_code")] for row in buckets[job.day]]
+        if len(instruments) != len(set(instruments)):
+            raise RelayError("duplicate_contract")
+    if req.kind == "symbol_date":
+        stamps = [row[fields.index("trade_time")] for rows in buckets.values() for row in rows]
+        if len(set(stamps)) != len(stamps):
+            raise RelayError("duplicate_time")
+    if req.key == "cal_date" and buckets:
+        if set(buckets) != set(req.dates) or any(len(rows) != 1 for rows in buckets.values()):
+            raise RelayError("calendar_gap")
+        if "is_open" not in fields or any(str(rows[0][fields.index("is_open")]) not in {"0", "1"}
+                                          for rows in buckets.values()):
+            raise RelayError("calendar_schema")
+    return fields, buckets, index + 1
+
+
+def publish(store, req, fields, buckets, pages):
+    jobs = [replace(req.job, day=d) for d in req.dates]
+    for job in jobs:
+        prior = store.published(job)
+        if prior and len(buckets.get(job.day, ())) < prior[0] * 0.8:
+            raise RelayError("shrink")
+    for job in jobs:
+        rows = buckets.get(job.day)
+        if rows:
+            store.save(job, fields, rows, pages)
+        else:
+            # Observation only: a missing feed is not a verified historical day.
+            store.record(job, "no_event", pages=pages)
+    return "ok" if buckets else "no_event"
+
+
+def run(store, client, control, summary, seconds):
+    meta = catalog()
+    if set(SPECS) != set(meta) - set(default_names(meta)) - {"etf_mins"}:
+        raise ValueError("supplement catalog differs")
+    deadline = time.monotonic() + seconds
+    clock = datetime.now(CST)
+    cutoff = clock.date() - DAY * int((clock.hour, clock.minute) < (21, 30))
+    bound = Guard(client, store.root, control, deadline)
+    bound.check()
+    # Read the trading calendar cached by the priority workers. Do not create
+    # a second set of calendar requests for this queue.
+    from .auction import checked_days
+    opened = []
+    for year in range(START.year, cutoff.year + 1, 6):
+        file = control / f"auction_sse_{year}_{year+5}.json"
+        if not file.is_file():
+            return "calendar_wait"
+        rows = json.loads(file.read_text())
+        end = min(date(year + 5, 12, 31), cutoff)
+        if not rows or max(row[1] for row in rows) < ymd(end):
+            return "calendar_wait"
+        opened.extend(checked_days([r for r in rows if r[1] <= ymd(end)], date(year, 1, 1), end))
+    opened.sort()
+    summary.update(cutoff=ymd(cutoff), latest_sse=opened[-1], state="running",
+                   kinds=dict(Counter(s.kind for s in SPECS.values())),
+                   blocked={n: s.reason for n, s in SPECS.items() if s.kind in BLOCK})
+    while time.monotonic() < deadline:
+        waiting = {}
+        actual = datetime.now(CST)
+        current = actual.date() - DAY * int((actual.hour, actual.minute) < (21, 30))
+        if current != cutoff:
+            return "deferred"
+        jobs = candidates(store.db, actual, opened, cutoff, waiting=waiting)
+        summary["blocked"] = waiting
+        summary["ready_apis"] = len({r.job.name for r in jobs})
+        summary["eligible_requests"] = len(jobs)
+        if not jobs:
+            return "idle"
+        denied = set()
+        for req in jobs:
+            if (control / "supplement.pause").exists():
+                return "deferred"
+            if req.job.name in denied:
+                continue
+            bound.check()
+            job = req.job
+            if req.kind == "realtime_no_history" and not live_slot(job.name, datetime.now(CST), opened, store.db):
+                continue
+            if archive.historical(job.day):
+                try:
+                    cold = archive.location(store.root)
+                    if not cold or not cold.is_file():
+                        return "archive_offline"
+                    if shutil.disk_usage(cold).free < 18 * 1024**3:
+                        return "low_disk"
+                except (OSError, ValueError):
+                    return "archive_offline"
+            if datetime.now(CST).date() != clock.date():
+                return "day_changed"
+            summary.update(at=now(), active=list(job.id))
+            save_json(control / "supplement.json", summary)
+            try:
+                fields, buckets, pages = collect(bound, req, meta[job.name])
+                state = publish(store, req, fields, buckets, pages)
+                summary["accepted_rows"] += sum(map(len, buckets.values()))
+                summary["accepted_partitions"] += len(buckets)
+            except RelayError as exc:
+                state = exc.kind
+                if state not in STOP:
+                    denied.add(job.name)
+                    store.record(job, state)
+            summary["outcomes"][state] += 1
+            summary.update(at=now(), active=None, last=[*job.id, state])
+            save_json(control / "supplement.json", summary)
+            if state in STOP or state == "transient":
+                return state
+    return "deferred"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--max-minutes", type=int, default=25, choices=range(1, 61))
+    parser.add_argument("--list", action="store_true", help="show plans without network or writes")
+    args = parser.parse_args()
+    if args.list:
+        for name, spec in sorted(SPECS.items()):
+            print(name, spec.kind, spec.calendar, spec.date_key, spec.scope, spec.reason, sep="\t")
+        return 0
+    os.umask(0o077)
+    root = Path(os.environ.get("TRADING_DATABASE_ROOT", Path.home() / "TradingDatabase")) / "offline/tushare_relay"
+    control = BASE / ".runtime/relay_control"
+    if not root.is_absolute() or not (root / "catalog.sqlite3").is_file():
+        raise ValueError("missing relay catalog")
+    with (control / "supplement.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 75
+        summary = dict(started=now(), state="planning", outcomes=Counter(),
+                       accepted_rows=0, accepted_partitions=0)
+        try:
+            with closing(Store(root)) as store, closing(Client(
+                credentials(control.parent / "relay.url"), credentials(control.parent / "relay.token"),
+                control, supplement=True, rpm=SUPPLEMENT_RPM, daily_cap=SUPPLEMENT_CAP,
+            )) as client:
+                summary["state"] = run(store, client, control, summary, args.max_minutes * 60)
+        except RelayError as exc:
+            summary["state"] = exc.kind
+        except Exception as exc:
+            summary["state"] = type(exc).__name__
+        summary.update(at=now(), active=None)
+        save_json(control / "supplement.json", summary)
+        print(summary["at"], summary["state"], dict(summary["outcomes"]), flush=True)
+        return 0 if summary["state"] in {"idle", "deferred", "day_changed"} else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

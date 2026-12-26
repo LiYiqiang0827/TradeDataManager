@@ -80,3 +80,21 @@ raw = db.query("get_relay_minutes", {
 第一条查询是标准分钟，第二条查询只读 Tushare 原始库。未发布的时段会报错。查看返回的 `raw.attrs` 中的 `published_blocks` 和 `gaps`，并对照交易日历检查覆盖。不要混用两个数据源。大批量研究按证券和日期分段，避免一次加载整年全市场数据。
 
 在已挂盘并获准读取历史数据的 Mac mini 上用 `.venv/bin/python -B scripts/install_provider.py` 安装或更新当前用户的只读服务。它通过权限为 0600 的 Unix 套接字接收 SSH 查询，仅返回白名单接口的 Arrow 结果，不监听 TCP，也不提供文件或任意 SQL 访问。重启后自动随该用户登录加载。更新服务端代码后重新执行安装命令以加载新版本。已部署但服务中断时查询会报错，恢复服务后重试。未安装服务的主机沿用原来的直接调度。
+
+### 查补充接口的实际可用数据
+
+```python
+from coreClient import data_provider as dp
+
+inventory = dp.get_relay_inventory()
+not_tried = inventory.query("status == 'unattempted'")
+parts = dp.get_relay_partitions("balancesheet", "20261001", "20261031")
+available = parts[parts.published_rows > 0]
+if not available.empty:
+    item = available.iloc[0]
+    rows = dp.get_relay_partition(item.api, item.start_date, item.variant)
+```
+
+也可以调用 `db.query("get_relay_partitions", {"api":"balancesheet","start_date":"20261001","end_date":"20261031"})` 从 Air 查询。先查看 `variant`，它可以是股票代码、指数类别、交易所、指标或空字符串。用相同的 variant 传给 `get_relay_range` 可跨盘读取日期区间。对 `stk_mins` 和 `etf_mins`，分区列表返回与日期范围有交集的完整任务窗口，使用 `get_relay_minutes` 获取精确区间。
+
+`published` 仅表示至少有一个已发布分区。`unpublished` 表示已尝试但尚无可用版本。`unattempted` 表示未尝试。`unavailable` 表示目录库无法定位。盘点的 `default_daily` 专指原主日更清单，补充调度请看 `schedule`。先看 `latest_state` 识别最近的异常，再看 `published_at` 确认是否有可用的较早版本。范围首尾不能证明中间没有缺失。

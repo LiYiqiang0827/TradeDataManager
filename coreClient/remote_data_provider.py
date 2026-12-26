@@ -61,6 +61,8 @@ DATABASE_ONLY_PROVIDERS = {
     "get_index_research": {"table", "ts_code", "trade_date", "start_date", "end_date"},
     "get_index_weights": {"index_code", "trade_date", "start_date", "end_date"},
     "get_index_constituents": {"index_code", "trade_date", "start_date", "end_date"},
+    "get_relay_inventory": {"api"},
+    "get_relay_partitions": {"api", "start_date", "end_date"},
     "get_relay_range": {"api", "start_date", "end_date", "variant", "as_of"},
     "get_relay_partition": {"api", "day", "variant", "as_of"},
     "get_relay_minutes": {"ts_code", "start_date", "end_date", "api", "as_of"},

@@ -154,3 +154,20 @@ SELECT day,state,count(*) AS symbols FROM latest
 WHERE api='stk_auction_tick' AND variant NOT LIKE 'manual-%'
 GROUP BY day,state ORDER BY day DESC;
 ```
+
+## 补充队列与 Luna 监管
+
+在数据库主机的 TradingDataManager 根目录执行以下命令。第一行只显示接口计划，第二行注册同一用户的增量与历史补数任务，第三行导出当前实库盘点。
+
+```bash
+.venv/bin/python -B -m offlineDataManager.scripts.service.relay_sync.supplement --list
+.venv/bin/python -B scripts/install_relay_job.py --supplement
+.venv/bin/trading-data query get_relay_inventory --output .runtime/relay_control/inventory.csv
+```
+
+- 主日更、竞价和股票及 ETF 分钟保持各自入口。其余 134 个目录接口由独立任务 `com.tradingdatamanager.scheduler.tushareRelay.supplement` 管理。随用户登录加载，每两分钟检查，单次约 25 分钟，碰到主日更让行。数据库主机离线时不能采集，恢复后继续扫描。采集和写库只在 TradingDataManager 运行。
+- 每个接口按时间、证券或交易所轮转。首次优先未尝试接口，随后检查最新日期和较早的缺口，历史起点为 2015 年。主档按已有的实际采集范围展开，缺少过期合约、退市标的或历史代码时不能推断全市场覆盖。已发布的历史不重复拉取，近期披露、空响应和月季数据按修订窗口重新核查。空响应标记为 `no_event`，仅表示这一次没有数据。
+- 期末分区用自然月末、季末、年末或报告周的周五。公告类按返回的公告日，报告期不能用作历史上可获知数据的时刻。全量清单和转债事件集按实际采集日保存版本。9 个实时接口只在已确认的当日交易时段采集可用样本，不能回放历史。盘中轮询、主档缺失和接口限频均可能导致覆盖不足。港股、期货、期权的分钟原始记录按代码、自然日存于通用目录，保留源时间，不套用 A 股的交易时间。
+- [期货合约清单](https://tushare.pro/document/2?doc_id=135)分交易所请求，每页上限 10,000。跨页重复或同一市场同一合约代码重复均不发布。[期货品种周报](https://tushare.pro/document/2?doc_id=216)核对返回的报告周编号。其他接口同样核对分页、字段、请求范围和异常缩量。只有全部页验收后才开始按日期发布。错误响应不会覆盖已发布版本。
+- 补充任务本机上限为每分钟 12 次、北京时间每天 12,000 次，仍受各接口频率和所有任务的共享限额约束。每次实际 HTTP 请求均先登记。共享限流后遵守服务端等待期，恢复时合计每分钟最多 140 次，每平稳运行半小时增加 10 次，最高 280 次。这些只是在本机设置的上限，不代表中转商承诺的额度。
+- 只读进度在 `.runtime/relay_control/supplement.json`。其中 `active` 是当前任务，`blocked` 是本轮排程时缺少的主档、未到交易时间或近期异常，`accepted_rows` 是本轮写入量。总量以实库盘点为准。`supplement.pause` 存在时在分区边界暂停，移除后下一轮恢复。权限、重复页及字段异常需查明原因，禁止直接修改发布标记。外盘未挂载时历史分区停止写入。Luna 的五分钟检查独立于数据库日更，停止临时监管不会移除增量任务。

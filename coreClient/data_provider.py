@@ -2797,6 +2797,12 @@ def get_theme_taxonomy(level1_name: Optional[str] = None) -> pd.DataFrame:
     return _theme_store().query_theme_taxonomy(level1_name=level1_name)
 
 
+def get_relay_inventory(api=None) -> pd.DataFrame:
+    """List published relay partitions, minute windows, attempt states and outstanding errors."""
+    from coreClient.relay_inventory import get_relay_inventory as inventory
+    return inventory(api)
+
+
 def get_relay_partition(api: str, day: str, variant: str = "", *, as_of=None) -> pd.DataFrame:
     """读取已发布的一个中转接口分区，variant 为日分区变体或证券代码。"""
     from coreClient.tushare_relay import get_relay_partition as read
@@ -2813,3 +2819,9 @@ def get_relay_minutes(ts_code: str, start_date: str, end_date: str, api: str = "
     """按代码读取已发布的 Tushare 股票或 ETF 分钟，独立于通达信分钟。"""
     from coreClient.tushare_relay import get_relay_minutes as read
     return read(ts_code, start_date, end_date, api, as_of=as_of)
+
+
+def get_relay_partitions(api: str, start_date: str, end_date: str) -> pd.DataFrame:
+    """List relay day/variant keys, published rows and latest status without fetching payloads."""
+    from coreClient.relay_inventory import get_relay_partitions as partitions
+    return partitions(api, start_date, end_date)

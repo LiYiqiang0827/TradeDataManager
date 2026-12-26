@@ -1,0 +1,100 @@
+"""Resolve request scopes only from published reference data and the local stock master."""
+from __future__ import annotations
+
+from pathlib import Path
+import re
+
+from .monitor import read_db
+from .store import read
+
+# name -> published source, value used as the partition variant
+FINANCIAL = {"income", "balancesheet", "cashflow", "express", "fina_indicator", "fina_audit", "fina_mainbz"}
+OVERSEAS = {market + "_" + name for market in ("hk", "us")
+            for name in ("income", "balancesheet", "cashflow", "fina_indicator")}
+SOURCES = {
+    **{n: ("local_stock", "ts_code") for n in FINANCIAL},
+    **{n: (n[:2] + "_basic", "ts_code") for n in OVERSEAS},
+    "aichain_data": ("aichain_ind", "ts_code"),
+    "factor_value": ("factor_list", "factor_name"),
+    "cyq_chips": ("local_stock", "ts_code"),
+    "margin_coll": ("local_stock", "ts_code"),
+    "ft_mins": ("fut_basic", "ts_code"),
+    "opt_mins": ("opt_basic", "ts_code"),
+    "hk_mins": ("hk_basic", "ts_code"),
+    "rt_sw_k": ("sw_daily", "ts_code"),
+    "rt_cb_k": ("cb_basic", "ts_code"),
+    "rt_hk_k": ("hk_basic", "ts_code"),
+    "rt_fut_min": ("fut_daily", "ts_code"),
+    "rt_fut_min_daily": ("fut_daily", "ts_code"),
+    **{key: ("cb_basic", "ts_code") for key in ("cb_price_chg", "cb_rate", "cb_rating")},
+    **{key: ("etf_basic", "ts_code") for key in (
+        "rt_etf_k", "rt_etf_min", "rt_etf_min_daily", "rt_etf_sz_iopv")},
+}
+
+
+def live_slot(api, clock, opened, db):
+    day = clock.strftime("%Y%m%d")
+    # Same-day observations only. Use the common daytime session, never night
+    # session approximations or a past observation relabelled as today's.
+    minute = clock.hour * 60 + clock.minute
+    if not (580 <= minute < 675 or 811 <= minute < 895):
+        return False
+    if api == "rt_hk_k":
+        # Use a day actually opened by the HK market. An unconfirmed day waits.
+        if not db.execute("SELECT 1 FROM heads WHERE api='hk_tradecal' AND day=?", (day,)).fetchone():
+            return False
+        path = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+        session = read("hk_tradecal", day, root=path)
+        return len(session) == 1 and str(session.iloc[0]["is_open"]) == "1"
+    return day in opened
+
+
+def _day(value, default):
+    v = str(value).replace("-", "")[:8]
+    return v if re.fullmatch(r"[12]\d{7}", v) else default
+
+
+def universe(db, root, source):
+    if source == "local_stock":
+        with read_db(root.parent / "db_cn_basic.db") as stocks:
+            rows = stocks.execute("SELECT ts_code,list_date FROM tbl_cn_basic").fetchall()
+        current = [{"ts_code": code, "list_date": start} for code, start in rows]
+        delisted = db.execute("SELECT max(day) FROM heads WHERE api='stock_basic' AND variant='D'").fetchone()[0]
+        if delisted:
+            current.extend(read("stock_basic", delisted, "D", root=root).to_dict("records"))
+        return current
+    versions = db.execute(
+        "SELECT variant,max(day) FROM heads WHERE api=? AND variant NOT LIKE 'manual-%' "
+        "AND variant NOT LIKE 'extra-%' GROUP BY variant", (source,)
+    ).fetchall()
+    result = []
+    for variant, day in versions:
+        result.extend(read(source, day, variant, root=root).to_dict("records"))
+    return result
+
+
+def scopes(name, db, cache, today):
+    source, field = SOURCES[name]
+    if source not in cache:
+        path = db.execute("PRAGMA database_list").fetchone()[2]
+        if not path:
+            return []
+        root = Path(path).parent
+        if source == "local_stock" and not (root.parent / "db_cn_basic.db").is_file():
+            return []
+        cache[source] = universe(db, root, source)
+    rows = {}
+    for r in cache[source]:
+        code = r.get(field)
+        if not isinstance(code, str) or not code.strip() or len(code) > 120:
+            continue
+        if name == "rt_etf_sz_iopv" and not code.endswith(".SZ"):
+            continue
+        if name in ("rt_fut_min", "rt_fut_min_daily") and not re.search(r"\d", code):
+            continue
+        start = _day(r.get("list_date", r.get("start_date", r.get("value_date"))), "20150101")
+        end = _day(r.get("delist_date", r.get("maturity_date")), "99991231")
+        if name.startswith("rt_") and (r.get("list_status", "L") != "L" or not start <= today <= end):
+            continue
+        rows[code] = (code, start, end)
+    return sorted(rows.values(), key=lambda row: (row[2] < today, row[0]))
