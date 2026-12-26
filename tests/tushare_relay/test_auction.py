@@ -160,3 +160,59 @@ def test_early_empty_does_not_publish_or_requeue(store):
     assert {j.name for j in jobs} == {"stk_auction_o", "stk_auction_c"}
     assert counts["stk_auction"]["early_empty"] == 1
     assert counts["etf_auction"]["early_published"] == 0
+
+
+def test_adaptive_ramp_and_shared_cooldown(tmp_path, monkeypatch):
+    t = [CLOCK.timestamp()]
+    monkeypatch.setattr(tr, "time", lambda: t[0])
+    monkeypatch.setattr(tr, "sleep", lambda s: t.__setitem__(0, t[0] + s))
+
+    def client():
+        return tr.Client("https://example.invalid", "dummy", tmp_path, rpm=tr.AUCTION_RPM, auction=True)
+
+    def rate():
+        return quota(tmp_path, CLOCK)["auction_pace"][TICK]["rpm"]
+
+    def good(c):
+        c._reserve(TICK, tr.TICK_MAX)
+        c._record(TICK, None, "")
+
+    c = client()
+    for _ in range(15):
+        good(c)
+    assert t[0] == CLOCK.timestamp() + 28 and rate() == 30
+    good(c)
+    assert rate() == 45
+    for _ in range(24):
+        good(c)
+    assert rate() == 60 and t[0] >= CLOCK.timestamp() + 60
+    c._record(TICK, "rate", "120")
+    c.close()
+    c = client()
+    assert rate() == 30
+    t[0] += 119
+    with pytest.raises(tr.RelayError, match="rate"):
+        c._reserve("stk_auction", 10)
+    t[0] += 1
+    for _ in range(20):
+        good(c)
+    assert rate() == 30
+    t[0] += 1800
+    good(c)
+    assert rate() == 45
+    c._record(TICK, "transient", "")
+    assert rate() == 22
+    c.close()
+
+
+def test_auction_override_is_scoped(tmp_path, monkeypatch):
+    from offlineDataManager.scripts.service.relay_sync.auction import Guard
+
+    raw = Mock()
+    g = Guard(raw, tmp_path, tmp_path, 0)
+    monkeypatch.setattr(g, "check", lambda: None)
+    g.fetch(TICK, {}, rpm=5)
+    raw.fetch.assert_called_with(TICK, {}, rpm=60)
+    g.fetch("etf_auction", {}, rpm=10)
+    raw.fetch.assert_called_with("etf_auction", {}, rpm=10)
+    assert catalog()[TICK]["rpm"] == 5

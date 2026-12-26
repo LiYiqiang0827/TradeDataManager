@@ -183,7 +183,7 @@ def schedule(store, dates, clock, coverage):
     live = pending(store, recent, False, clock)
     history = pending(store, backlog, False, clock)
     probe = pending(store, unknown, True, clock)
-    # Eight of ten slots keep pace with a new session at five requests/minute.
+    # Prefer the newest trading day while reserving capacity for history and probes.
     lanes = [live, live, history, live, live, live, probe, live, live, live]
     while lanes:
         for lane in lanes.copy():

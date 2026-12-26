@@ -15,7 +15,7 @@ import time
 from .monitor import atomic_write, is_running
 from .plan import catalog, ymd
 from .store import CST, Job, Store, encode, fetch_partition, now
-from .transport import AUCTION_CAP, Client, RelayError
+from .transport import AUCTION_CAP, AUCTION_RPM, TICK_API, TICK_MAX, Client, RelayError
 
 BASE = Path(__file__).resolve().parents[4]
 START = date(2015, 1, 1)
@@ -25,7 +25,7 @@ FIRST = {
     "stk_auction": "20250116",
     "etf_auction": "20250116",
 }
-TICK = "stk_auction_tick"
+TICK = TICK_API
 STOP = {"budget", "rate", "state", "deferred", "permission", "transient"}
 GOOD = {"ok", "no_event"}
 MIN_DISK = 15 * 1024**3
@@ -87,9 +87,12 @@ class Guard:
         ):
             raise RelayError("deferred")
 
-    def fetch(self, *args, **kwargs):
+    def fetch(self, name, *args, **kwargs):
         self.check()
-        return self.client.fetch(*args, **kwargs)
+        # Keep catalog limits unchanged for the regular daily and manual paths.
+        if name == TICK:
+            kwargs["rpm"] = TICK_MAX
+        return self.client.fetch(name, *args, **kwargs)
 
 
 def bar_queue(store, dates, clock):
@@ -239,7 +242,7 @@ def main():
                     credentials(runtime / "relay.url"),
                     credentials(runtime / "relay.token"),
                     control,
-                    rpm=30,
+                    rpm=AUCTION_RPM,
                     daily_cap=AUCTION_CAP,
                     auction=True,
                 )

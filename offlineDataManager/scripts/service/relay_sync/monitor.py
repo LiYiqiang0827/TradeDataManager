@@ -51,6 +51,16 @@ def quota(control, clock):
             auction = db.execute(
                 "SELECT count(*) FROM calls WHERE pool='auction' AND at>=?", (midnight,)
             ).fetchone()[0]
+        pace = {}
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auction_pace'"
+        ).fetchone():
+            pace = {
+                api: dict(rpm=rpm, last_error=error, error_at=at)
+                for api, rpm, error, at in db.execute(
+                    "SELECT api,rpm,last_error,error_at FROM auction_pace"
+                )
+            }
         gates = db.execute(
             "SELECT scope,kind,until FROM gates WHERE until>?", (clock.timestamp(),)
         ).fetchall()
@@ -59,6 +69,7 @@ def quota(control, clock):
         regular_calls=used - auction,
         remaining=max(0, DAILY_CAP - used + auction),
         auction_calls=auction,
+        auction_pace=pace,
         auction_remaining=max(0, AUCTION_CAP - auction),
         gates=gates,
         last_call=latest,

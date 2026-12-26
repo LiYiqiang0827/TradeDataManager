@@ -87,7 +87,10 @@ def _decode(response):
     return columns, items, more
 
 
-AUCTION_CAP = 12000
+AUCTION_CAP = 100_000
+TICK_API = "stk_auction_tick"
+TICK_MAX = 60
+AUCTION_RPM = TICK_MAX + 4 * 10
 AUCTION_APIS = frozenset(
     {"stk_auction", "stk_auction_o", "stk_auction_c", "etf_auction", "stk_auction_tick", "trade_cal"}
 )
@@ -145,6 +148,13 @@ class Client:
                 scope TEXT, kind TEXT, until REAL, failures INTEGER, PRIMARY KEY(scope, kind))"""
             )
 
+            if auction:
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS auction_pace (
+                    api TEXT PRIMARY KEY, rpm INTEGER NOT NULL, successes INTEGER NOT NULL,
+                    raise_after REAL NOT NULL, last_error TEXT, error_at REAL)"""
+                )
+
     def close(self):
         self._session.close()
 
@@ -159,6 +169,46 @@ class Client:
         except (sqlite3.Error, OSError):
             pass
         raise RelayError("state")
+
+    def _pace(self, db, name, requested, now):
+        # This profile is only used by the independent auction jobs.
+        start = 30 if name == TICK_API else 10
+        db.execute(
+            "INSERT OR IGNORE INTO auction_pace VALUES(?,?,0,?,NULL,NULL)", (name, start, now + 30)
+        )
+        ceiling = db.execute("SELECT rpm FROM auction_pace WHERE api=?", (name,)).fetchone()[0]
+        rpm = min(requested, ceiling)
+        previous = db.execute("SELECT max(at) FROM calls WHERE api=?", (name,)).fetchone()[0]
+        delay = 0 if previous is None else max(0, previous + 60 / rpm - now)
+        return rpm, delay
+
+    def _feedback(self, db, name, kind, now, retry_after):
+        row = db.execute(
+            "SELECT rpm,successes,raise_after FROM auction_pace WHERE api=?", (name,)
+        ).fetchone()
+        if not row:
+            return
+        rpm, successes, after = row
+        maximum = TICK_MAX if name == TICK_API else 10
+        if kind in ("rate", "transient"):
+            # Keep the slower rate across process restarts and midnight.
+            cooldown = max(1800, _retry_after(retry_after) + 300) if kind == "rate" else 300
+            db.execute(
+                """UPDATE auction_pace SET rpm=?, successes=0, raise_after=max(raise_after,?),
+                       last_error=?,error_at=? WHERE api=?""",
+                (max(1, rpm // 2), now + cooldown, kind, now, name),
+            )
+        elif kind:
+            db.execute("UPDATE auction_pace SET successes=0 WHERE api=?", (name,))
+        elif rpm < maximum:
+            successes += 1
+            if now >= after and successes >= 12:
+                rpm = min(maximum, rpm + min(15, max(1, rpm // 2)))
+                successes, after = 0, now + 30
+            db.execute(
+                "UPDATE auction_pace SET rpm=?,successes=?,raise_after=? WHERE api=?",
+                (rpm, successes, after, name),
+            )
 
     def _reserve(self, name, rpm):
         # Commit each attempt before I/O. Never hold the lock during sleep or HTTP.
@@ -182,7 +232,11 @@ class Client:
                     if kind != "transient" or failures >= 3:
                         raise RelayError(kind)
                     wait = max(wait, until - now)
-                for scope, limit in ((None, self._rpm), (name, rpm)):
+                effective = rpm
+                if self._pool == "auction":
+                    effective, delay = self._pace(db, name, rpm, now)
+                    wait = max(wait, delay)
+                for scope, limit in ((None, self._rpm), (name, effective)):
                     sql = "SELECT at FROM calls WHERE at > ?"
                     args = [now - 60]
                     if scope:
@@ -201,6 +255,8 @@ class Client:
     def _record(self, name, kind, retry_after):
         with self._transaction() as db:
             now = time()
+            if self._pool == "auction":
+                self._feedback(db, name, kind, now, retry_after)
             scope, failures = "", 0
             if kind == "transient":
                 row = db.execute(

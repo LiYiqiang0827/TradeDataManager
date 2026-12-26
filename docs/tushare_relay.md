@@ -96,7 +96,7 @@ WHERE state NOT IN ('ok','no_event') ORDER BY checked_at DESC;
 SELECT api,max(day),count(*),sum(n) FROM published GROUP BY api;
 ```
 
-共享限流器使用本机 SQLite 滑动窗口。合计最多 30 次/分钟，每接口最多 10 次/分钟，竞价过程快照最多 5 次/分钟。北京时间零点重置本机预算，常规任务每日 1,500 次，竞价回填和补漏另设每日 12,000 次，限五个接口与交易日历。服务端日限额触发时两个队列共同停至次日。实际限制取决于中转商和[官方权限](https://tushare.pro/document/1?doc_id=290)，这些数字是本机保护值，不能约束同一密钥在别处的调用。每次重试消耗额度。429 全局退避，403 只熔断该接口，超时至多三次。HTTP 200 不代表成功，业务 code 需为 0。业务码 200 为请求失败，不能记作无数据。未完成的分页、重复页、类型或范围不一致、异常缩量不更新已发布版本。详见 [批次校验](../offlineDataManager/scripts/service/relay_sync/store.py) 和 [请求控制](../offlineDataManager/scripts/service/relay_sync/transport.py)。
+共享限流器使用本机 SQLite 的 60 秒滑动窗口。常规任务按每分钟合计 30 次、每接口最多 10 次运行，其中竞价快照样本最多 5 次。独立竞价任务有单独的提速配置。所有任务共用调用记录，竞价发出请求前按每分钟总量 100 次检查，常规任务仍按 30 次检查。北京时间零点重置本机预算，常规任务每日 1,500 次，竞价回填和补漏另设每日 100,000 次，限五个接口与交易日历。服务端日限额触发时两个队列共同停至次日。实际限制取决于中转商和[官方权限](https://tushare.pro/document/1?doc_id=290)，这些数字是本机保护值，不能约束同一密钥在别处的调用。每次重试消耗额度。429 全局退避，403 只熔断该接口，超时至多三次。HTTP 200 不代表成功，业务 code 需为 0。业务码 200 为请求失败，不能记作无数据。未完成的分页、重复页、类型或范围不一致、异常缩量不更新已发布版本。详见 [批次校验](../offlineDataManager/scripts/service/relay_sync/store.py) 和 [请求控制](../offlineDataManager/scripts/service/relay_sync/transport.py)。
 
 测试使用 `.venv/bin/python -m pytest tests/tushare_relay -q`。在无原始盘点 CSV 的独立仓库里，来源逐项比对会跳过，其余离线测试无需联网或凭证。
 
@@ -116,6 +116,12 @@ SELECT api,max(day),count(*),sum(n) FROM published GROUP BY api;
 .venv/bin/python scripts/install_relay_job.py --auction ticks
 .venv/bin/python -m offlineDataManager.scripts.service.service_tushare_relay monitor
 ```
+
+### 独立竞价队列的自适应限速
+
+按日接口每个最多 10 次/分钟。逐股快照初始每分钟 30 次，每档至少运行 30 秒且累计 12 次成功请求后才升档，正常依次到 45、60 次。按接口均匀发送，保留全局滑动窗口。每次服务端限流或临时网络错误会将对应接口速率减半，最低每分钟 1 次。限流时按 Retry-After 全局退避，并至少 30 分钟不升档。临时错误后至少 5 分钟不升档。档位跨进程重启保存，恢复时每次最多增加 15 次/分钟。请求成功只说明响应通过传输层检查，入库仍需通过分区校验。
+
+可在 monitor.json 的 quota.auction_pace 查看当前各接口的本机上限和最近一次降速原因。last_error 为历史记录，当前熔断以 quota.gates 为准。监控不发出行情请求。
 
 登录后每两分钟检查一次，每轮最多工作约 25 分钟，使用独立文件锁。睡眠或退出登录期间不能持续采集，恢复后从已入库分区继续。剩余磁盘低于 15 GiB 时让出资源。按北京时间 21:30 切换截止日，避开 09:50 和 21:35 的主日更时段。竞价队列从 2015 年 1 月 1 日起，以 Tushare trade_cal 的 SSE 开市日为准。主任务和竞价队列都能写入同一份分区。已有发布版本自动跳过。
 
