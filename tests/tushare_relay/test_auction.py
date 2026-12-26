@@ -283,8 +283,11 @@ def test_relay_range_reports_available_no_event_and_failed_partitions(store):
     assert before_retry.attrs["failed_days"] == {}
 
 
-@pytest.mark.parametrize("elapsed,wait", [(2100, 59), (86399, 59), (86400, 0)])
-def test_shared_recovery_holds_a_day_across_pools(tmp_path, monkeypatch, elapsed, wait):
+@pytest.mark.parametrize("elapsed,prior_calls,wait", [
+    (2100, 134, 0), (2100, 135, 59), (86399, 135, 59),
+    (86400, 135, 0), (86400, 140, 59), (172800, 140, 0),
+])
+def test_shared_recovery_holds_a_day_across_pools(tmp_path, monkeypatch, elapsed, prior_calls, wait):
     t = [CLOCK.timestamp()]
     monkeypatch.setattr(tr, "time", lambda: t[0])
     monkeypatch.setattr(tr, "sleep", lambda seconds: t.__setitem__(0, t[0] + seconds))
@@ -294,7 +297,7 @@ def test_shared_recovery_holds_a_day_across_pools(tmp_path, monkeypatch, elapsed
         t[0] += 120 + elapsed
         with c._transaction() as db:
             db.executemany("INSERT INTO calls(at,api,pool) VALUES (?,?,?)",
-                           [(t[0] - 1, "stk_mins", "minute")] * 140)
+                           [(t[0] - 1, "stk_mins", "minute")] * prior_calls)
         start = t[0]
         c._reserve("stk_auction", 10)
         assert t[0] == start + wait
