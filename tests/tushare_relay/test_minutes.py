@@ -257,3 +257,13 @@ def test_existing_post_delist_windows_are_reversible_and_do_not_hide_live_jobs(t
         assert m.register_etf_bounds(db, {}) == {}
         assert {j[0] for j in m.upcoming(db, True, 0, check_etf_bounds=True)} == {1, 2, 3, 4, 5, 7}
         assert db.execute("SELECT * FROM jobs ORDER BY id").fetchall() == before
+
+
+def test_minute_sqlite_diagnostic_retains_code_without_sensitive_text():
+    with closing(m.sqlite3.connect(":memory:")) as db:
+        with pytest.raises(m.sqlite3.DatabaseError) as caught:
+            db.execute("SELECT * FROM private_query_example")
+    info = m.database_diagnostic(caught.value)
+    assert info["kind"] == "SQLITE_ERROR" and info["code"] == 1
+    assert any("test_minutes.py:" in item for item in info["frames"])
+    assert "private_query_example" not in str(info)

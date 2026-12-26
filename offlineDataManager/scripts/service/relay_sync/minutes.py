@@ -615,6 +615,9 @@ def worker(root, control, db, dates, report, checkpoint, confirmed_ends=None):
                         ):
                             stats[k] += v
                         state = "ok"
+                    except sqlite3.DatabaseError:
+                        report["failed_job"] = [api, code, lo, hi]
+                        raise
                     except RelayError as e:
                         state = e.kind
                         if state == "permission":
@@ -659,6 +662,18 @@ def make_client(control):
     )
 
 
+def database_diagnostic(exc):
+    # Do not include SQL, request payloads, exception text or local variables.
+    tb = exc.__traceback__
+    frames = []
+    while tb:
+        code = tb.tb_frame.f_code
+        frames.append(f"{Path(code.co_filename).name}:{code.co_name}:{tb.tb_lineno}")
+        tb = tb.tb_next
+    return dict(code=getattr(exc, "sqlite_errorcode", None),
+                kind=getattr(exc, "sqlite_errorname", None), frames=frames[-8:])
+
+
 def main():
     os.umask(0o077)
     offline = Path(os.environ.get("TRADING_DATABASE_ROOT", Path.home() / "TradingDatabase")) / "offline"
@@ -700,6 +715,8 @@ def main():
             report["state"] = e.kind
         except Exception as e:
             report["state"] = type(e).__name__
+            if isinstance(e, sqlite3.DatabaseError):
+                report["database_error"] = database_diagnostic(e)
         checkpoint()
         print(json.dumps(report), flush=True)
         return 0 if report["state"] in ("idle", "deferred") else 2
