@@ -416,6 +416,10 @@ def fetch_partition(store, client, job, meta, *, max_pages=400):
             break
     else:
         raise RelayError("page_limit")
+    if job.name == "stk_auction_tick" and job.variant == job.params.get("ts_code"):
+        from .auction_ticks import publish_ticks
+
+        return publish_ticks(store, job, columns, rows, i + 1)
     if cross_page and job.name in ex.CONTRACTS:
         return store.isolate(job, columns, rows, i + 1, "page_overlap")
     if collision or cross_page:

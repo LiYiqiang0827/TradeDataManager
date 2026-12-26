@@ -9,7 +9,7 @@ import subprocess
 LABEL = "com.tradingdatamanager.scheduler.tushareRelay"
 
 
-def plist(root, db, *, monitor=False):
+def plist(root, db, *, monitor=False, auction=None):
     rt = root / ".runtime"
     job = {
         "Label": LABEL,
@@ -37,12 +37,26 @@ def plist(root, db, *, monitor=False):
         job["StartInterval"] = 300
         job["StandardOutPath"] = "/dev/null"
         job["StandardErrorPath"] = str(rt / "relay-monitor.err")
+    if auction:
+        if monitor or auction not in ("bars", "ticks"):
+            raise ValueError("unknown job")
+        job["Label"] += ".auction." + auction
+        job["ProgramArguments"][-2:] = [
+            "offlineDataManager.scripts.service.relay_sync.auction",
+            auction,
+        ]
+        del job["StartCalendarInterval"]
+        job["StartInterval"] = 120
+        job["StandardOutPath"] = str(rt / ("relay-auction-" + auction + ".log"))
+        job["StandardErrorPath"] = str(rt / ("relay-auction-" + auction + ".err"))
     return job
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--auction", choices=["bars", "ticks"])
+    modes.add_argument(
         "--monitor", action="store_true", help="Install only the local read-only monitor"
     )
     args = parser.parse_args()
@@ -61,7 +75,7 @@ def main():
             or f.stat().st_mode & 0o077
         ):
             raise SystemExit("Expected private file: " + str(f))
-    job = plist(root, db, monitor=args.monitor)
+    job = plist(root, db, monitor=args.monitor, auction=args.auction)
     label = job["Label"]
     target = Path.home() / "Library/LaunchAgents" / (label + ".plist")
     content = plistlib.dumps(job)

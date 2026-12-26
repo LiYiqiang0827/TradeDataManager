@@ -1,0 +1,162 @@
+import csv
+from datetime import date, datetime
+from unittest.mock import Mock
+import pytest
+from offlineDataManager.scripts.service.relay_sync import transport as tr
+from offlineDataManager.scripts.service.relay_sync.auction import (
+    FIRST,
+    TICK,
+    bar_queue,
+    checked_days,
+    outside_daily,
+)
+from offlineDataManager.scripts.service.relay_sync.auction_ticks import restore, schedule
+from offlineDataManager.scripts.service.relay_sync.monitor import quota, markets
+from offlineDataManager.scripts.service.relay_sync.plan import dated_jobs, catalog, default_names
+from offlineDataManager.scripts.service.relay_sync.store import CST, Job, Store, fetch_partition, read
+from scripts.install_relay_job import plist
+
+CLOCK = datetime(2026, 12, 25, 21, 35, tzinfo=CST)
+CODE = "000001.SZ"
+DAY = "20261225"
+COLS = "ts_code trade_time price volume amount ts_ms".split()
+TJOB = next(dated_jobs(TICK, CLOCK.date(), [CODE]))
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = Store(tmp_path)
+    yield s
+    s.close()
+
+
+def source(s, d=DAY, n=1):
+    s.save(
+        Job("stk_auction", d, {}),
+        ["ts_code", "price", "vol", "amount"],
+        [[f"{i+1:06d}.SZ", 10, 104, 1040] for i in range(n)],
+        1,
+    )
+
+
+def snapshot(t, volume=1, amount=1000):
+    at = CLOCK.replace(hour=9, minute=t)
+    return [CODE, at.strftime("%Y-%m-%d %H:%M:%S"), 10, volume, amount, int(at.timestamp()) * 1000]
+
+
+def put(s, rows):
+    f = Mock()
+    f.fetch.return_value = (COLS, rows, False)
+    return fetch_partition(s, f, TJOB, catalog()[TICK])
+
+
+def test_replay_and_revision(store):
+    a, b = snapshot(15), snapshot(25)
+    assert put(store, [a, a, b]) == "quarantine_reference"
+    source(store)
+    assert restore(store) == 1
+    assert restore(store) == 0
+    df = read(*TJOB.id, root=store.root)
+    assert list(df.repeat_count) == [2, 1]
+    assert put(store, [a, b, b]) == "ok"
+    assert store.db.execute("select n from events where state='raw_tick'").fetchone() == (3,)
+    assert put(store, [a, b, snapshot(25, 2)]) == "quarantine_conflict"
+    assert put(store, [a, snapshot(25, 3)]) == "quarantine_terminal_volume"
+    assert put(store, [a, snapshot(25, 1, 900)]) == "quarantine_terminal_volume"
+    assert put(store, [a, b[:-1] + [0]]) == "quarantine_clock"
+    assert list(read(*TJOB.id, root=store.root).repeat_count) == [1, 2]
+
+
+def test_date_contract_and_install(tmp_path):
+    day = date(2009, 1, 5)
+    assert checked_days([["SSE", "20090105", 1]], day, day) == {"20090105"}
+    with pytest.raises(tr.RelayError):
+        checked_days([["SSE", "20090106", 1]], day, day)
+    assert not outside_daily(CLOCK)
+    assert outside_daily(CLOCK.replace(hour=22))
+    assert set(FIRST) | {TICK} <= set(default_names(catalog()))
+    for mode in ("bars", "ticks"):
+        job = plist(tmp_path, tmp_path, auction=mode)
+        assert job["RunAtLoad"] and job["StartInterval"] == 120
+        assert job["ProgramArguments"][-1] == mode
+        assert "StartCalendarInterval" not in job
+
+
+def test_resume_and_market_coverage(store, tmp_path):
+    source(store)
+    jobs, counts = bar_queue(store, ["20090105", "20150105", "20250116", DAY], CLOCK)
+    assert len(jobs) == 11 and counts["stk_auction"]["outstanding"] == 1
+    assert jobs[0].day == DAY and all(j.day >= "20150101" for j in jobs)
+    assert {j.name for j in jobs if j.optional} == {"stk_auction", "etf_auction"}
+    assert ("stk_auction", DAY, "") not in [j.id for j in jobs]
+    for _ in range(2):
+        markets(store.db, tmp_path)
+    with (tmp_path / "auction_markets.csv").open(encoding="utf-8-sig") as f:
+        row = next(csv.DictReader(f))
+        assert row["SZ"] == "1" and row["SH"] == "0"
+
+
+def test_ticks_share_slots_and_skip_published(store):
+    dates = ["20261223", "20261224", DAY]
+    for d in dates:
+        source(store, d, 20)
+    store.save(Job(TICK, dates[1], {}, CODE), COLS, [snapshot(15)], 1)
+    stats = {}
+    jobs = list(schedule(store, dates, CLOCK, stats))
+    assert jobs[2].day == dates[1] and jobs[6].day == dates[0]
+    assert len({j.id for j in jobs}) == len(jobs) == 20 + 19 + 3
+    assert stats["latest_expected"] == 20 and stats["confirmed_days"] == 1
+    assert all(j.optional for j in jobs)
+
+
+def test_pools_preserve_rate_and_breaker(tmp_path, monkeypatch):
+    t = [CLOCK.timestamp()]
+    monkeypatch.setattr(tr, "time", lambda: t[0])
+    monkeypatch.setattr(tr, "sleep", lambda s: t.__setitem__(0, t[0] + s))
+    clients = [
+        tr.Client("https://example.invalid", "dummy", tmp_path, rpm=1, daily_cap=1, auction=v)
+        for v in (False, True)
+    ]
+    daily, auction = clients
+    daily._reserve("daily", 10)
+    with pytest.raises(tr.RelayError, match="budget"):
+        daily._reserve("daily", 10)
+    with pytest.raises(tr.RelayError, match="invalid"):
+        auction.fetch("daily", {})
+    auction._reserve(TICK, 5)
+    assert t[0] == CLOCK.timestamp() + 60
+    q = quota(tmp_path, CLOCK)
+    assert q["regular_calls"] == q["auction_calls"] == 1
+    assert q["remaining"] == 1499 and q["auction_remaining"] == tr.AUCTION_CAP - 1
+    daily._record("daily", "rate", "120")
+    with pytest.raises(tr.RelayError, match="rate"):
+        tr.Client("https://example.invalid", "dummy", tmp_path, auction=True)._reserve(TICK, 5)
+    for client in clients:
+        client.close()
+
+
+def test_tushare_calendar_cache_rolls_forward(tmp_path):
+    from offlineDataManager.scripts.service.relay_sync.auction import sessions
+
+    client = Mock()
+    cols = ["exchange", "cal_date", "is_open"]
+    rows = [["SSE", "2015010" + str(i), int(i >= 5)] for i in range(1, 7)]
+    client.fetch.side_effect = [(cols, rows[:5], False), (cols, rows, False)]
+    for _ in range(2):
+        assert sessions(tmp_path, date(2015, 1, 5), client) == ["20150105"]
+    assert sessions(tmp_path, date(2015, 1, 6), client) == ["20150105", "20150106"]
+    assert client.fetch.call_count == 2
+    assert client.fetch.call_args.args[0] == "trade_cal"
+
+
+def test_early_empty_does_not_publish_or_requeue(store):
+    day = "20150105"
+    jobs, counts = bar_queue(store, [day], CLOCK)
+    assert len(jobs) == 4
+    for job in jobs:
+        if job.optional:
+            store.record(job, "no_event")
+    jobs, counts = bar_queue(store, [day], CLOCK)
+    assert {j.name for j in jobs} == {"stk_auction_o", "stk_auction_c"}
+    assert counts["stk_auction"]["early_empty"] == 1
+    assert counts["etf_auction"]["early_published"] == 0

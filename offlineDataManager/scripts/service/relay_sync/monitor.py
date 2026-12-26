@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 import csv
 import fcntl
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -11,6 +12,7 @@ from tempfile import NamedTemporaryFile
 
 from .plan import default_names
 from .store import encode
+from .transport import AUCTION_CAP
 from datetime import datetime
 
 DAILY_CAP = 1500
@@ -20,9 +22,9 @@ def read_db(path):
     return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10))
 
 
-def is_running(control):
+def is_running(control, filename="worker.lock"):
     # Probe without waiting or holding the lock during the queries.
-    path = control / "worker.lock"
+    path = control / filename
     if not path.exists():
         return False
     with path.open("rb") as f:
@@ -44,10 +46,23 @@ def quota(control, clock):
         used, latest = db.execute(
             "SELECT count(*),max(at) FROM calls WHERE at>=?", (midnight,)
         ).fetchone()
+        auction = 0
+        if "pool" in {r[1] for r in db.execute("PRAGMA table_info(calls)")}:
+            auction = db.execute(
+                "SELECT count(*) FROM calls WHERE pool='auction' AND at>=?", (midnight,)
+            ).fetchone()[0]
         gates = db.execute(
             "SELECT scope,kind,until FROM gates WHERE until>?", (clock.timestamp(),)
         ).fetchall()
-    return dict(calls=used, remaining=max(0, DAILY_CAP - used), gates=gates, last_call=latest)
+    return dict(
+        calls=used,
+        regular_calls=used - auction,
+        remaining=max(0, DAILY_CAP - used + auction),
+        auction_calls=auction,
+        auction_remaining=max(0, AUCTION_CAP - auction),
+        gates=gates,
+        last_call=latest,
+    )
 
 
 def atomic_write(target, emit):
@@ -78,6 +93,7 @@ def inspect(root, control, meta, jobs, gaps, clock):
         }
         latest = {tuple(r[:3]): r[3] for r in db.execute("SELECT api,day,variant,state FROM latest")}
         checked = db.execute("SELECT max(checked_at) FROM events").fetchone()[0]
+        markets(db, control)
     pending = Counter(j.name for j in jobs if j.id not in latest)
     by_api = defaultdict(Counter)
     blocked = []
@@ -145,6 +161,7 @@ def inspect(root, control, meta, jobs, gaps, clock):
     summary = dict(
         at=clock.isoformat(),
         running=running,
+        auction=auction_progress(control),
         quota=q,
         last_checkpoint=checked,
         stalled=bool(running and last_activity and clock.timestamp() - last_activity > 600),
@@ -158,3 +175,54 @@ def inspect(root, control, meta, jobs, gaps, clock):
     )
     atomic_write(control / "monitor.json", lambda f: f.write(encode(summary)))
     return summary
+
+
+def auction_progress(control):
+    jobs = {}
+    for mode in ("bars", "ticks"):
+        label = "auction_" + mode
+        path = control / (label + ".json")
+        if path.exists():
+            try:
+                jobs[mode] = dict(
+                    json.loads(path.read_text()), locked=is_running(control, label + ".lock")
+                )
+            except (ValueError, TypeError):
+                jobs[mode] = dict(state="invalid_checkpoint")
+    return jobs
+
+
+def markets(db, control):
+    """Report exchange counts for published partitions. Reuse unchanged digests."""
+    from .auction_ticks import unpack
+
+    target = control / "auction_markets.csv"
+    cache = {}
+    if target.is_file():
+        with target.open(encoding="utf-8-sig", newline="") as handle:
+            for row in csv.reader(handle):
+                if len(row) == 7:
+                    cache[tuple(row[:3])] = row
+    entries = []
+    for api, day, digest in db.execute(
+        """SELECT api,day,digest FROM published
+        WHERE api IN ('stk_auction','stk_auction_o','stk_auction_c','etf_auction') AND variant='' ORDER BY api,day"""
+    ):
+        key = (api, day, digest)
+        if key not in cache:
+            payload = db.execute(
+                "SELECT payload FROM objects WHERE api=? AND digest=?", (api, digest)
+            ).fetchone()
+            fields, records = unpack(digest, payload[0])
+            index = fields.index("ts_code")
+            counts = Counter(str(r[index]).split(".")[-1] for r in records)
+            cache[key] = [*key, counts["SH"], counts["SZ"], counts["BJ"], len(records)]
+        entries.append(cache[key])
+
+    def write(f):
+        f.write("\ufeff")
+        out = csv.writer(f)
+        out.writerow(["api", "day", "digest", "SH", "SZ", "BJ", "total"])
+        out.writerows(entries)
+
+    atomic_write(target, write)

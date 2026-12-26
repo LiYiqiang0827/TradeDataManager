@@ -1,0 +1,227 @@
+"""Per-symbol auction snapshots. Keep raw responses and verify the last match."""
+
+from collections import Counter
+from datetime import datetime, timedelta
+from functools import lru_cache
+import hashlib, json, math, zlib
+from .plan import dated_jobs
+from .store import CST, Job, check, encode, fetch_partition, validate_fields
+from .transport import RelayError
+from .auction import STOP, TICK, FIRST
+
+SAMPLES = ("000001.SZ", "600000.SH", "600519.SH")
+
+
+def unpack(digest, payload):
+    raw = zlib.decompress(payload)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise RelayError("corrupt")
+    return json.loads(raw)
+
+
+@lru_cache(8)
+def reference(store, source, digest):
+    payload = store.db.execute(
+        "SELECT payload FROM objects WHERE api=? AND digest=?", (source, digest)
+    ).fetchone()
+    fields, rows = unpack(digest, payload[0])
+    code = fields.index("ts_code")
+    price = fields.index("price" if source == "stk_auction" else "open")
+    volume = fields.index("vol") if source == "stk_auction" else None
+    amount = fields.index("amount")
+    return {r[code]: (r[price], r[volume] if volume is not None else None, r[amount]) for r in rows}
+
+
+def universe(store, day):
+    source = "stk_auction"
+    part = store.published(Job(source, day, {}))
+    if not part and day < FIRST["stk_auction"]:
+        source = "stk_auction_o"
+        part = store.published(Job(source, day, {}))
+    return reference(store, source, part[1]) if part else {}
+
+
+def publish_ticks(store, job, fields, rows, pages, *, replay=False):
+    col = {name: i for i, name in enumerate(fields)}
+
+    def isolate(reason):
+        return store.isolate(job, fields, rows, pages, reason)
+
+    series = {}
+    repeats = Counter()
+    if "repeat_count" in col:
+        return isolate("schema")
+    for row in rows:
+        stamp = row[col["trade_time"]]
+        if stamp in series and row != series[stamp]:
+            return isolate("conflict")
+        series[stamp] = row
+        repeats[stamp] += 1
+    times = sorted(series)
+    if times[0][11:] > "09:16:00" or not "09:24:50" <= times[-1][11:] <= "09:30:00":
+        return isolate("duplicate" if not replay and len(series) < len(rows) else "session")
+    for stamp, row in series.items():
+        try:
+            t = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CST)
+            if t.strftime("%Y%m%d") != job.day or int(row[col["ts_ms"]]) // 1000 != int(t.timestamp()):
+                return isolate("clock")
+            if any(
+                not math.isfinite(float(row[col[k]])) or float(row[col[k]]) < 0
+                for k in ("price", "volume", "amount")
+            ):
+                return isolate("value")
+        except (TypeError, ValueError, OverflowError):
+            return isolate("value")
+    target = universe(store, job.day).get(job.variant)
+    if not target:
+        return isolate("reference")
+    last = series[times[-1]]
+    # The snapshots use whole lots and rounded yuan. Only tolerate an odd lot
+    # when both price and the independently reported cash amount agree.
+    if target[0] != last[col["price"]]:
+        return isolate("terminal_price")
+    if target[1] is not None:
+        difference = abs(target[1] - float(last[col["volume"]]) * 100)
+        if difference and (
+            difference >= 100 or target[2] is None or abs(target[2] - float(last[col["amount"]])) > 50
+        ):
+            return isolate("terminal_volume")
+    if not replay:
+        store.record(job, "raw_tick", len(rows), pages, encode([fields, rows]).encode())
+    return store.save(job, fields + ["repeat_count"], [series[t] + [repeats[t]] for t in times], pages)
+
+
+def restore(store):
+    # Reuse original responses after a crash, a missing reference or a former duplicate quarantine.
+    events = store.db.execute(
+        """SELECT day,variant,params,pages,digest,payload FROM latest
+        JOIN objects USING(api,digest) WHERE api=? AND state IN ('quarantine_duplicate','quarantine_reference','quarantine_terminal','raw_tick')
+        AND variant NOT LIKE 'manual-%' LIMIT 200""",
+        (TICK,),
+    ).fetchall()
+    restored = 0
+    for day, code, params, pages, digest, payload in events:
+        job = next(dated_jobs(TICK, datetime.strptime(day, "%Y%m%d").date(), [code]))
+        if job.params != json.loads(params) or code not in universe(store, day):
+            continue
+        fields, rows = unpack(digest, payload)
+        validate_fields(job, fields)
+        idx = {k: i for i, k in enumerate(fields)}
+        for row in rows:
+            check(job, idx, row)
+        if publish_ticks(store, job, fields, rows, pages, replay=True) == "ok":
+            restored += 1
+    return restored
+
+
+def pending(store, days, probes, clock):
+    for day in days:
+        codes = universe(store, day)
+        if not codes:
+            continue
+        seen = {
+            c: (s, t, n)
+            for c, s, t, n in store.db.execute(
+                """SELECT variant,state,checked_at,attempts FROM events JOIN
+          (SELECT max(id) id,count(*) attempts FROM events WHERE api=? AND day=? AND state!='raw_tick' GROUP BY variant)
+          USING(id)""",
+                (TICK, day),
+            )
+        }
+        done = {
+            r[0]
+            for r in store.db.execute("SELECT variant FROM heads WHERE api=? AND day=?", (TICK, day))
+        }
+        order = list(dict.fromkeys([c for c in SAMPLES if c in codes] + sorted(codes)))
+        # Probe up to three actively traded names before bulk fetching an unconfirmed day.
+        if probes:
+            order = [c for c in order if codes[c][0] and codes[c][1] != 0][:3]
+        for code in order:
+            if code in done:
+                continue
+            if code in seen:
+                state, at, attempts = seen[code]
+                if attempts >= 3 or at > (clock - timedelta(hours=12)).isoformat():
+                    continue
+            job = next(dated_jobs(TICK, datetime.strptime(day, "%Y%m%d").date(), [code]))
+            job.optional = True
+            yield job
+            if probes and store.published(job):
+                break
+
+
+def schedule(store, dates, clock, coverage):
+    sources = {
+        d: n
+        for d, n, api in store.db.execute(
+            """SELECT day,n,api FROM published WHERE variant=''
+        AND api IN ('stk_auction','stk_auction_o') ORDER BY api DESC"""
+        )
+        if api == "stk_auction" or d < FIRST["stk_auction"]
+    }
+    confirmed = Counter(
+        dict(
+            store.db.execute(
+                """SELECT day,count(*) FROM heads WHERE api=? AND variant NOT LIKE 'manual-%' GROUP BY day""",
+                (TICK,),
+            )
+        )
+    )
+    active = [d for d in reversed(dates) if d in sources]
+    recent = active[:1]
+    backlog = [d for d in active[1:] if confirmed[d] and confirmed[d] < sources[d]]
+    unknown = [d for d in active[1:] if not confirmed[d]]
+    coverage.update(
+        calendar_days=len(dates),
+        reference_days=len(active),
+        confirmed_days=sum(bool(confirmed[d]) for d in active),
+        published=sum(confirmed[d] for d in active),
+        latest_day=next(iter(recent), None),
+        latest_expected=sum(sources[d] for d in recent),
+        latest_published=sum(confirmed[d] for d in recent),
+    )
+    live = pending(store, recent, False, clock)
+    history = pending(store, backlog, False, clock)
+    probe = pending(store, unknown, True, clock)
+    # Eight of ten slots keep pace with a new session at five requests/minute.
+    lanes = [live, live, history, live, live, live, probe, live, live, live]
+    while lanes:
+        for lane in lanes.copy():
+            job = next(lane, None)
+            if job:
+                yield job
+            else:
+                lanes = [x for x in lanes if x is not lane]
+
+
+def run_ticks(store, dates, client, meta, report, checkpoint):
+    report["restored"] = restore(store)
+    coverage = report["coverage"] = {}
+    failures = 0
+    for job in schedule(store, dates, datetime.now(CST), coverage):
+        if "last" not in report:
+            checkpoint()
+        try:
+            state = fetch_partition(store, client, job, meta[TICK])
+        except RelayError as exc:
+            if exc.kind in STOP:
+                raise
+            state = store.record(job, exc.kind)
+        if state == "ok":
+            coverage["published"] += 1
+            if job.day == coverage["latest_day"]:
+                coverage["latest_published"] += 1
+            if (
+                store.db.execute(
+                    "SELECT count(*) FROM heads WHERE api=? AND day=?", (TICK, job.day)
+                ).fetchone()[0]
+                == 1
+            ):
+                coverage["confirmed_days"] += 1
+        report["last"] = [job.day, job.variant, state]
+        report["outcomes"][state] += 1
+        checkpoint()
+        failures = 0 if state in ("ok", "no_event") else failures + 1
+        if failures >= 5:
+            return "gaps"
+    return "idle"

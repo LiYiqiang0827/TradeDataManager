@@ -87,8 +87,24 @@ def _decode(response):
     return columns, items, more
 
 
+AUCTION_CAP = 12000
+AUCTION_APIS = frozenset(
+    {"stk_auction", "stk_auction_o", "stk_auction_c", "etf_auction", "stk_auction_tick", "trade_cal"}
+)
+
+
 class Client:
-    def __init__(self, url: str, token: str, state_dir: Path, *, rpm=30, daily_cap=3000, timeout=25):
+    def __init__(
+        self,
+        url: str,
+        token: str,
+        state_dir: Path,
+        *,
+        rpm=30,
+        daily_cap=3000,
+        timeout=25,
+        auction=False,
+    ):
         try:
             parts = urlsplit(url)
             valid = (
@@ -111,6 +127,7 @@ class Client:
             or timeout <= 0
         ):
             raise RelayError("invalid")
+        self._pool = "auction" if auction else "regular"
         self._url, self._token = url, token
         self._rpm, self._cap, self._timeout = rpm, daily_cap, timeout
         self._session = requests.Session()
@@ -118,6 +135,9 @@ class Client:
         self._db = Path(state_dir) / "relay_quota.sqlite3"
         with self._transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS calls (at REAL, api TEXT)")
+            if "pool" not in {r[1] for r in db.execute("PRAGMA table_info(calls)")}:
+                db.execute("ALTER TABLE calls ADD COLUMN pool TEXT NOT NULL DEFAULT 'regular'")
+            db.execute("CREATE INDEX IF NOT EXISTS calls_pool ON calls(pool,at)")
             db.execute("CREATE INDEX IF NOT EXISTS calls_at ON calls(at)")
             db.execute("CREATE INDEX IF NOT EXISTS calls_api ON calls(api, at)")
             db.execute(
@@ -148,7 +168,9 @@ class Client:
                 start = _midnight(now)
                 db.execute("DELETE FROM calls WHERE at < ?", (min(start, now - 60),))
                 if (
-                    db.execute("SELECT COUNT(*) FROM calls WHERE at >= ?", (start,)).fetchone()[0]
+                    db.execute(
+                        "SELECT COUNT(*) FROM calls WHERE pool=? AND at >= ?", (self._pool, start)
+                    ).fetchone()[0]
                     >= self._cap
                 ):
                     raise RelayError("budget")
@@ -172,7 +194,7 @@ class Client:
                     if row:
                         wait = max(wait, row[0] + 60 - now)
                 if wait <= 0:
-                    db.execute("INSERT INTO calls VALUES (?, ?)", (now, name))
+                    db.execute("INSERT INTO calls(at,api,pool) VALUES (?,?,?)", (now, name, self._pool))
                     return
             sleep(wait)
 
@@ -210,6 +232,7 @@ class Client:
     ) -> tuple[list[str], list[list], bool | None]:
         if (
             not isinstance(name, str)
+            or (self._pool == "auction" and name not in AUCTION_APIS)
             or not re.fullmatch(r"[a-zA-Z0-9_]+", name)
             or type(rpm) is not int
             or rpm <= 0

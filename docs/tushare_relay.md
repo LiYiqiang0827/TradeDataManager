@@ -12,7 +12,7 @@ macOS 用户 LaunchAgent 为 `com.tradingdatamanager.scheduler.tushareRelay`。�
 - ETF 主档分 L、D、P。份额至少等到次日再取，重复核查最近四天。ETF 份额单位为万份，规模为万元，NAV 与规模可暂缺，保留空值。基金日线成交额千元、申万行业行情成交额万元。社融增量亿元，期末存量万亿元。全部保留原值。
 - 财报 VIP、基金持仓按 ann_date 增量，分红兼查实施公告。公告 rec_time 为 00:00:00 表示具体时间未知。报告期、交易日、首次本机采集日与实际发布时间不可互相代替。无事件观察记 no_event，近期回看，没有生成零值或空快照。超过回看期的更正需指定历史日期重核。单独的报告期回补可用 batch，避免将整季反复写入每日库。
 - 宏观按统计月/季度及版本保留，回看近期；LPR、无历史参数的名单按采集日保存。旧月份的新采集不代表当时已知。国债曲线请求 1001.CB，接收返回码 101 时要求名称为中债国债收益率曲线，分别核对曲线类型 0 到期、1 即期。编码和数值不强制转换。
-- 竞价 tick 默认仅对公开示例 000001.SZ 采集；可配置 TDM_RELAY_TICK_CODES 逗号分隔，最多 30 只，用户 LaunchAgent 需显式设置环境变量。时标重复、起止覆盖明显异常时隔离原响应，保留上次合格版本。09:30 前抓到的成交摘要不代表能够参与已经完成的开盘撮合。盘后开收盘标签仅供回顾。
+- 主日更优先检查竞价快照样本 000001.SZ。TDM_RELAY_TICK_CODES 可指定最多 30 只，逗号分隔。独立竞价队列按当日股票名单补齐其他代码，详见下文。09:30 前抓到的成交摘要不代表能够参与已经完成的开盘撮合。盘后开收盘标签仅供回顾。
 
 ## 新增 61 个日更接口
 
@@ -96,7 +96,7 @@ WHERE state NOT IN ('ok','no_event') ORDER BY checked_at DESC;
 SELECT api,max(day),count(*),sum(n) FROM published GROUP BY api;
 ```
 
-共享限流器使用本机 SQLite 滑动窗口。所有新任务合计最多 30 次/分钟、北京时间每日 1,500 次，每接口最多 10 次/分钟，部分更低。实际限制取决于中转商和[官方权限](https://tushare.pro/document/1?doc_id=290)，这些数字是本机保护值，不能约束同一密钥在别处的调用。每次重试消耗额度。429 全局退避，403 只熔断该接口，超时至多三次。HTTP 200 不代表成功，业务 code 需为 0。业务码 200 为请求失败，不能记作无数据。未完成的分页、重复页、类型或范围不一致、异常缩量不更新已发布版本。详见 [批次校验](../offlineDataManager/scripts/service/relay_sync/store.py) 和 [请求控制](../offlineDataManager/scripts/service/relay_sync/transport.py)。
+共享限流器使用本机 SQLite 滑动窗口。合计最多 30 次/分钟，每接口最多 10 次/分钟，竞价过程快照最多 5 次/分钟。北京时间零点重置本机预算，常规任务每日 1,500 次，竞价回填和补漏另设每日 12,000 次，限五个接口与交易日历。服务端日限额触发时两个队列共同停至次日。实际限制取决于中转商和[官方权限](https://tushare.pro/document/1?doc_id=290)，这些数字是本机保护值，不能约束同一密钥在别处的调用。每次重试消耗额度。429 全局退避，403 只熔断该接口，超时至多三次。HTTP 200 不代表成功，业务 code 需为 0。业务码 200 为请求失败，不能记作无数据。未完成的分页、重复页、类型或范围不一致、异常缩量不更新已发布版本。详见 [批次校验](../offlineDataManager/scripts/service/relay_sync/store.py) 和 [请求控制](../offlineDataManager/scripts/service/relay_sync/transport.py)。
 
 测试使用 `.venv/bin/python -m pytest tests/tushare_relay -q`。在无原始盘点 CSV 的独立仓库里，来源逐项比对会跳过，其余离线测试无需联网或凭证。
 
@@ -105,3 +105,44 @@ SELECT api,max(day),count(*),sum(n) FROM published GROUP BY api;
 中转客户端通过独立 Session 禁用环境代理。原 Tushare SDK 客户端初始化时把 api.waditu.com 和 api.tushare.pro 追加到本进程的 NO_PROXY，不关闭系统代理，也不改变其他服务的路由。若 VPN 使用全局路由或透明隧道，应用内例外无法保证绕开网络层，应以系统实际出口为准。
 
 若 TS 目录的 count 与成分组不一致，整日成分只保留在隔离区。若仅缺少不超过 30 个完整分组，最近四天的复查只请求缺失分组，其他分组保留原始来源日期。超过自动复查期可用 --force 定向重试。若主表口径发生变化，需复核对应 ts_index 后再校验。具体缺口见 daily.json 的 health.ts_incomplete。正常查询不会返回未通过验收的数据。当前完整率与历史问题请分别查看本轮 outcomes、health.blocked 和 status 的逐项结果。
+
+
+## 竞价历史与增量
+
+在项目根目录安装两个独立的用户 LaunchAgent，保留原来的日更和只读监控。它们共用 TradingDatabase 的分区、请求限速和熔断记录。
+
+```sh
+.venv/bin/python scripts/install_relay_job.py --auction bars
+.venv/bin/python scripts/install_relay_job.py --auction ticks
+.venv/bin/python -m offlineDataManager.scripts.service.service_tushare_relay monitor
+```
+
+登录后每两分钟检查一次，每轮最多工作约 25 分钟，使用独立文件锁。睡眠或退出登录期间不能持续采集，恢复后从已入库分区继续。剩余磁盘低于 15 GiB 时让出资源。按北京时间 21:30 切换截止日，避开 09:50 和 21:35 的主日更时段。竞价队列从 2015 年 1 月 1 日起，以 Tushare trade_cal 的 SSE 开市日为准。主任务和竞价队列都能写入同一份分区。已有发布版本自动跳过。
+
+| 接口 | 内容 | 分区与计划起点 |
+|---|---|---|
+| stk_auction_o | 股票开盘竞价行情 | 交易日，2015-01-05 |
+| stk_auction_c | 股票收盘竞价行情 | 交易日，2015-01-05 |
+| stk_auction | 股票开盘竞价成交摘要 | 交易日，2025-01-16 |
+| etf_auction | ETF 开盘竞价成交摘要 | 交易日，2025-01-16 |
+| stk_auction_tick | 股票竞价过程快照 | 交易日和股票代码，按历史返回逐日确认 |
+
+开收盘从目标区间首个交易日开始。另两项以首个实测非空日安排主队列，随后逐日核查 2015 年至该日期前的交易日。early_sessions、early_published 和 early_empty 分别表示早期核查的目标日数、已发布日数和接口返回空表的日数。按日接口从新旧两端交替回填。早期 ETF 有只返回深市代码的日期。某个日期存在分区不能证明该日覆盖全部市场和标的。开收盘行情和成交摘要独立保存，各字段以原接口口径为准。
+
+逐股任务在有成交摘要时使用当日 stk_auction 名单，2025-01-16 以前如没有成交摘要则采用 stk_auction_o。每次查一只股票的 09:15 至 09:30。最新交易日按全名单排队，较早日期先试最多三只活跃样本，有合格快照后再扩大到当日名单。三个队列都有任务时，每十次分配八次给最新日、一次给已确认的历史日、一次给尚待确认的历史日。空响应记 no_event，不填零，不推定历史边界。未发布的逐股分区至少间隔 12 小时重查，累计三次后留待复核。历史探测没有合格样本的日期仍有缺口。idle 仅表示本轮无可执行请求。
+
+原始快照保存在 events 和 objects 中。相同时刻的相同行合并，repeat_count 是响应内重复次数。时刻冲突、起止范围异常、毫秒时间与北京时间不符、终价不符均隔离。对照 stk_auction 时以一手 100 股检查末笔快照。若股数有偏差，仅在差额小于一手且金额差不超过 50 元时通过，这是本机对整手和金额取整的容差。更早日期只对照 stk_auction_o 开盘价。不会补造中间时点或改写来源成交量。快照不能用于还原逐笔委托。
+
+```python
+from coreClient.tushare_relay import get_relay_partition
+ticks = get_relay_partition("stk_auction_tick", "20261225", "000001.SZ")
+print(ticks.sort_values("trade_time"))
+```
+
+进度在 .runtime/relay_control 下。auction_bars.json 给出四个接口的交易日目标数和未发布数。auction_ticks.json 给出已验证的股票日分区数和最新日进度。outcomes 只统计当前轮。monitor.json 的 auction 记录两个任务最近一次状态及锁占用情况，auction_markets.csv 按日列出各交易所返回行数。查看快照发布和未通过的数量可在 catalog.sqlite3 上执行以下只读查询。
+
+```sql
+SELECT day,state,count(*) AS symbols FROM latest
+WHERE api='stk_auction_tick' AND variant NOT LIKE 'manual-%'
+GROUP BY day,state ORDER BY day DESC;
+```
