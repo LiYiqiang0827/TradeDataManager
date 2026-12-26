@@ -4108,6 +4108,7 @@
       "trade_date",
       "ts_code",
       "exchange",
+      "fut_name",
       "area",
       "warehouse",
       "grade"
@@ -4137,7 +4138,7 @@
       "chg_capacity": "可用库容量增减",
       "unit": "单位"
     },
-    "note": "按交易日请求，跨市场时按目标市场日历核查缺口。",
+    "note": "品种名称可区分仓库与厂库。分区合计、总计和仓库明细应分别统计，避免重复累加。",
     "mode": "trade_date"
   },
   "fut_mapping": {

@@ -417,3 +417,20 @@ def test_best_bond_quote_requests_catalog_and_rejects_missing_fields():
         client.fetch.return_value = cols[:i] + cols[i+1:], [row[:i] + row[i+1:]], False
         with pytest.raises(s.RelayError, match="fields"):
             s.collect(client, req, meta)
+
+
+def test_weekly_inventory_keeps_warehouse_and_factory_totals_separate():
+    name, day = "fut_inv_weekly", "20260106"
+    req = s.build_request(name, s.SPECS[name], (day,))
+    meta = s.catalog()[name]
+    cols = ["trade_date", "ts_code", "exchange", "area", "warehouse", "grade",
+            "fut_name", "cur_futures"]
+    common = [day, "SP", "SHFE", None, "总计", None]
+    rows = [common + ["纸浆(仓库)", 12], common + ["纸浆(厂库)", 3]]
+    client = Mock()
+    client.fetch.return_value = cols, rows, False
+    assert s.collect(client, req, meta)[1][day] == rows
+    for label, error in [("纸浆(仓库)", "duplicate"), (None, "fields")]:
+        client.fetch.return_value = cols, rows + [common + [label, 9]], False
+        with pytest.raises(s.RelayError, match=error):
+            s.collect(client, req, meta)

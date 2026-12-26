@@ -321,6 +321,18 @@ def collect(client, req, meta, max_pages=400):
             break
     else:
         raise RelayError("page_limit")
+    if job.name == "fut_inv_weekly" and buckets:
+        # Warehouse and factory totals share the same warehouse label.
+        # Preserve the source's fut_name and reject conflicting totals.
+        if not set(meta["key"]).issubset(fields):
+            raise RelayError("fields")
+        key_positions = [fields.index(k) for k in meta["key"]]
+        for rows in buckets.values():
+            if any(not str(row[fields.index("fut_name")] or "").strip() for row in rows):
+                raise RelayError("fields")
+            keys = {tuple(row[i] for i in key_positions) for row in rows}
+            if len(keys) != len(rows):
+                raise RelayError("duplicate")
     if job.name == "dc_concept_cons" and buckets:
         # Date and theme are fixed by the validated request. A second row
         # for one security violates the key even if its reason differs.
