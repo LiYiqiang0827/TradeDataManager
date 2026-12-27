@@ -315,6 +315,10 @@ def publish(db, root, control, job, page, valid, *, migrating=False):
         with closing(sqlite3.connect(folder / name, timeout=20)) as dst:
             dst.execute("PRAGMA journal_mode=PERSIST")
             dst.execute("PRAGMA synchronous=FULL")
+            if lo < CUT:
+                # On macOS ask SQLite to flush device caches on the removable
+                # volume. Keep the journal and the independent window readback.
+                dst.execute("PRAGMA fullfsync=ON")
             dst.execute("PRAGMA journal_size_limit=4194304")
             dst.execute(
                 """CREATE TABLE IF NOT EXISTS bars(

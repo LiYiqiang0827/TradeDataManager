@@ -349,3 +349,34 @@ def test_priority_keeps_daily_repairs_and_legacy_history(tmp_path):
         batch = m.upcoming(db, False, 0, {m.STOCK}, check_etf_bounds=True, prefer_recent=True)
         assert [(j[1], j[2]) for j in batch] == [(m.ETF, "daily"), (m.ETF, "e")]
         assert db.execute("SELECT count(*) FROM sqlite_master WHERE name='preferred_minutes'").fetchone()[0] == 0
+
+
+def test_cross_year_cold_writes_request_fullfsync_before_insert(tmp_path, monkeypatch):
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    monkeypatch.setattr(m, "cold_root", lambda control: cold)
+    monkeypatch.setattr(m, "GIB", 1)
+    original = m.sqlite3.connect
+    statements = {}
+
+    def traced(path, *args, **kwargs):
+        connection = original(path, *args, **kwargs)
+        if isinstance(path, m.Path) and path.parent == cold:
+            connection.set_trace_callback(statements.setdefault(path.name, []).append)
+        return connection
+
+    code = "000059.SZ"
+    dates = ["20181228", "20190102"]
+    rows = [[code, m.stamp(day) + " " + t, 1.2, 1.3, 1.31, 1.2, 400, 514.1]
+            for day in dates for t in sorted(m.CLOCKS)]
+    with closing(m.catalog(tmp_path)) as db:
+        m.plan(db, dates, {m.STOCK: {code: ("19900101", "99991231")}})
+        monkeypatch.setattr(m.sqlite3, "connect", traced)
+        job = (1, m.STOCK, code, *dates)
+        m.publish(db, tmp_path, tmp_path, job, (m.COLUMNS, rows, False), set(dates))
+        assert set(statements) == {"stk_mins-2018.sqlite3", "stk_mins-2019.sqlite3"}
+        for sql in statements.values():
+            first_insert = next(i for i, stmt in enumerate(sql) if stmt.startswith("INSERT"))
+            assert "PRAGMA fullfsync=ON" in sql[:first_insert]
+            assert "PRAGMA synchronous=FULL" in sql[:first_insert]
+        assert m.read_minutes(code, *dates, root=tmp_path, control=tmp_path).values.tolist() == rows
