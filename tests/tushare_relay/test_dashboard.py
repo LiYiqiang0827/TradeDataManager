@@ -185,3 +185,61 @@ def test_verified_completion_uses_only_real_dates_and_keeps_live_state(tmp_path,
         monkeypatch.setattr(d, "is_running", lambda *a: True)
         live = row()
         assert live["status"] == "下载中" and live["errors"] == 1
+
+
+def test_paging_counts_response_capacity_and_separates_empty_tails():
+    now = datetime.now(d.CST)
+    stamp = now.timestamp()
+    rows = {name: {} for name in ("stock_st", "new_share", "bak_basic", "weekly")}
+    with closing(sqlite3.connect(":memory:")) as ledger:
+        assert d.paging_15m(ledger, now, rows) is None
+        assert all(row["paging15m"] is None for row in rows.values())
+        ledger.execute("CREATE TABLE history_pages(at REAL,api TEXT,lim INTEGER,off INTEGER,n INTEGER,more INTEGER)")
+        ledger.executemany("INSERT INTO history_pages VALUES(?,?,?,?,?,?)", [
+            (stamp, "stock_st", 100, 0, 100, 0),      # full even without a next page
+            (stamp-1, "stock_st", 100, 100, 0, 0),    # terminating empty page
+            (stamp-2, "stock_st", 50, 0, 0, 0),       # empty initial request
+            (stamp-899, "stock_st", 50, 0, 20, 1),    # not full despite more=1
+            (stamp-3, "new_share", 700, 0, 0, 0),     # real zero, not absent
+            (stamp-900, "bak_basic", 100, 0, 99, 0),  # outside the time window
+            (stamp+1, "bak_basic", 100, 0, 99, 0),
+            (stamp, "bak_basic", 0, 0, 100, 0),
+            (stamp, "bak_basic", 100, -1, 100, 0),
+            (stamp, "bak_basic", 100, 0, -1, 0),
+            (stamp, "weekly", 100, 0, 100, 0),        # derived, not a download target
+            (stamp, "unknown", 100, 0, 100, 0),
+        ])
+        ledger.execute("PRAGMA query_only=ON")
+        total = d.paging_15m(ledger, now, rows)
+        assert rows["stock_st"]["paging15m"] == dict(
+            rows=120, limit=300, pages=4, full=1, empty=1, emptyTail=1, avgRows=30, utilization=0.4)
+        assert rows["stock_st"]["lastPage"] == dict(limit=100, offset=0, rows=100)
+        assert rows["new_share"]["lastPage"] == dict(limit=700, offset=0, rows=0)
+        assert rows["bak_basic"]["lastPage"] is None
+        assert rows["new_share"]["paging15m"]["utilization"] == 0
+        assert rows["bak_basic"]["paging15m"] is rows["weekly"]["paging15m"] is None
+        assert total == dict(rows=120, limit=1000, pages=5, full=1, empty=2,
+                             emptyTail=1, avgRows=24, utilization=0.12)
+        assert d.paging_15m(ledger, now + timedelta(minutes=16), rows) is None
+        assert all(row["paging15m"] is None for row in rows.values())
+
+
+def test_snapshot_includes_paging_without_changing_published_counts(tmp_path, monkeypatch):
+    monkeypatch.setattr(d, "targets", lambda *_: {})
+    monkeypatch.setattr(d, "quota", lambda *_: {"gates": []})
+    monkeypatch.setattr(d, "is_running", lambda *a: False)
+    with closing(sqlite3.connect(tmp_path / "relay_quota.sqlite3")) as ledger, ledger:
+        ledger.execute("CREATE TABLE calls(api,at,pool)")
+        ledger.execute("CREATE TABLE history_pages(at REAL,api TEXT,lim INTEGER,off INTEGER,n INTEGER,more INTEGER)")
+        ledger.execute("INSERT INTO history_pages VALUES(?, 'bak_basic', 4000, 0, 1000, 0)",
+                       (datetime.now(d.CST).timestamp() - 2,))
+    with closing(Store(tmp_path / "tushare_relay")) as store:
+        store.save(Job("bak_basic", "20260106", {}), ["x"], [[1]], 1)
+        snapshot = d.snapshot(tmp_path, tmp_path)
+    rows = {r["api"]: r for g in snapshot["groups"] for r in g["items"]}
+    row = rows["bak_basic"]
+    assert row["paging15m"] == snapshot["paging15m"]
+    assert row["paging15m"]["utilization"] == 0.25
+    assert (row["rows"], row["count"], row["calls"]) == (1, 1, 0)
+    assert rows["stock_st"]["paging15m"] is None
+    assert json.dumps(snapshot, allow_nan=False)

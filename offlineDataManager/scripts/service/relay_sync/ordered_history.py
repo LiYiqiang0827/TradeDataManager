@@ -2,7 +2,7 @@
 from datetime import timedelta
 from threading import Lock
 
-from . import replay, supplement
+from . import history_batch, replay, supplement
 from .auction import START
 from .history_lock import OVERSEAS_SHARED
 from .plan import calendar
@@ -157,6 +157,10 @@ class Queue:
                     if jobs and self.bound:
                         continue
             if jobs:
+                if self.parallel and self.bound and name in history_batch.PAGED:
+                    packed = history_batch.paged(store, jobs[0], bounds(db), self.width, self.bound)
+                    if packed:
+                        return [packed]
                 if self.parallel and not supplemental(name) and name not in replay.RULES:
                     return jobs
                 return jobs[:1]

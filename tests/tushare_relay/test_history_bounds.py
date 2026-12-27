@@ -171,7 +171,8 @@ def test_unverified_skip_cannot_change_plan_and_proven_floor_filters_only_histor
         assert batch[0].job.day == "20150228"
         store.save(batch[0].job, ["trade_date"], [["20150228"]], 1)
         batch = q.next(store, clock, set(), report, guard=guard1, meta=CAT)
-        assert [r.job.day for r in batch] == ["20150302","20150301"]
+        assert [d for r in batch for d in r.dates] == ["20150302","20150301"]
+        assert len(batch) == 1 and batch[0].kind == "market_pages"
         assert h.bounds(store.db) == date(2015,3,2)
         assert len(store.db.execute("SELECT * FROM events").fetchall()) == 1
         assert guard1.until == 123

@@ -185,6 +185,41 @@ def speeds(db, ledger, now, rows):
     return series[::-1]
 
 
+def paging_15m(ledger, now, rows):
+    """Count successful historical responses, independently of published rows."""
+    for row in rows.values():
+        row["paging15m"] = row["lastPage"] = None
+    if not ledger.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_pages'").fetchone():
+        return None
+
+    def metrics(sample):
+        return dict(sample, avgRows=sample["rows"] / sample["pages"],
+                    utilization=sample["rows"] / sample["limit"])
+
+    end = now.timestamp()
+    totals = Counter()
+    for name, n, limit, pages, full, empty, tail, lim, off, received in ledger.execute("""
+            WITH samples AS (
+                SELECT api, n, lim, off, ROW_NUMBER() OVER (
+                    PARTITION BY api ORDER BY at DESC, rowid DESC) AS seq
+                FROM history_pages
+                WHERE at > ? AND at <= ? AND lim > 0 AND off >= 0 AND n >= 0)
+            SELECT api, SUM(n), SUM(lim), COUNT(*), SUM(n >= lim),
+                   SUM(n = 0 AND off = 0), SUM(n = 0 AND off > 0),
+                   MAX(CASE WHEN seq=1 THEN lim END), MAX(CASE WHEN seq=1 THEN off END),
+                   MAX(CASE WHEN seq=1 THEN n END)
+            FROM samples GROUP BY api""", (end - 900, end)):
+        if name not in rows or name in LOCAL_BARS:
+            continue
+        sample = dict(rows=n, limit=limit, pages=pages, full=full, empty=empty, emptyTail=tail)
+        rows[name]["paging15m"] = metrics(sample)
+        rows[name]["lastPage"] = dict(limit=lim, offset=off, rows=received)
+        totals.update(sample)
+    # Aggregate row limits first. Averaging percentages biases small pages.
+    return metrics(totals) if totals else None
+
+
 def snapshot(offline=OFFLINE, control=CONTROL):
     now = datetime.now(CST)
     cutoff = now.date() - timedelta(days=int((now.hour, now.minute) < (21, 30)))
@@ -205,6 +240,7 @@ def snapshot(offline=OFFLINE, control=CONTROL):
         db.execute("BEGIN")
         rows = rows_for(db, goals, legacy)
         series = speeds(db, ledger, now, rows)
+        paging = paging_15m(ledger, now, rows)
     gates = [g for g in q["gates"] if not g[0] or (parallel == 1 and g[0] == active)]
     paused = any((control/(k+".pause")).exists() for k in ("supplement","history"))
     try:
@@ -248,7 +284,7 @@ def snapshot(offline=OFFLINE, control=CONTROL):
         r["status"] = label
     groups = [dict(name=title, items=[rows[k] for k in names.split()]) for title,names in GROUPS]
     return dict(time=now.isoformat(), cutoff=h.ymd(cutoff), groups=groups, active=active, state=state,
-                series=series, running=locked, workers=status.get("workers",0) if locked else 0,
+                series=series, paging15m=paging, running=locked, workers=status.get("workers",0) if locked else 0,
                 parallel=parallel, lanes=lanes if live else [],
                 preflight=dict(at=check.get("at"), tables=check.get("original_tables"),
                                internal=sum(v.get("internal", 0) for v in prior.values()),

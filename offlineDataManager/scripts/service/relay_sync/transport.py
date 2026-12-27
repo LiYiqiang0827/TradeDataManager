@@ -156,6 +156,7 @@ class Client:
         if fast_history and not supplement:
             raise RelayError("invalid")
         self.fast_history = fast_history
+        self.track_pages = fast_history
         self._dispatch = Lock() if fast_history else None
         if sum(map(bool, (auction, minutes, supplement))) > 1:
             raise RelayError("invalid")
@@ -192,6 +193,12 @@ class Client:
                     raise_after REAL NOT NULL, last_error TEXT, error_at REAL)"""
                 )
 
+            if fast_history:
+                db.execute("""CREATE TABLE IF NOT EXISTS history_pages (
+                    at REAL, api TEXT, lim INTEGER, off INTEGER, n INTEGER, more INTEGER)""")
+                db.execute("CREATE INDEX IF NOT EXISTS history_pages_at ON history_pages(at)")
+                db.execute("DELETE FROM history_pages WHERE at < ?", (time() - 86400,))
+
             if minutes:
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS minute_transient (
@@ -209,6 +216,7 @@ class Client:
         # lock the same quota database on each tick. HTTP stays concurrent.
         worker._dispatch = self._dispatch
         worker.history_dispatch = self.history_dispatch
+        worker.track_pages = self.track_pages
         return worker
 
     def close(self):
@@ -373,9 +381,12 @@ class Client:
                         self.before_reserve()
             sleep(min(max(0, wait - (time() - now)), 1) if self.fast_history else wait)
 
-    def _record(self, name, kind, retry_after, *, reason=None):
+    def _record(self, name, kind, retry_after, *, reason=None, page=None):
         with self._transaction() as db:
             now = time()
+            if page is not None:
+                db.execute("INSERT INTO history_pages(at,api,lim,off,n,more) VALUES(?,?,?,?,?,?)",
+                           (now, name, *page))
             if self._pool in ("auction", "minute") or self.fast_history:
                 self._feedback(db, name, kind, now, retry_after)
             scope, failures = "", 0
@@ -469,7 +480,10 @@ class Client:
                     reason = ("relay" if status == 200 else "http_408" if status == 408
                               else "http_5xx")
             else:
-                self._record(name, None, "")
+                page = None
+                if self.track_pages and type(params.get("limit")) is int and params["limit"] > 0:
+                    page = (params["limit"], params.get("offset", 0), len(result[1]), result[2])
+                self._record(name, None, "", page=page)
                 return result
             self._record(name, kind, retry_after, reason=reason)
             # Raise outside except blocks to avoid retaining a request exception as context.

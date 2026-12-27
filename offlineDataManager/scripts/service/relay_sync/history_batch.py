@@ -1,7 +1,13 @@
 """Verified calendar ranges for the ordered backfill, never the daily cursor."""
 from dataclasses import replace
+from datetime import date, datetime, timedelta
+import hashlib
 
-from .store import KEYS, check, validate_fields
+from .auction import START
+from .page_limits import VIP_ANNOUNCEMENTS
+from .plan import calendar, ymd
+
+from .store import KEYS, check, encode, validate_fields
 from .supplement import Request, collect, publish
 from .transport import RelayError
 
@@ -62,3 +68,111 @@ def execute(store, guard, req, meta):
             seen.add(ident)
     guard.check()
     return publish(store, req, fields, buckets, pages)
+
+
+# Use the regular limit/offset loop over a contiguous gap, then split by the
+# returned date. Never cross a published day or a hot/cold storage boundary.
+MARKET = {"stk_premarket", "stk_nineturn", "bak_daily"}
+PAGED = MARKET | VIP_ANNOUNCEMENTS | {"st"}
+PAGE_KINDS = {"market_pages", "event_pages", "st_pages"}
+
+
+def paged(store, req, end, width, bound):
+    job = req.job
+    name = job.name
+    if (name not in PAGED or width < 2 or job.variant or len(req.dates) != 1
+            or req.kind == "empty_review" or job.day > ymd(end)
+            or bound.get("state") == "awaiting_publication"):
+        return None
+    year = int(job.day[:4])
+    first = START if name == "st" else date(year, 1, 1)
+    last = end if name == "st" else min(date(year, 12, 31), end)
+    attempted = {row[0] for row in store.db.execute(
+        "SELECT DISTINCT day FROM events WHERE api=? AND variant='' AND day BETWEEN ? AND ?",
+        (name, ymd(first), ymd(last)))}
+    if job.day in attempted:
+        return None
+    floor = bound.get("floor", "")
+    if name in MARKET:
+        opened, gaps = calendar(store.root.parent / "db_cn_basic.db", first, last)
+        if gaps:
+            raise RelayError("calendar_gap")
+        days = sorted(d for d in opened if d >= floor)
+    else:
+        days = [d for i in range((last - first).days + 1)
+                if (d := ymd(first + timedelta(days=i))) >= floor]
+    if job.day not in days:
+        return None
+    if name == "st":
+        # The upstream ignores start_date for this small event series. Read
+        # the complete feed once, but publish only still-unattempted days.
+        missing = tuple(d for d in reversed(days) if d not in attempted)
+        if len(missing) < 2:
+            return None
+        return Request(replace(job, day=missing[0], params={"start_date": days[0]}),
+                       "pub_date", missing, "st_pages")
+
+    i = days.index(job.day)
+    cap = min(width, 12 if name in MARKET else 90)
+    lo = hi = i
+    while lo > 0 and hi - lo + 1 < cap and days[lo - 1] not in attempted:
+        lo -= 1
+    while hi + 1 < len(days) and hi - lo + 1 < cap and days[hi + 1] not in attempted:
+        hi += 1
+    if lo == hi:
+        return None
+    dates = tuple(reversed(days[lo:hi + 1]))
+    # A newer published day or a gap boundary requires a fixed end.
+    open_tail = (name in MARKET and hi == len(days) - 1 and last == end and not store.db.execute(
+        "SELECT 1 FROM heads WHERE api=? AND day>? LIMIT 1", (name, days[hi])).fetchone())
+    params = {"start_date": days[lo]}
+    if not open_tail:
+        params["end_date"] = days[hi]
+    if name == "stk_nineturn":
+        for key, suffix in (("start_date", " 00:00:00"), ("end_date", " 23:59:59")):
+            if key in params:
+                params[key] = datetime.strptime(params[key], "%Y%m%d").date().isoformat() + suffix
+        params["freq"] = "daily"
+    kind, key = (("market_pages", "trade_date") if name in MARKET else ("event_pages", "ann_date"))
+    return Request(replace(job, day=dates[0], params=params), key, dates, kind)
+
+
+def publish_pages(store, guard, req, meta):
+    fields, buckets, pages = collect(guard, req, meta)
+    job = req.job
+    if not buckets:
+        raise RelayError("incomplete_range")
+    validate_fields(job, fields)
+    if job.name == "bak_daily" and not set(meta["columns"]).issubset(fields):
+        raise RelayError("fields")
+    pos = {col: i for i, col in enumerate(fields)}
+    if req.kind == "st_pages":
+        # An incomplete series must not turn historical gaps into no_event.
+        for d, digest in store.db.execute(
+                "SELECT day,digest FROM published WHERE api='st' AND variant='' AND day BETWEEN ? AND ?",
+                (job.params["start_date"], req.dates[0])):
+            payload = encode([fields, sorted(buckets.get(d, ()), key=encode)]).encode()
+            if hashlib.sha256(payload).hexdigest() != digest:
+                raise RelayError("incomplete_range")
+        buckets = {d: buckets[d] for d in req.dates if d in buckets}
+        if not buckets:
+            raise RelayError("incomplete_range")
+    if req.kind == "market_pages" and set(buckets) != set(req.dates):
+        raise RelayError("incomplete_range")
+    for day, rows in buckets.items():
+        if req.kind == "market_pages":
+            if len({row[pos["ts_code"]] for row in rows}) != len(rows):
+                raise RelayError("duplicate_key")
+            # Detect a partial final session even on an explicit short tail.
+            if len(rows) < 0.8 * max(map(len, buckets.values())):
+                raise RelayError("incomplete_range")
+        if job.name not in {"stk_nineturn", "bak_daily"}:
+            exact = replace(job, day=day, params={req.key: day})
+            for row in rows:
+                check(exact, pos, row)
+    # Check for pause/rotation between publication chunks of a long event
+    # feed. Every committed day is a durable restart point.
+    for i in range(0, len(req.dates), 64):
+        guard.check()
+        publish(store, replace(req, dates=req.dates[i:i + 64]), fields, buckets, pages)
+    return "ok"

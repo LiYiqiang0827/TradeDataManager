@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import time
 
-from . import archive, history_lanes, history_pool, local_coverage, ordered_history, replay, supplement
+from . import archive, history_batch, history_lanes, history_pool, local_coverage, ordered_history, replay, supplement
 from .auction import BASE, START, Guard, credentials, save_json
 from .history_lock import OVERSEAS_SHARED, history_slot
 from .monitor import is_running, quota, read_db
@@ -428,8 +428,16 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
         budget = quota(control, clock)
         if budget.get("supplement_remaining", 0) <= 0:
             return "budget"
-        for scope, kind, _ in budget["gates"]:
+        for scope, kind, until in budget["gates"]:
             if not scope:
+                # The ledger applies a 1–2 second shared pause after isolated
+                # transport errors. Do not retire parallel lanes for that pause.
+                # _reserve rechecks the gate before every actual request.
+                if (targets is not None and kind == "transient"
+                        and 0 < until - clock.timestamp() <= 2):
+                    time.sleep(until - clock.timestamp())
+                    guard.check()
+                    continue
                 return kind
             denied.add(scope)
         if sequence:
@@ -457,7 +465,8 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                       history_end=ymd(bounds(store.db)))
         if not queue:
             return "review"
-        if fast and queue[0].job.name in history_pool.INDEPENDENT:
+        if (fast and queue[0].job.name in history_pool.INDEPENDENT
+                and queue[0].kind not in history_batch.PAGE_KINDS):
             name = queue[0].job.name
             if limit:
                 queue = queue[:limit - sum(report["outcomes"].values())]
@@ -483,7 +492,8 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
             job = req.job
             with history_slot(control, job.name) as acquired:
                 extra = sequence and ordered_history.supplemental(job.name)
-                if not acquired or (not extra and not still_needed(store.db, req)):
+                paged = req.kind in history_batch.PAGE_KINDS
+                if not acquired or ((not extra or paged) and not still_needed(store.db, req)):
                     continue
                 report.update(at=now(), active=list(job.id), pages=0,
                               batch_start=req.dates[-1], batch_size=len(req.dates))
@@ -492,7 +502,10 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                     # Give grouped constituent calls a full slot, including near rotation.
                     if job.name in MEMBERS:
                         guard.until = max(deadline, time.monotonic() + 40 * 60)
-                    if extra:
+                    if paged:
+                        contract = replay.meta(job.name) if job.name in replay.RULES else meta[job.name]
+                        state = history_batch.publish_pages(store, guard, req, contract)
+                    elif extra:
                         state = supplement.execute(store, guard, req, meta[job.name], report)
                     elif job.name in replay.RULES:
                         state = replay.execute(store, guard, req)
@@ -502,19 +515,25 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                     state = exc.kind
                     if state in STOP:
                         return state
-                    if sequence and req.kind == "history_range" and state in {
+                    if sequence and (paged or req.kind == "history_range") and state in {
                             "invalid", "incomplete_range", "scope_date", "duplicate", "duplicate_key",
                             "page_overlap", "fields", "schema", "truncated", "oversize"}:
                         # Retry a smaller contiguous window, ultimately an exact date.
                         # An invalid range is not evidence about any single session.
-                        sequence.width = max(1, len(req.dates) // 2)
+                        sequence.width = 1 if req.kind == "st_pages" else max(1, len(req.dates) // 2)
                         report.update(range_retry=state, active=None)
                         count += 1
                         continue
                     store.record(job, state, pages=report["pages"])
                 finally:
                     guard.until = deadline
-                if state not in {"ok", "no_event"}:
+                if sequence and state == "ok" and job.name in history_batch.PAGED and sequence.width < 90:
+                    # Retry a larger gap after the problematic dates have
+                    # passed. One empty stretch must not pin a lane to 1 day.
+                    sequence.width = min(90, max(12, sequence.width * 2))
+                if state == "transient" and targets is not None and job.name not in replanned:
+                    replanned.add(job.name)
+                elif state not in {"ok", "no_event"}:
                     denied.add(job.name)
                     if sequence:
                         report["blocked"][job.name] = state

@@ -16,9 +16,10 @@ def test_parallel_claims_reports_and_serial_publication(tmp_path, monkeypatch):
     with closing(h.Store(root)):
         pass
     monkeypatch.setattr(lanes, "credentials", lambda p: "http://example.invalid/" if p.suffix == ".url" else "test")
-    expected = "bak_basic stk_premarket st margin cyq_perf bak_daily suspend stk_factor".split()
+    expected = ("bak_basic stk_premarket st margin cyq_perf bak_daily suspend stk_factor "
+                "cyq_chips income_vip cashflow_vip balancesheet_vip").split()
     monkeypatch.setattr(h.ordered_history, "GROUPS", (("A", "bak_basic weekly stk_premarket st"),
-                                                    ("B","margin cyq_perf bak_daily suspend stk_factor fund_nav")))
+                                                    ("B", " ".join([*expected[3:], "fund_nav"]))))
     assert lanes.LANES == len(expected)
     barrier = Barrier(len(expected), timeout=5)
     live, claimed = [], []
@@ -43,13 +44,13 @@ def test_parallel_claims_reports_and_serial_publication(tmp_path, monkeypatch):
     assert lanes.run_parallel(root, tmp_path, run, 16) == 0
     assert sorted(claimed) == sorted([*expected, "fund_nav"])
     assert {x["api"] for x in live[0]["lanes"]} == set(expected)
-    assert live[0]["parallel"] == 8
-    assert sorted(x["workers"] for x in live[0]["lanes"]) == [1]*6 + [5,5]
+    assert live[0]["parallel"] == 12
+    assert sorted(x["workers"] for x in live[0]["lanes"]) == [1]*11 + [5]
     assert live[0]["state"] == "running" and live[0]["workers"] == 16
     final = json.loads((tmp_path/"history.json").read_text())
-    assert final["workers"] == 0 and final["outcomes"] == {"ok":8}
+    assert final["workers"] == 0 and final["outcomes"] == {"ok":12}
     with closing(h.Store(root)) as store:
-        assert store.db.execute("SELECT count(*) FROM published").fetchone()[0] == 8
+        assert store.db.execute("SELECT count(*) FROM published").fetchone()[0] == 12
 
 
 def test_local_bars_never_request_or_consume_quota(tmp_path, monkeypatch):
@@ -73,7 +74,7 @@ def test_local_bars_never_request_or_consume_quota(tmp_path, monkeypatch):
         client._reserve.assert_not_called()
 
 def test_worker_slots_return_on_failure(tmp_path):
-    coord = lanes.Coordinator(tmp_path, 16)
+    coord = lanes.Coordinator(tmp_path, lanes.LANES + 8)
     first, second, third = coord.reports[:3]
     with pytest.raises(tr.RelayError), lanes.worker_budget(first, 100), lanes.worker_budget(second, 2):
         assert (first.capacity, second.capacity, coord.spare) == (5, 2, 3)
@@ -119,7 +120,7 @@ def test_transient_does_not_retire_parallel_lane(tmp_path, monkeypatch, probe):
             raise h.RelayError("transient")
         if name == "bak_basic":
             assert "st" in denied
-        return [SimpleNamespace(job=SimpleNamespace(name=name))]
+        return [SimpleNamespace(job=SimpleNamespace(name=name), kind="main")]
     def execute(store, client, guard, jobs, meta, needed, report):
         kind = "transient" if jobs[0].job.name == "st" else "ok"
         report["outcomes"][kind] += 1
@@ -170,3 +171,25 @@ def test_slow_feed_yields_while_waiting_for_its_next_slot(tmp_path, monkeypatch)
         with client._transaction() as db:
             assert db.execute("SELECT api,at FROM calls ORDER BY at").fetchall() == [
                 ("suspend_d",1737025200.), ("st",1737025201.), ("suspend_d",1737025212.)]
+
+
+@pytest.mark.parametrize(("kind", "delay", "expected"),
+                         [("transient", 1, "review"), ("transient", 60, "transient"), ("rate", 1, "rate")])
+def test_short_error_gate_waits_without_releasing_the_lane(tmp_path, monkeypatch, kind, delay, expected):
+    from collections import Counter
+    from types import SimpleNamespace
+    monkeypatch.setattr(h.HistoryGuard, "check", lambda _: None)
+    monkeypatch.setattr(h, "quota", lambda control, now: dict(
+        supplement_remaining=10, gates=[("", kind, now.timestamp() + delay)]))
+    monkeypatch.setattr(h, "is_running", lambda *a: False)
+    sleep = Mock()
+    monkeypatch.setattr(h.time, "sleep", sleep)
+    with closing(h.Store(tmp_path)) as store:
+        store.db.execute("INSERT INTO settings VALUES ('first_day', '20150106')")
+        result = h.run(store, SimpleNamespace(fast_history=True), tmp_path, dict(outcomes=Counter()),
+                       ordered=True, targets=iter(()))
+        assert result == expected
+        if expected == "review":
+            sleep.assert_called_once_with(1)
+        else:
+            sleep.assert_not_called()

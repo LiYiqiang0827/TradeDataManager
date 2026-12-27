@@ -205,9 +205,21 @@ PAGES = {
 }
 
 
+# Directly tested request sizes on this relay, not official upper bounds.
+VIP_ANNOUNCEMENTS = frozenset({
+    "income_vip", "balancesheet_vip", "cashflow_vip", "forecast_vip", "express_vip",
+})
+TESTED_PAGES = {
+    "stk_factor": 6000, "stk_factor_pro": 6000, "fina_indicator_vip": 3000,
+    **dict.fromkeys(VIP_ANNOUNCEMENTS, 3000),
+}
+
+
 def page_size(client, name, default):
-    if getattr(client, "fast_history", False) is True and name in PAGES:
-        return PAGES[name][0]
+    if getattr(client, "fast_history", False) is True:
+        if name in PAGES:
+            return PAGES[name][0]
+        return TESTED_PAGES.get(name, default)
     return default
 
 

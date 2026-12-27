@@ -195,6 +195,14 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
     sources = {}
     specs = SPECS if specs is None else specs
     seen = latest(db, next(iter(specs))) if len(specs) == 1 else latest(db)
+    if history_only and "stk_factor_pro" in specs:
+        # The old 100-row reader recorded a generic schema error before any
+        # page was accepted. Allow one retry with the pinned large projection.
+        # New schema_* failures, repeated attempts and published heads stand.
+        for day, in db.execute("""
+                SELECT day FROM events WHERE api='stk_factor_pro' AND variant=''
+                GROUP BY day HAVING count(*)=1 AND max(state)='schema' AND max(pages)=0"""):
+            seen.pop(("stk_factor_pro", day, ""), None)
 
     def partition_eligible(previous, day, spec):
         if history_only and previous and previous[0] == "ok":
@@ -297,7 +305,7 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
                 continue
             ordered = fair_scope_order(name, choices, scope_progress)
             limit = 120 if name in FINANCIAL or name in OVERSEAS else {"symbol_date": 4, "date_range": 31}.get(spec.kind, 1)
-            if name == "fut_index_daily":
+            if name == "fut_index_daily" or (history_only and name == "cyq_chips"):
                 limit = 366
 
             normal = None
@@ -396,6 +404,7 @@ def collect(client, req, meta, max_pages=400):
     buckets = defaultdict(list)
     more = False
     live = req.kind == "realtime_no_history"
+    requested_days = set(req.dates)
     for index in range(max_pages):
         if isinstance(client, ProgressGuard):
             client.page_checkpoint(index, len(seen))
@@ -471,7 +480,15 @@ def collect(client, req, meta, max_pages=400):
                 elif req.kind == "monthly":
                     if raw != day[:6]:
                         raise RelayError("scope_month")
-                elif raw not in req.dates:
+                elif req.kind == "st_pages" and job.name == "st":
+                    if not re.fullmatch(r"[0-9]{8}", raw):
+                        raise RelayError("scope_date")
+                    try:
+                        datetime.strptime(raw, "%Y%m%d")
+                    except ValueError:
+                        raise RelayError("scope_date") from None
+                    day = raw
+                elif raw not in requested_days:
                     raise RelayError("scope_date")
                 else:
                     day = raw

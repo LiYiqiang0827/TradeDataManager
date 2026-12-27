@@ -292,6 +292,11 @@ def prepare(store, name, meta, guard, end, *, pending=True):
         guard.report.update(pages=0, state="running", active=None, workers=1, inflight=1,
                             batch_size=0, batch_start=ymd(START))
         deadline = guard.until
+        # Boundary probes intentionally request tiny samples, not download pages.
+        client = getattr(guard, "client", None)
+        tracking = getattr(client, "track_pages", False) is True
+        if tracking:
+            client.track_pages = False
         try:
             candidate = _discover(db, guard, name, key, meta, _date(record["through"]), record)
             record.pop("reason", None)
@@ -305,6 +310,8 @@ def prepare(store, name, meta, guard, end, *, pending=True):
                 raise
             record["state"] = "fallback"
         finally:
+            if tracking:
+                client.track_pages = True
             guard.until = deadline
             guard.report.update(inflight=0, pages=0)
     _save(db, name, record)
