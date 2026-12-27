@@ -103,6 +103,21 @@ def atomic_write(target, emit):
             tmp.unlink(missing_ok=True)
 
 
+def batch_progress(control, name, clock):
+    path = control / (name + ".json")
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        data["locked"] = is_running(control, name + ".lock")
+        at = data.get("at") or data.get("started")
+        data["stalled"] = bool(data["locked"] and at and
+                               clock.timestamp() - datetime.fromisoformat(at).timestamp() > 600)
+        return data
+    except (TypeError, ValueError):
+        return {"state": "invalid_checkpoint"}
+
+
 def inspect(root, control, meta, jobs, gaps, clock):
     from .remaining_specs import SPECS
     scheduled = set(default_names(meta))
@@ -183,15 +198,9 @@ def inspect(root, control, meta, jobs, gaps, clock):
     last_activity = max(
         q["last_call"] or 0, datetime.fromisoformat(checked).timestamp() if checked else 0
     )
-    progress = control / "supplement.json"
-    supplement = {}
-    if progress.is_file():
-        try:
-            supplement = dict(json.loads(progress.read_text()), locked=is_running(control, "supplement.lock"))
-        except (TypeError, ValueError):
-            supplement = {"state": "invalid_checkpoint"}
     summary = dict(
-        supplement=supplement,
+        supplement=batch_progress(control, "supplement", clock),
+        history=batch_progress(control, "history", clock),
         at=clock.isoformat(),
         running=running,
         auction=auction_progress(control),

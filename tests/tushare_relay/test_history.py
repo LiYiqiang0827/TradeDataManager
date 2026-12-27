@@ -1,0 +1,179 @@
+from contextlib import closing
+from datetime import date, datetime, timedelta
+import sqlite3
+from unittest.mock import Mock
+
+import pytest
+
+from offlineDataManager.scripts.service.relay_sync import history as h
+from offlineDataManager.scripts.service.relay_sync.store import Job, Store, read
+from scripts.install_relay_job import plist
+
+CLOCK = datetime(2015, 1, 6, 12, tzinfo=h.CST)
+
+
+@pytest.fixture
+def store(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "db_cn_basic.db")) as db, db:
+        db.execute("CREATE TABLE tbl_cn_tradecal(exchange,cal_date,is_open)")
+        db.executemany("INSERT INTO tbl_cn_tradecal VALUES ('SSE',?,?)",
+                       [(f"2015010{i}", int(i == 5)) for i in range(1, 6)])
+    with closing(Store(tmp_path / "tushare_relay")) as s:
+        with s.db:
+            s.db.execute("INSERT INTO settings VALUES ('first_day','20150106')")
+        yield s
+
+
+def test_inventory_history_limits_and_install(store, tmp_path):
+    apis = h.historical_apis()
+    assert len(apis) == 97 and apis.isdisjoint(h.SNAP | h.AUCTION_APIS | set(h.SPECS))
+    queue, stats = h.backlog(store.db, store.root, CLOCK)
+    assert len(stats) == 104
+    assert stats["stock_hsgt"] == {"unattempted": 4}
+    assert stats["dc_index"] == {"unattempted": 3}
+    assert stats["dividend"] == {"unattempted": 10}
+    assert not stats["cn_cpi"] and not stats["cn_gdp"]
+    assert stats["cn_schedule"] == {"unattempted": 1}
+    assert not any(r.job.name in h.MEMBERS for r in queue)
+    assert all("2015" <= r.job.day < "20150106" for r in queue)
+    assert h.bounds(store.db) == date(2015, 1, 5)
+    cfg = plist(tmp_path, tmp_path, history=True)
+    assert cfg["Label"].endswith(".history") and cfg["StartInterval"] == 120
+    assert cfg["ProgramArguments"][-1].endswith(".history")
+    assert "StartCalendarInterval" not in cfg and "history.lock" in h.archive.LOCKS
+    with pytest.raises(ValueError):
+        plist(tmp_path, tmp_path, history=True, supplement=True)
+
+
+def test_checkpoints_dont_replay_or_invent_gaps(store):
+    key = Job("dc_index", "20150105", {}, "概念板块")
+    store.save(key, ["test"], [["ok"]], 1)
+    store.record(key, "deferred")
+    store.record(Job("dc_index", "20150105", {}, "行业板块"), "no_event")
+    store.record(Job("ts_index", "20150105", {}), "quarantine_duplicate")
+    store.save(Job("dc_daily", "20150105", {}), ["a"], [[1]], 1)
+    queue, stats = h.backlog(store.db, store.root, CLOCK,
+                             names={"dc_index", "ts_index", "ts_member", "dc_member"})
+    assert {r.job.id for r in queue} == {("dc_index", "20150105", "地域板块"), ("dc_member", "20150105", "")}
+    assert stats["dc_index"] == {"published": 1, "no_event": 1, "unattempted": 1}
+    assert stats["ts_index"] == {"quarantine_duplicate": 1}
+    assert h.ready(("transient", (CLOCK - timedelta(hours=1)).isoformat()), CLOCK)
+    assert not h.ready(("transient", CLOCK.isoformat()), CLOCK)
+    assert not h.ready(("empty", CLOCK.isoformat()), CLOCK)
+
+
+def test_market_sessions_and_recheck(store):
+    names = {"hk_daily", "us_daily", "hk_tradecal", "us_tradecal"}
+    jobs, stats = h.backlog(store.db, store.root, CLOCK, names=names)
+    assert {j.job.name for j in jobs} == h.CALENDARS
+    assert stats["us_daily"] == {"await_calendar": 5}
+    assert all(len(j.dates) == 5 for j in jobs)
+    for api, trading in [("hk_tradecal", 2), ("us_tradecal", 3)]:
+        for d in range(1, 6):
+            day = f"2015010{d}"
+            store.save(Job(api, day, {}), ["cal_date", "is_open"], [[day, int(d == trading)]], 1)
+    assert not h.still_needed(store.db, jobs[0])
+    jobs, stats = h.backlog(store.db, store.root, CLOCK, names=names)
+    assert stats["us_daily"] == {"closed": 4, "unattempted": 1}
+    assert [q.job.id for q in jobs] == [("hk_daily", "20150102", ""), ("us_daily", "20150103", "")]
+    store.record(jobs[1].job, "no_event")
+    assert not h.still_needed(store.db, jobs[1])
+
+
+def test_daily_calendar_must_be_complete(store):
+    with closing(sqlite3.connect(store.root.parent / "db_cn_basic.db")) as db, db:
+        db.execute("DELETE FROM tbl_cn_tradecal WHERE cal_date='20150101'")
+    with pytest.raises(h.RelayError, match="calendar_gap"):
+        h.backlog(store.db, store.root, CLOCK)
+
+
+def test_pause_and_archive_fail_closed(store, tmp_path, monkeypatch):
+    guard = h.HistoryGuard(Mock(), store.root, tmp_path, h.time.monotonic()+10, {})
+    monkeypatch.setattr(h.Guard, "check", lambda self: None)
+    with pytest.raises(h.RelayError, match="archive_offline"):
+        guard.check()
+    (tmp_path / "history.pause").touch()
+    with pytest.raises(h.RelayError, match="deferred"):
+        guard.fetch("hk_daily", {})
+    guard.client.fetch.assert_not_called()
+
+
+def test_market_validation_and_store(store):
+    name = "us_daily"
+    request = h.build_request(name, h.SPECS[name], ("20150102",))
+    fake = Mock()
+    fake.fetch.return_value = ["ts_code", "trade_date", "close"], [
+        ["ABC", "20150102", 11], ["ABC", "20150102", 12]], False
+    with pytest.raises(h.RelayError, match="duplicate"):
+        h.execute(store, fake, request, h.catalog()[name])
+    assert not store.published(request.job)
+    fake.fetch.return_value = ["ts_code", "trade_date", "close"], [["ABC", "20150102", 11]], False
+    assert h.execute(store, fake, request, h.catalog()[name]) == "ok"
+    assert read(name, "20150102", root=store.root).close.to_list() == [11]
+    assert not h.still_needed(store.db, request)
+
+
+def test_per_api_rotation_and_client_guard(tmp_path):
+    assert list(h.order({"hk_daily", "us_daily", "us_adjfactor"}, {"hk_daily": "1"})) == [
+        "us_daily", "us_adjfactor", "hk_daily"]
+    with closing(h.Client("https://example.invalid", "dummy", tmp_path, supplement=True)) as client:
+        client.before_reserve = Mock(side_effect=h.RelayError("deferred"))
+        with pytest.raises(h.RelayError, match="deferred"):
+            client._reserve("hk_daily", 10)
+        assert h.quota(tmp_path, CLOCK)["supplement_calls"] == 0
+
+def test_archive_policy_does_not_fall_back(store):
+    with closing(Store(store.root, require_archive=True)) as strict:
+        for key in ("20150101", "202510", "2015Q1"):
+            job = Job("example", key, {})
+            with pytest.raises(h.RelayError, match="archive_offline"):
+                strict.save(job, ["id"], [[1]], 1)
+            assert not strict.published(job)
+        assert not strict.db.execute("SELECT 1 FROM objects").fetchone()
+        assert strict.save(Job("example", "20260101", {}), ["id"], [[2]], 1) == "ok"
+
+
+def test_mixed_market_interleave_and_pause_in_wait(store, tmp_path, monkeypatch):
+    names = {"hk_daily", "us_daily", "hk_tradecal", "us_tradecal", "ts_index",
+             "dc_daily", "cn_gdp", "cn_cpi", "ts_member"}
+    assert list(h.order(names, {}))[:6] == ["hk_daily", "us_daily", "ts_index", "dc_daily",
+                                           "cn_gdp", "hk_tradecal"]
+    assert list(h.order({"ts_member", "ts_index"}, {"ts_index": "yesterday"}))[0] == "ts_member"
+    guard = h.HistoryGuard(Mock(), store.root, tmp_path, h.time.monotonic()+50, {})
+    guard.check = Mock(side_effect=[None, h.RelayError("deferred")])
+    guard.next_slot = h.time.monotonic() + 4
+    monkeypatch.setattr(h, "is_running", lambda *a: True)
+    monkeypatch.setattr(h.time, "sleep", Mock())
+    with pytest.raises(h.RelayError, match="deferred"):
+        guard.before_reserve()
+    assert guard.check.call_count == 2
+
+def test_monitor_and_denied_api_are_independent(store, tmp_path):
+    from offlineDataManager.scripts.service.relay_sync.monitor import batch_progress
+    h.save_json(tmp_path / "history.json", {"started": CLOCK.isoformat(), "state": "planning"})
+    assert batch_progress(tmp_path, "history", CLOCK)["locked"] is False
+    store.record(Job("anns_d", "20150105", {}), "permission")
+    jobs, stats = h.backlog(store.db, store.root, datetime.now(h.CST), names={"anns_d", "dc_daily"})
+    assert [r.job.name for r in jobs] == ["dc_daily"]
+    assert stats["anns_d"]["permission"] == 1
+
+
+
+def test_worker_resume_and_budget(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(h.HistoryGuard, "check", lambda self: None)
+    monkeypatch.setattr(h, "historical_apis", lambda: {"anns_d"})
+    monkeypatch.setattr(h, "OVERSEAS_SHARED", frozenset())
+    monkeypatch.setattr(h, "quota", lambda *a: {"supplement_remaining": 3, "gates": []})
+    client = Mock()
+    client.fetch.return_value = ([], [], False)
+    for day in ("20150105", "20150104"):
+        report = dict(outcomes=h.Counter())
+        assert h.run(store, client, tmp_path, report, limit=1) == "limited"
+        assert report["last"] == ["anns_d", day, "", "no_event"]
+        assert report["outcomes"] == {"no_event": 1}
+    assert client.fetch.call_count == 2
+    assert not store.db.execute("SELECT 1 FROM heads").fetchone()
+    assert h.bounds(store.db) == date(2015, 1, 5)
+    monkeypatch.setattr(h, "quota", lambda *a: {"supplement_remaining": 0, "gates": []})
+    assert h.run(store, client, tmp_path, {}) == "budget"
+    assert client.fetch.call_count == 2

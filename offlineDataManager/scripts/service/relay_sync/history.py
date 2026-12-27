@@ -1,0 +1,356 @@
+"""Resumable pre-baseline history. All writes use the normal verified relay store."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import date, datetime, timedelta
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import time
+
+from . import archive
+from .auction import BASE, START, Guard, credentials, save_json
+from .history_lock import OVERSEAS_SHARED, history_slot
+from .monitor import is_running, quota, read_db
+from .plan import SNAP, MONTHS, EVENTS, calendar, catalog, dated_jobs, default_names, plan, ymd
+from .store import CST, Store, encode, fetch_partition, now, read
+from .supplement import SPECS, Request, build_request, collect, publish
+from .transport import AUCTION_APIS, Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
+
+DAY = timedelta(days=1)
+PERIODS = MONTHS | {"cn_schedule", "cn_gdp"}
+MEMBERS = {"ts_member": "ts_index", "dc_member": "dc_daily"}
+CALENDARS = {"us_tradecal", "hk_tradecal"}
+MARKETS = OVERSEAS_SHARED | {"hk_daily"}
+PREFERRED = ("hk_daily", "us_daily", "hk_tradecal", "us_tradecal",
+             "hk_adjfactor", "us_adjfactor", "hk_daily_adj", "us_daily_adj")
+FIRST = ("ts_index", "dc_daily", "cn_gdp", "cn_cpi", "us_tycr", "moneyflow_ths",
+         "fund_daily", "index_global", "income_vip", "anns_d")
+STOP = {"rate", "state", "budget", "deferred", "archive_offline", "low_disk"}
+
+
+def historical_apis():
+    return set(default_names(catalog())) - SNAP - AUCTION_APIS
+
+
+def bounds(db):
+    # The daily service owns first_day and everything after it. Never move its cursor.
+    row = db.execute("SELECT value FROM settings WHERE name='first_day'").fetchone()
+    if not row:
+        raise RelayError("missing_baseline")
+    cutoff = datetime.strptime(row[0], "%Y%m%d").date() - DAY
+    if cutoff < START or cutoff >= datetime.now(CST).date():
+        raise RelayError("invalid_baseline")
+    return cutoff
+
+
+def load_checkpoints(db, names, end):
+    accepted, previous = set(), {}
+    for name in names:
+        for day, variant in db.execute(
+            "SELECT day,variant FROM heads WHERE api=? AND day BETWEEN '2015' AND ?",
+            (name, end),
+        ):
+            accepted.add((name, day, variant))
+        for day, variant, state, at in db.execute(
+            "SELECT day,variant,state,checked_at FROM events WHERE api=? "
+            "AND day BETWEEN '2015' AND ? ORDER BY id", (name, end),
+        ):
+            if variant.startswith(("manual-", "extra-")):
+                continue
+            previous[name, day, variant] = (state, at)
+    return accepted, previous
+
+
+def ready(prev, clock):
+    if not prev:
+        return True
+    state, at = prev
+    # Leave empty, rejected and quarantined partitions visible for review.
+    if state not in {"deferred", "transient", "rate", "budget", "state", "dependency"}:
+        return False
+    return clock - datetime.fromisoformat(at) >= timedelta(minutes=30)
+
+
+def order(names, served):
+    # Re-sort by real checkpoint times on each pass and after every restart.
+    def ranked(priority):
+        rank = {name: i for i, name in enumerate(priority)}
+        return lambda n: (served.get(n, ""), rank.get(n, len(rank)), n)
+    market = sorted(names & MARKETS, key=ranked(PREFERRED))
+    rest = sorted(names - MARKETS, key=ranked(FIRST))
+    # The first two positions always include both markets on the first pass.
+    if market:
+        yield market.pop(0)
+    while market or rest:
+        if market:
+            yield market.pop(0)
+        for _ in range(min(3, len(rest))):
+            yield rest.pop(0)
+
+
+def backlog(db, root, clock, *, names=None, disabled=()):
+    """Count all main targets, returning only one ready request per API."""
+    end = bounds(db)
+    names = (historical_apis() | OVERSEAS_SHARED) if names is None else set(names)
+    calpath = root.parent / "db_cn_basic.db"
+    days, gaps = calendar(calpath, START, end)
+    if gaps:
+        raise RelayError("calendar_gap")
+    natural = [ymd(end - DAY * i) for i in range((end - START).days + 1)]
+    opened = sorted(days, reverse=True)
+    periods = defaultdict(dict)
+    # Reuse the production planner for month lag, quarterly bounds and parameter keys.
+    if names & PERIODS:
+        jobs, gaps = plan(catalog(), sorted(names & PERIODS), end, end, START, calpath, [])
+        if gaps:
+            raise RelayError("calendar_gap")
+        for job in jobs:
+            if job.day >= "2015":
+                periods[job.name][job.day] = job
+    accepted, previous = load_checkpoints(
+        db, names | CALENDARS | set(MEMBERS.values()), ymd(end)[:4] + "Z"
+    )
+    # Use only pre-baseline attempts to rotate work. Daily activity must not starve history.
+    served = {}
+    disabled = set(disabled)
+    for (api, d, _), (state, at) in previous.items():
+        if len(d) != 8 or d <= ymd(end):
+            served[api] = max(at, served.get(api, ""))
+            if (state in {"permission", "invalid", "fields", "schema"}
+                    and clock - datetime.fromisoformat(at) < DAY):
+                disabled.add(api)
+    queue, stats = [], {}
+    # Do not let small pre-existing spot checks determine the initial priority.
+    # After the first round, last checkpoint time enforces fairness.
+    started = db.execute("SELECT value FROM settings WHERE name='history_started'").fetchone()
+    served = {n: at for n, at in served.items() if started and at >= started[0]}
+    session = {}
+    for name in order(names, served):
+        if name in PERIODS:
+            dates = sorted(periods[name], reverse=True)
+        else:
+            dates = natural if name in EVENTS or name in OVERSEAS_SHARED else opened
+        variants = ("",) if name in PERIODS or name in OVERSEAS_SHARED else tuple(
+            j.variant for j in dated_jobs(name, end, [])
+        )
+        counts = Counter()
+        chosen = None
+        for i, day in enumerate(dates):
+            for variant in variants:
+                key = name, day, variant
+                prior = previous.get(key)
+                if key in accepted:
+                    counts["published"] += 1
+                    continue
+                if name in MARKETS - CALENDARS:
+                    cal = name[:2] + "_tradecal"
+                    if (cal, day, "") not in accepted:
+                        counts[prior[0] if prior else "await_calendar"] += 1
+                        continue
+                    if (cal, day) not in session:
+                        frame = read(cal, day, root=root)
+                        if (len(frame) != 1 or str(frame.iloc[0]["cal_date"]) != day
+                                or str(frame.iloc[0]["is_open"]) not in {"0", "1"}):
+                            raise RelayError("calendar_schema")
+                        session[cal, day] = str(frame.iloc[0]["is_open"]) == "1"
+                    if not session[cal, day]:
+                        counts["closed"] += 1
+                        continue
+                counts[prior[0] if prior else "unattempted"] += 1
+                if chosen or name in disabled or not ready(prior, clock):
+                    continue
+                if name in MEMBERS and (MEMBERS[name], day, "") not in accepted:
+                    continue
+                if name in OVERSEAS_SHARED:
+                    batch = [day]
+                    if name in CALENDARS:
+                        for older in dates[i+1:i+31]:
+                            if (older[:4] != day[:4] or (name, older, "") in previous
+                                    or (name, older, "") in accepted):
+                                break
+                            batch.append(older)
+                    chosen = build_request(name, SPECS[name], tuple(batch))
+                else:
+                    job = periods[name][day] if name in PERIODS else next(
+                        j for j in dated_jobs(name, datetime.strptime(day, "%Y%m%d").date(), [])
+                        if j.variant == variant
+                    )
+                    chosen = Request(job, "", (day,), "main")
+        if chosen:
+            queue.append(chosen)
+        stats[name] = dict(counts)
+    return queue, stats
+
+
+class HistoryGuard(Guard):
+    def __init__(self, client, root, control, until, report):
+        super().__init__(client, root, control, until)
+        self.report = report
+
+    def check(self):
+        super().check()
+        if (self.control / "history.pause").exists() or (self.control / "supplement.pause").exists():
+            raise RelayError("deferred")
+        try:
+            cold = archive.location(self.root)
+            if cold is None or not cold.is_file():
+                raise RelayError("archive_offline")
+            if shutil.disk_usage(cold).free < 18 * 1024**3:
+                raise RelayError("low_disk")
+        except (OSError, ValueError):
+            raise RelayError("archive_offline") from None
+
+    def before_reserve(self):
+        # Yield every second supplement slot while a competing batch is running.
+        # Check the guard again after sleeping, including during retry loops.
+        self.check()
+        if is_running(self.control, "supplement.lock"):
+            wait = getattr(self, "next_slot", 0) - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+                self.check()
+
+    def fetch(self, *args, **kwargs):
+        result = super().fetch(*args, **kwargs)
+        self.next_slot = time.monotonic() + 120 / SUPPLEMENT_RPM
+        self.report["pages"] += 1
+        if self.report["pages"] == 25:
+            self.until = max(self.until, time.monotonic() + 90 * 60)
+        self.report["at"] = now()
+        save_json(self.control / "history.json", self.report)
+        self.check()
+        return result
+
+
+def execute(store, guarded, req, meta):
+    job = req.job
+    if req.kind == "main":
+        return fetch_partition(store, guarded, job, meta)
+    fields, buckets, pages = collect(guarded, req, meta)
+    if job.name in CALENDARS and not buckets:
+        raise RelayError("calendar_gap")
+    if job.name in MARKETS - CALENDARS and buckets:
+        idx = fields.index("ts_code")
+        for rows in buckets.values():
+            if len({row[idx] for row in rows}) != len(rows):
+                raise RelayError("duplicate")
+    guarded.check()
+    return publish(store, req, fields, buckets, pages)
+
+
+def still_needed(db, req):
+    for day in req.dates:
+        key = (req.job.name, day, req.job.variant)
+        if db.execute("SELECT 1 FROM heads WHERE api=? AND day=? AND variant=?", key).fetchone():
+            return False
+        prev = db.execute("SELECT state,checked_at FROM events WHERE api=? AND day=? AND variant=? "
+                          "ORDER BY id DESC LIMIT 1", key).fetchone()
+        if not ready(prev, datetime.now(CST)):
+            return False
+    return True
+
+
+def run(store, client, control, report, limit=None):
+    meta = catalog()
+    deadline = time.monotonic() + 25 * 60
+    guard = HistoryGuard(client, store.root, control, deadline, report)
+    denied = set()
+    client.before_reserve = guard.before_reserve
+    guard.check()
+    with store.db:
+        store.db.execute("INSERT OR IGNORE INTO settings VALUES ('history_started',?)", (now(),))
+    while time.monotonic() < deadline:
+        guard.check()
+        clock = datetime.now(CST)
+        budget = quota(control, clock)
+        if budget.get("supplement_remaining", 0) <= 0:
+            return "budget"
+        for scope, kind, _ in budget["gates"]:
+            if not scope:
+                return kind
+            denied.add(scope)
+        queue, stats = backlog(store.db, store.root, clock, disabled=denied)
+        report.update(coverage=stats, coverage_at=now(), ready=len(queue), state="running",
+                      history_end=ymd(bounds(store.db)))
+        if not queue:
+            return "review"
+        count = 0
+        for req in queue:
+            guard.check()
+            job = req.job
+            with history_slot(control, job.name) as acquired:
+                if not acquired or not still_needed(store.db, req):
+                    continue
+                report.update(at=now(), active=list(job.id), pages=0)
+                save_json(control / "history.json", report)
+                try:
+                    # Give grouped constituent calls a full slot, including near rotation.
+                    if job.name in MEMBERS:
+                        guard.until = max(deadline, time.monotonic() + 40 * 60)
+                    state = execute(store, guard, req, meta[job.name])
+                except RelayError as exc:
+                    state = exc.kind
+                    if state in STOP:
+                        return state
+                    store.record(job, state, pages=report["pages"])
+                finally:
+                    guard.until = deadline
+                if state not in {"ok", "no_event"}:
+                    denied.add(job.name)
+                count += 1
+                report["outcomes"][state] += 1
+                report.update(at=now(), active=None, last=[*job.id, state])
+                save_json(control / "history.json", report)
+                if limit and sum(report["outcomes"].values()) >= limit:
+                    return "limited"
+                if report["outcomes"]["transient"] >= 3:
+                    return "transient"
+        if not count:
+            return "deferred"
+    return "deferred"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--limit", type=int, choices=range(1, 501), metavar="1..500")
+    args = parser.parse_args()
+    os.umask(0o077)
+    root = Path(os.environ.get("TRADING_DATABASE_ROOT", Path.home() / "TradingDatabase")) / "offline/tushare_relay"
+    control = BASE / ".runtime/relay_control"
+    if not root.is_absolute() or not (root / "catalog.sqlite3").is_file():
+        raise ValueError("missing catalog")
+    if args.plan:
+        with read_db(root / "catalog.sqlite3") as db:
+            queue, stats = backlog(db, root, datetime.now(CST))
+            print(encode(dict(history_end=ymd(bounds(db)), coverage=stats,
+                              next=[q.job.id for q in queue])))
+        return 0
+    with (control / "history.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 75
+        report = dict(started=now(), outcomes=Counter(), state="planning", active=None)
+        try:
+            with closing(Store(root, require_archive=True)) as store, closing(Client(
+                credentials(control.parent / "relay.url"), credentials(control.parent / "relay.token"),
+                control, supplement=True, rpm=SUPPLEMENT_RPM, daily_cap=SUPPLEMENT_CAP,
+            )) as client:
+                report["state"] = run(store, client, control, report, args.limit)
+        except RelayError as exc:
+            report["state"] = exc.kind
+        except Exception as exc:
+            report["state"] = type(exc).__name__
+        report.update(at=now(), active=None)
+        save_json(control / "history.json", report)
+        print(report["at"], report["state"], dict(report["outcomes"]), flush=True)
+        return 0 if report["state"] in {"deferred", "limited", "review"} else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -37,7 +37,8 @@ class Job:
 
 
 class Store:
-    def __init__(self, root):
+    def __init__(self, root, *, require_archive=False):
+        self.require_archive = require_archive
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / "catalog.sqlite3", timeout=20)
@@ -69,6 +70,8 @@ class Store:
         digest = hashlib.sha256(payload).hexdigest() if payload is not None else None
         packed = zlib.compress(payload, 4) if payload is not None else None
         external = packed is not None and archive.publish(self.root, job, digest, packed)
+        if packed is not None and self.require_archive and archive.historical(job.day) and not external:
+            raise RelayError("archive_offline")
         with self.db:
             if packed is not None and not external:
                 self.db.execute(

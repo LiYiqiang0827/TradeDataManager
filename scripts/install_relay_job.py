@@ -9,7 +9,7 @@ import subprocess
 LABEL = "com.tradingdatamanager.scheduler.tushareRelay"
 
 
-def plist(root, db, *, monitor=False, auction=None, minutes=False, supplement=False):
+def plist(root, db, *, monitor=False, auction=None, minutes=False, supplement=False, history=False):
     rt = root / ".runtime"
     job = {
         "Label": LABEL,
@@ -30,15 +30,16 @@ def plist(root, db, *, monitor=False, auction=None, minutes=False, supplement=Fa
         "StandardErrorPath": str(rt / "relay-scheduler.err"),
     }
 
-    if supplement:
-        if minutes or monitor or auction:
+    if history or supplement:
+        if minutes or monitor or auction or (history and supplement):
             raise ValueError("conflicting jobs")
-        job["Label"] += ".supplement"
-        job["ProgramArguments"][-2:] = ["offlineDataManager.scripts.service.relay_sync.supplement"]
+        mode = "history" if history else "supplement"
+        job["Label"] += "." + mode
+        job["ProgramArguments"][-2:] = ["offlineDataManager.scripts.service.relay_sync." + mode]
         del job["StartCalendarInterval"]
         job["StartInterval"] = 120
-        job["StandardOutPath"] = str(rt / "relay-supplement.log")
-        job["StandardErrorPath"] = str(rt / "relay-supplement.err")
+        job["StandardOutPath"] = str(rt / f"relay-{mode}.log")
+        job["StandardErrorPath"] = str(rt / f"relay-{mode}.err")
     if minutes:
         if monitor or auction:
             raise ValueError("conflicting jobs")
@@ -73,6 +74,7 @@ def plist(root, db, *, monitor=False, auction=None, minutes=False, supplement=Fa
 def main():
     parser = argparse.ArgumentParser()
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--history", action="store_true")
     modes.add_argument("--supplement", action="store_true")
     modes.add_argument("--minutes", action="store_true")
     modes.add_argument("--auction", choices=["bars", "ticks"])
@@ -95,7 +97,7 @@ def main():
             or f.stat().st_mode & 0o077
         ):
             raise SystemExit("Expected private file: " + str(f))
-    job = plist(root, db, monitor=args.monitor, auction=args.auction, minutes=args.minutes, supplement=args.supplement)
+    job = plist(root, db, monitor=args.monitor, auction=args.auction, minutes=args.minutes, supplement=args.supplement, history=args.history)
     label = job["Label"]
     target = Path.home() / "Library/LaunchAgents" / (label + ".plist")
     content = plistlib.dumps(job)

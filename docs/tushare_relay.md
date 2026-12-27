@@ -177,3 +177,19 @@ GROUP BY day,state ORDER BY day DESC;
 实测 `us_etf_daily` 不指定证券代码时返回的行情中含普通股。原始记录仍在库中，读取接口拒绝无代码查询，分区目录将原有混合结果标为 `quarantine_scope`，不计入可用行数。任务从 `us_etf_basic` 选择有上市日期的基金，并要求已退市基金有明确退市日期。每次只请求一个代码，校验日期、代码与唯一性。清单日期不完整的基金仍需核验，单只基金发布不代表全市场覆盖。
 
 先用 `get_relay_partitions("us_etf_daily", start_date, end_date)` 查找已发布的代码，再用 `get_relay_range("us_etf_daily", start_date, end_date, variant=ts_code)` 读取。回测时检查返回数据的覆盖范围及缺口。
+
+## 主日更建库日前的历史回填
+
+历史队列与主日更共用已发布分区，不改动主日更的 `first_day`。在数据库主机的 TradingDataManager 根目录运行以下命令。第一条只读生成计划，第二条注册独立用户任务。
+
+```sh
+.venv/bin/python -B -m offlineDataManager.scripts.service.relay_sync.history --plan
+.venv/bin/python -B scripts/install_relay_job.py --history
+```
+
+- 任务 `com.tradingdatamanager.scheduler.tushareRelay.history` 在登录后启动，每两分钟检查。未安装常驻任务时，可用 `history --limit 1` 形态的小批次先验证一项完整请求，命令中的模块名与计划命令相同。运行中的任务通过 `history.lock` 防重。占用主日更锁时、日更保留时段、共享冷却或低磁盘空间时让行。常规轮换约 25 分钟，长分页可延长，仍服从日更让行。暂停文件为 `.runtime/relay_control/history.pause`，补充任务的全局暂停文件 `supplement.pause` 也会使历史任务让行。
+- 起点为 2015 年 1 月 1 日，日级截止为本机主日更登记起点的前一天。国内股票交易日取本地 SSE 日历，公告和海外观察等按原接口规则，月季按已结束的统计期及原规则。主日更 122 项中，20 项采集日快照无法历史回放，5 项归竞价专项，其余 97 项交由此队列。每日增量由现有服务接续。主题成分依赖同日的已发布目录。未具备依赖的分区等待后续轮次。
+- 港股日线在 97 项内。另对补充队列的美股日线、两地复权行情、两地复权因子与两地交易日历共 7 项协同回填。这 7 项不重复计入接口总数。日线和复权只在相应市场已确认开市的日期请求。各队列以共同的接口锁及发布记录防止重复抓取。缺失日历时等待，日历查询逐年分批，每批至多 31 个自然日。逐代码财报、ETF 和其他补充数据仍归补充任务管理。
+- 两个任务共用同一补充请求池及全局限额，独立进程不会增加预算。长分页先在内存校验，通过后才发布。历史任务要求已登记的 My Passport 在线且冷库存在。2026 年以前的载荷写入冷库，写后核验，版本与断点在内盘。断盘、空间不足、暂停或限频均不将未完成的请求记为成功。重新执行时跳过已发布分区。无事件、空表、隔离、字段错误及权限异常分别保留，需结合源端范围复核。
+- `.runtime/relay_control/history.json` 中 `coverage_at` 为当前轮的计划快照时间，`coverage` 按接口、日期或报告期及分组计数。`await_calendar` 需要市场日历，`closed` 是已确认休市，`unattempted` 尚未尝试。`outcomes` 按本轮请求计数，一次日历请求可发布多日。`review` 仅表示本轮没有可直接执行的任务。使用 `--plan` 刷新只读统计。监控输出 `monitor.json` 的 `history` 和 `supplement` 字段分别展示进程锁与停滞状态。
+- 已发布版本继续用 `get_relay_partition` 或 `get_relay_range` 从 TDM 读取。月度和季度使用精确分区键，例如 `get_relay_partition("cn_gdp", "2026Q1")`。早期公告、历史股票范围及旧板块名应单独审计，返回非空不能证明全历史齐全。

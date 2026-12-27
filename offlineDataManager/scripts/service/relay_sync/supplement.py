@@ -20,6 +20,7 @@ from .auction import BASE, START, Guard, credentials, save_json, sessions
 from .plan import catalog, default_names, ymd
 from .remaining_specs import SPECS, VARIANTS
 from .scope_sources import FINANCIAL, OVERSEAS, SOURCES, live_slot, scopes
+from .history_lock import OVERSEAS_SHARED, history_slot
 from .store import CST, Job, Store, encode, now, read
 from .transport import Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
 
@@ -208,8 +209,11 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
         if spec.kind == "realtime_no_history" and not live_slot(name, clock, opened, db):
             waiting[name] = "outside_confirmed_session"
             continue
+        # A duplicate in one classification need not suppress other classes.
+        # Keep the original API-wide backoff for access, schema and source errors.
         last, state = max(by_api[name], default=("", ""))
-        if last and state not in ("ok", "no_event", "empty", "transient", *STOP):
+        independent = name in VARIANTS and state in {"duplicate", "page_overlap"}
+        if last and not independent and state not in ("ok", "no_event", "empty", "transient", *STOP):
             if (clock - datetime.fromisoformat(last)).total_seconds() < 86400:
                 waiting[name] = state
                 continue
@@ -476,6 +480,18 @@ def request_guard(bound, db, job, seconds):
     return extended
 
 
+def published_since(db, req, queued_at):
+    """Return true when another queue recorded any requested partition after planning."""
+    for day in req.dates:
+        row = db.execute(
+            "SELECT state,checked_at FROM events WHERE api=? AND day=? AND variant=? ORDER BY id DESC LIMIT 1",
+            (req.job.name, day, req.job.variant),
+        ).fetchone()
+        if row and row[0] in {"ok", "no_event"} and row[1] > queued_at:
+            return True
+    return False
+
+
 def run(store, client, control, summary, seconds):
     meta = catalog()
     if set(SPECS) != set(meta) - set(default_names(meta)) - {"etf_mins"}:
@@ -509,6 +525,7 @@ def run(store, client, control, summary, seconds):
         current = actual.date() - DAY * int((actual.hour, actual.minute) < (21, 30))
         if current != cutoff:
             return "deferred"
+        queued_at = now()
         jobs = candidates(store.db, actual, opened, cutoff, waiting=waiting)
         summary["blocked"] = waiting
         summary["ready_apis"] = len({r.job.name for r in jobs})
@@ -516,10 +533,11 @@ def run(store, client, control, summary, seconds):
         if not jobs:
             return "idle"
         denied = set()
+        executed = False
         for req in jobs:
             if (control / "supplement.pause").exists():
                 return "deferred"
-            if req.job.name in denied:
+            if req.job.name in denied or (req.job.name, req.job.variant) in denied:
                 continue
             bound.check()
             job = req.job
@@ -539,11 +557,23 @@ def run(store, client, control, summary, seconds):
             summary.update(at=now(), active=list(job.id), pages_seen=0, staged_rows=0)
             save_json(control / "supplement.json", summary)
             try:
-                guard = request_guard(bound, store.db, job, seconds)
-                fields, buckets, pages = collect(guard, req, meta[job.name])
-                state = publish(store, req, fields, buckets, pages)
-                summary["accepted_rows"] += sum(map(len, buckets.values()))
-                summary["accepted_partitions"] += len(buckets)
+                with history_slot(control, job.name) as acquired:
+                    if not acquired:
+                        summary["lock_skipped"] = summary.get("lock_skipped", 0) + 1
+                        summary.update(at=now(), active=None, staged_rows=0)
+                        save_json(control / "supplement.json", summary)
+                        continue
+                    if job.name in OVERSEAS_SHARED and published_since(store.db, req, queued_at):
+                        summary["published_since_queue_skipped"] = summary.get("published_since_queue_skipped", 0) + 1
+                        summary.update(at=now(), active=None, staged_rows=0)
+                        save_json(control / "supplement.json", summary)
+                        continue
+                    executed = True
+                    guard = request_guard(bound, store.db, job, seconds)
+                    fields, buckets, pages = collect(guard, req, meta[job.name])
+                    state = publish(store, req, fields, buckets, pages)
+                    summary["accepted_rows"] += sum(map(len, buckets.values()))
+                    summary["accepted_partitions"] += len(buckets)
             except RelayError as exc:
                 state = exc.kind
                 if state in ("deferred", "rate") and summary.get("pages_seen", 0) > 0:
@@ -551,13 +581,18 @@ def run(store, client, control, summary, seconds):
                     # beginning of every new run. Re-read later from page one.
                     store.record(job, state, pages=summary["pages_seen"])
                 if state not in STOP:
-                    denied.add(job.name)
+                    if job.name in VARIANTS and state in {"duplicate", "page_overlap"}:
+                        denied.add((job.name, job.variant))
+                    else:
+                        denied.add(job.name)
                     store.record(job, state)
             summary["outcomes"][state] += 1
             summary.update(at=now(), active=None, last=[*job.id, state], staged_rows=0)
             save_json(control / "supplement.json", summary)
             if state in STOP or state == "transient":
                 return state
+        if not executed:
+            return "deferred"
     return "deferred"
 
 

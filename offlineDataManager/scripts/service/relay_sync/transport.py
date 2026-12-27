@@ -139,6 +139,7 @@ class Client:
             raise RelayError("invalid")
         if sum(map(bool, (auction, minutes, supplement))) > 1:
             raise RelayError("invalid")
+        self.before_reserve = None
         self._pool = "minute" if minutes else "auction" if auction else "regular"
         if minutes:
             rpm, daily_cap = min(rpm, MINUTE_RPM), min(daily_cap, MINUTE_CAP)
@@ -227,6 +228,8 @@ class Client:
     def _reserve(self, name, rpm):
         # Commit each attempt before I/O. Never hold the lock during sleep or HTTP.
         while True:
+            if self.before_reserve is not None:
+                self.before_reserve()
             with self._transaction() as db:
                 now = time()
                 start = now - 86400 if self._pool == "minute" else _midnight(now)
