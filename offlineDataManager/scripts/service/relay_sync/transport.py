@@ -170,6 +170,13 @@ class Client:
                     raise_after REAL NOT NULL, last_error TEXT, error_at REAL)"""
                 )
 
+            if minutes:
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS minute_transient (
+                    api TEXT, reason TEXT, last_at REAL NOT NULL, failures INTEGER NOT NULL,
+                    PRIMARY KEY(api, reason))"""
+                )
+
     def close(self):
         self._session.close()
 
@@ -303,13 +310,21 @@ class Client:
                     return
             sleep(wait)
 
-    def _record(self, name, kind, retry_after):
+    def _record(self, name, kind, retry_after, *, reason=None):
         with self._transaction() as db:
             now = time()
             if self._pool in ("auction", "minute"):
                 self._feedback(db, name, kind, now, retry_after)
             scope, failures = "", 0
             if kind == "transient":
+                # Only fixed categories. Never persist request data or exception text.
+                if self._pool == "minute" and reason is not None:
+                    db.execute(
+                        """INSERT INTO minute_transient VALUES (?,?,?,1)
+                        ON CONFLICT(api,reason) DO UPDATE SET
+                        last_at=excluded.last_at, failures=minute_transient.failures+1""",
+                        (name, reason, now),
+                    )
                 row = db.execute(
                     """SELECT failures, until FROM gates
                     WHERE scope = '' AND kind = 'transient'"""
@@ -354,24 +369,33 @@ class Client:
             self._reserve(name, rpm)
             retry_after = ""
             timed_out = False
+            reason = None
             try:
                 response = self._session.post(
                     self._url, json=payload, timeout=self._timeout, allow_redirects=False
                 )
                 retry_after = getattr(response, "headers", {}).get("Retry-After", "")
                 result = _decode(response)
-            except requests.Timeout:
+            except requests.Timeout as exc:
                 kind, timed_out = "transient", True
+                reason = ("connect_timeout" if isinstance(exc, requests.ConnectTimeout)
+                          else "read_timeout" if isinstance(exc, requests.ReadTimeout)
+                          else "timeout")
             except (requests.exceptions.InvalidJSONError, ValueError, TypeError, OverflowError):
                 kind = "invalid"
-            except requests.RequestException:
+            except requests.RequestException as exc:
                 kind = "transient"
+                reason = "connection" if isinstance(exc, requests.ConnectionError) else "transport"
             except RelayError as exc:
                 kind = exc.kind
+                if kind == "transient":
+                    status = response.status_code
+                    reason = ("relay" if status == 200 else "http_408" if status == 408
+                              else "http_5xx")
             else:
                 self._record(name, None, "")
                 return result
-            self._record(name, kind, retry_after)
+            self._record(name, kind, retry_after, reason=reason)
             # Raise outside except blocks to avoid retaining a request exception as context.
             # A single broken connection should not idle all minute workers
             # until the next launchd cycle. Re-enter _reserve on every retry.

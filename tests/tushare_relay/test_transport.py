@@ -146,6 +146,31 @@ class TransportTests(unittest.TestCase):
         self.error(client, "rate", "stk_mins")
         assert self.post.call_count == 3
 
+    def test_minute_failure_categories_do_not_store_response_or_request_text(self):
+        client = self.client(minutes=True, rpm=180)
+        failures = [
+            (requests.ReadTimeout(TOKEN), "read_timeout"),
+            (requests.ConnectTimeout(TOKEN), "connect_timeout"),
+            (requests.ConnectionError(TOKEN), "connection"),
+            (response(status=503), "http_5xx"),
+            (response(status=408), "http_408"),
+            (response({"code": 502, "msg": TOKEN}), "relay"),
+            (requests.ReadTimeout(TOKEN), "read_timeout"),
+        ]
+        for failure, reason in failures:
+            self.post.side_effect = [failure, response()]
+            client.fetch("stk_mins", {"ts_code": "private"}, rpm=180)
+            with client._transaction() as db:
+                latest = db.execute(
+                    "SELECT reason FROM minute_transient ORDER BY last_at DESC LIMIT 1"
+                ).fetchone()
+                assert latest == (reason,)
+        with client._transaction() as db:
+            rows = db.execute("SELECT * FROM minute_transient").fetchall()
+            assert len(rows) == 6 and sum(r[3] for r in rows) == 7
+            assert all(v not in repr(rows) for v in (TOKEN, URL, "private"))
+            assert db.execute("SELECT count(*) FROM calls").fetchone() == (14,)
+
     def test_minute_transient_retry_stops_after_second_failure(self):
         client = self.client(minutes=True, rpm=180)
         self.post.side_effect = [requests.ConnectionError(TOKEN), response(status=503), response()]
