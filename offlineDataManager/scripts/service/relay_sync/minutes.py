@@ -596,9 +596,12 @@ def worker(root, control, db, dates, report, checkpoint, confirmed_ends=None, na
         return fetch_window(local.client, job, dates)
 
     for api in MINUTE_APIS:
+        # A requeued recovery job can still carry the previous publication's metadata.
         values = db.execute(
-            """SELECT count(*),sum(state='ok'),sum(n),sum(days),sum(short),sum(size),
-        sum(state!='ok' AND attempts>=3) FROM jobs WHERE api=?""",
+            """SELECT count(*),sum(state='ok'),
+                sum(n) FILTER (WHERE state='ok'),sum(days) FILTER (WHERE state='ok'),
+                sum(short) FILTER (WHERE state='ok'),sum(size) FILTER (WHERE state='ok'),
+                sum(state!='ok' AND attempts>=3) FROM jobs WHERE api=?""",
             (api,),
         ).fetchone()
         report[api] = dict(

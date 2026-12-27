@@ -260,6 +260,21 @@ def test_existing_post_delist_windows_are_reversible_and_do_not_hide_live_jobs(t
         assert db.execute("SELECT * FROM jobs ORDER BY id").fetchall() == before
 
 
+def test_checkpoint_excludes_prior_totals_for_requeued_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "outside_daily", lambda now: False)
+    report = {"outcomes": {}}
+    with closing(m.catalog(tmp_path)) as db:
+        db.executemany(
+            """INSERT INTO jobs(api,code,lo,hi,priority,state,n,days,short,size)
+               VALUES(?,?,'20251208','20251231',0,?,?,?,?,?)""",
+            [(m.STOCK, "A", "ok", 241, 1, 0, 100),
+             (m.STOCK, "B", "pending", 4338, 18, 1, 900)],
+        )
+        assert m.worker(tmp_path, tmp_path, db, [], report, lambda: None) == "deferred"
+    assert report[m.STOCK] == dict(planned=2, published=1, rows=241, symbol_days=1,
+                                   short_days=0, bytes=100, unresolved=0)
+
+
 def test_minute_sqlite_diagnostic_retains_code_without_sensitive_text():
     with closing(m.sqlite3.connect(":memory:")) as db:
         with pytest.raises(m.sqlite3.DatabaseError) as caught:
