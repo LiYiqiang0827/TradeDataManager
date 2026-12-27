@@ -17,7 +17,15 @@ ADJUSTED_OVERSEAS = {
     for series in ("adjfactor", "daily_adj")
     for direction in ("forward", "backward")
 }
+# Official index list https://tushare.pro/document/2?doc_id=468
+NANHUA = """NHAI.NH NHCI.NH NHECI.NH NHFI.NH NHII.NH NHMI.NH NHNFI.NH NHPMI.NH A.NH AG.NH
+AL.NH AP.NH AU.NH BB.NH BU.NH C.NH CF.NH CS.NH CU.NH CY.NH
+ER.NH FB.NH FG.NH FU.NH HC.NH I.NH J.NH JD.NH JM.NH JR.NH
+L.NH LR.NH M.NH ME.NH NI.NH P.NH PB.NH PP.NH RB.NH RM.NH
+RO.NH RS.NH RU.NH SC.NH SF.NH SM.NH SN.NH SP.NH SR.NH TA.NH
+TC.NH V.NH WR.NH WS.NH Y.NH ZN.NH""".split()
 SOURCES = {
+    "fut_index_daily": ("nanhua", "ts_code"),
     **{n: ("local_stock", "ts_code") for n in FINANCIAL},
     **{n: (n[:2] + "_basic", "ts_code") for n in OVERSEAS | ADJUSTED_OVERSEAS},
     "aichain_data": ("aichain_ind", "ts_code"),
@@ -98,6 +106,8 @@ def universe(db, root, source):
 
 def scopes(name, db, cache, today):
     source, field = SOURCES[name]
+    if source == "nanhua":
+        return [(code, "20150101", "99991231") for code in NANHUA]
     if source not in cache:
         path = db.execute("PRAGMA database_list").fetchone()[2]
         if not path:

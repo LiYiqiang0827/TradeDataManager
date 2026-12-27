@@ -108,6 +108,9 @@ class Store:
 
 def read(api, day, variant="", *, as_of=None, root=None):
     """One exact partition. as_of is the local acquisition cutoff, never the upstream event time."""
+    from .replay import SCOPED
+    if api in SCOPED and not variant:
+        raise ValueError(f"{api} requires a security or index code as variant")
     if api == "us_etf_daily" and not variant:
         raise ValueError("us_etf_daily requires ETF ts_code as variant; unscoped data includes equities")
     import pandas as pd
@@ -150,6 +153,9 @@ def read_range(api, start_date, end_date, variant="", *, as_of=None, root=None):
     """
     import pandas as pd
 
+    from .replay import SCOPED
+    if api in SCOPED and not variant:
+        raise ValueError(f"{api} requires a security or index code as variant")
     if api == "us_etf_daily" and not variant:
         raise ValueError("us_etf_daily requires ETF ts_code as variant; unscoped data includes equities")
 
@@ -200,7 +206,9 @@ def read_range(api, start_date, end_date, variant="", *, as_of=None, root=None):
     else:
         try:
             from .plan import catalog
-            columns = list(catalog()[api].get("columns", {}))
+            from . import replay
+            definition = replay.meta(api) if api in replay.RULES else catalog()[api]
+            columns = list(definition.get("columns", {}))
         except (KeyError, ValueError):
             columns = []
         frame = pd.DataFrame(columns=columns)

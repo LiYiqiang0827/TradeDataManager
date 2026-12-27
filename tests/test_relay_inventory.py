@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from coreClient.relay_inventory import get_relay_inventory
+from offlineDataManager.scripts.service.relay_sync import replay
 from offlineDataManager.scripts.service.relay_sync.plan import catalog
 
 
@@ -43,8 +44,9 @@ def offline(tmp_path):
 def test_relay_counts_published_heads_separately_from_latest_attempt(offline):
     result = get_relay_inventory(root=offline)
     assert result.api.is_unique
-    assert set(result.api) == set(catalog()) | {"stk_mins"}
+    assert set(result.api) == set(catalog()) | {"stk_mins"} | set(replay.RULES)
     by_api = result.set_index("api")
+    assert by_api.loc["shibor", "status"] == "unattempted"
     member = by_api.loc["ts_member"]
     assert member.status == "published"
     assert (member.published_partitions, member.published_rows) == (2, 22)

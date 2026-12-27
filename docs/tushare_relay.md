@@ -193,3 +193,29 @@ GROUP BY day,state ORDER BY day DESC;
 - 两个任务共用同一补充请求池及全局限额，独立进程不会增加预算。长分页先在内存校验，通过后才发布。历史任务要求已登记的 My Passport 在线且冷库存在。2026 年以前的载荷写入冷库，写后核验，版本与断点在内盘。断盘、空间不足、暂停或限频均不将未完成的请求记为成功。重新执行时跳过已发布分区。无事件、空表、隔离、字段错误及权限异常分别保留，需结合源端范围复核。
 - `.runtime/relay_control/history.json` 中 `coverage_at` 为当前轮的计划快照时间，`coverage` 按接口、日期或报告期及分组计数。`await_calendar` 需要市场日历，`closed` 是已确认休市，`unattempted` 尚未尝试。`outcomes` 按本轮请求计数，一次日历请求可发布多日。`review` 仅表示本轮没有可直接执行的任务。使用 `--plan` 刷新只读统计。监控输出 `monitor.json` 的 `history` 和 `supplement` 字段分别展示进程锁与停滞状态。
 - 已发布版本继续用 `get_relay_partition` 或 `get_relay_range` 从 TDM 读取。月度和季度使用精确分区键，例如 `get_relay_partition("cn_gdp", "2026Q1")`。早期公告、历史股票范围及旧板块名应单独审计，返回非空不能证明全历史齐全。
+
+## 扩展历史与原库核验
+
+在仓库根目录运行以下命令。前两个命令只读业务库，第三个命令输出独立清单。原始 CSV 使用本机盘点文件，仅需接口、名称、HTTP抽样三列。
+
+```bash
+.venv/bin/python -B tools/data_checks/audit_tushare_legacy.py
+.venv/bin/python -B -m offlineDataManager.scripts.service.relay_sync.history --plan
+.venv/bin/python -B tools/data_checks/report_tushare_history.py /path/to/接口明细.csv
+```
+
+- 原库扫描结果为 `.runtime/relay_control/legacy_coverage.json`。22 项原库中，13 项依据缺日、交易所或新闻来源缺口、早期未覆盖区间及异常行数生成补采请求。资金流向以同日行情数量的 90% 为复核阈值，融资融券明细与相邻有记录日比较。阈值只用于排查。事件、跨境休市和分组差异均可能产生合理空日。原库有变化时重新生成报告。
+- `history` 同时轮转 29 项扩展接口和上述 13 项补采。原库指数清单包含在 29 项内。可查询的日期从 2015 年开始，并随可用交易日历推进。新日期由同一历史任务补入。最近空日有一次延迟复查机会。日历缺失、档案盘离线、限频或日更时会让行。已经发布的日期和分组作为断点，空日与失败分别记录。扩展的 `extended` 统计只覆盖已经尝试的分区，`review_dates` 代表原库候选日期数。
+- 按代码补采时轮转不同证券，并穿插已尝试证券的早期数据。南华指数按[官方代码表](https://tushare.pro/document/2?doc_id=468)逐代码请求，保留源交易日期。港股持股明细使用同日汇总代码逐股请求，分组为 `disclosed-00005.HK` 等。披露数可能小于汇总人数，不能据此推断余下参与者。未分组的整日请求仍保留历史错误。
+- 首次业务拒绝的接口可通过 `.venv/bin/python -B -m offlineDataManager.scripts.service.relay_sync.eligibility` 单次复核。每次只请求样本，共用限频和暂停机制。结果写入 `eligibility.json`，已完成的检查会跳过。收到样本后需验证字段、请求范围和分页规则才能正式发布。业务拒绝无法证明该接口没有历史记录。
+- `.runtime/relay_control/history_inventory.csv` 汇总原库范围、中转发布状态、日期、行数和复测反馈。日期跨度不能证明中间无缺口。全市场、单证券、事件集和采集日快照有不同口径。实时接口不回放，个人操作与工具不加入下载队列。
+- Tushare 补采分区独立保存，沿用冷热分盘及校验机制。原库读取函数仍返回原库版本。查询补采数据请使用下列接口，勿把原库和补采同日数据直接相加。
+
+```python
+from coreClient.data_provider import get_relay_inventory, get_relay_partitions, get_relay_range
+
+overview = get_relay_inventory(["moneyflow", "shibor", "ccass_hold_detail"])
+keys = get_relay_partitions("fut_index_daily", "20180101", "20181231")
+copper = get_relay_range("fut_index_daily", "20180101", "20181231", variant="CU.NH")
+reported = get_relay_range("ccass_hold_detail", "20261225", "20261225", variant="disclosed-00005.HK")
+```

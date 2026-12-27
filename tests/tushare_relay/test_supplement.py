@@ -227,7 +227,7 @@ def test_large_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypat
 def test_kofia_one_day_still_rejects_overlap(tmp_path, name):
     with closing(s.Store(tmp_path)) as store:
         req = s.candidates(store.db, CLOCK, [], CLOCK.date(), {name: s.SPECS[name]})[0]
-        assert req.job.params == {"trade_date": "20260106"}
+        assert req.job.params == {"start_date": "20260106", "end_date": "20260106"}
         assert req.dates == ("20260106",)
         client = Mock()
         fields = ["trade_date", "company_name"]

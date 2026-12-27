@@ -24,7 +24,7 @@ def history_slot(control, api: str):
     the relay control directory so the daily history and supplement processes
     can coordinate without blocking or holding a lock during queue construction.
     """
-    if api not in OVERSEAS_SHARED:
+    if api not in OVERSEAS_SHARED and api != "ccass_hold_detail":
         yield True
         return
     path = Path(control) / f"history-{api}.lock"

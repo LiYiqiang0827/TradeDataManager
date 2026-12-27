@@ -187,13 +187,24 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
     sources = {}
     specs = SPECS if specs is None else specs
     seen = latest(db)
+    from .scope_progress import progress_by_scope
+    scope_progress = progress_by_scope(seen)
+
+    def partition_eligible(previous, day, spec):
+        if spec.kind == "snapshot" and previous:
+            state, checked = previous
+            elapsed = (clock - datetime.fromisoformat(checked)).total_seconds()
+            if state in ("ok", "no_event", "empty"):
+                return elapsed >= 6 * 3600
+        return eligible(previous, day, spec.kind, clock)
+
     by_api = defaultdict(list)
     for (api, day, variant), (state, checked) in seen.items():
         # An old unscoped request rejected by the source does not block a new
         # company-specific contract. Keep the original event for audit.
         if not variant and api in SOURCES and state == "invalid":
             continue
-        if not variant and api == "dc_concept_cons" and state == "page_limit":
+        if not variant and api in ("dc_concept_cons", "ccass_hold_detail") and state == "page_limit":
             # Local page ceiling applies to the unscoped query only.
             continue
         if not variant and api == "us_basic" and state == "duplicate":
@@ -225,49 +236,82 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
             dates = tuple(day for day in dates if day.endswith(("0630", "1231")))
         if name == "hk_tradecal" and cutoff < clock.date():
             dates = (ymd(clock.date()), *dates)
+        if name == "ccass_hold_detail":
+            from .page_recovery import next_detail
+            root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+            req, _ = next_detail(db, root)
+            if req:
+                queue.append(((bool(last), last, len(FIRST), name, req.job.variant), req))
+            else:
+                waiting[name] = "needs_ccass_hold"
+            continue
         if name == "dc_concept_cons":
             theme = next_theme(db, dates, seen, clock, waiting)
             if theme:
                 i, day, code = theme
                 req = build_request(name, spec, (day,), code, {"theme_code": code})
-                queue.append(((bool(last), i > 0, last, len(FIRST), name, code), req))
+                queue.append(((bool(last), last, len(FIRST), name, code), req))
             continue
         if name == "fina_indicator":
             retry = legacy_indicator(db, spec, cutoff)
             if retry:
-                queue.append(((bool(last), False, last, len(FIRST), name, retry.job.variant), retry))
+                queue.append(((bool(last), last, len(FIRST), name, retry.job.variant), retry))
                 continue
         if name in SOURCES:
+            from .scope_progress import (
+                annual_batch, earlier_turn, fair_scope_order, older_candidate,
+            )
+
             choices = scopes(name, db, sources, ymd(clock.date()))
             if not choices:
                 waiting[name] = "needs_" + SOURCES[name][0]
                 continue
-            available = False
-            for i, day in enumerate(dates):
-                for variant, start, end in choices:
+            ordered = fair_scope_order(name, choices, scope_progress)
+            limit = 120 if name in FINANCIAL or name in OVERSEAS else {"symbol_date": 4, "date_range": 31}.get(spec.kind, 1)
+            if name == "fut_index_daily":
+                limit = 366
+
+            normal = None
+            for variant, start, end in ordered:
+                for i, day in enumerate(dates):
                     if spec.kind != "snapshot" and not start <= day <= end:
                         continue
-                    if not eligible(seen.get((name, day, variant)), day, spec.kind, clock):
+                    if not partition_eligible(seen.get((name, day, variant)), day, spec):
                         continue
-                    batch = [day]
-                    limit = 120 if name in FINANCIAL or name in OVERSEAS else {"symbol_date": 4, "date_range": 31}.get(spec.kind, 1)
-                    for d in dates[i+1:i+limit]:
-                        if d[:4] != day[:4] or d < start or (name, d, variant) in seen:
-                            break
-                        batch.append(d)
-                    req = build_request(name, spec, tuple(batch), variant, {SOURCES[name][1]: variant})
-                    rank = FIRST.index(name) if name in FIRST else len(FIRST)
-                    queue.append(((bool(last), i > 0, last, rank, name, variant), req))
-                    available = True
+                    batch = ((day,) if spec.kind == "snapshot" else
+                             annual_batch(dates, i, start, end, seen, name, variant, limit))
+                    if not batch:
+                        continue
+                    normal = (variant, batch, i)
                     break
-                if available:
+                if normal:
                     break
+
+            # Every fourth accepted window is reserved for an older gap in a
+            # scope that already has recent accepted data. When no recent work
+            # remains, history proceeds without waiting for the cadence.
+            recent_span = min(5, len(dates))
+            recent_available = bool(normal and normal[2] < recent_span)
+            chosen = normal
+            if spec.kind != "snapshot" and earlier_turn(db, name, dates, recent_available):
+                older = older_candidate(
+                    ordered, dates, seen, name, clock,
+                    lambda previous, day: partition_eligible(previous, day, spec), limit,
+                    recent_count=recent_span,
+                )
+                if older:
+                    chosen = older
+            if chosen:
+                variant, batch, _ = chosen
+                req = build_request(name, spec, batch, variant, {SOURCES[name][1]: variant})
+                rank = FIRST.index(name) if name in FIRST else len(FIRST)
+                queue.append(((bool(last), last, rank, name, variant), req))
             continue
         split = policy_retry_days(db, seen) if name == "npr" else set()
         param, variants = VARIANTS.get(name, ("", [""]))
         for variant in variants:
             for i, day in enumerate(dates):
-                if not eligible(seen.get((name, day, variant)), day, spec.kind, clock):
+                if not partition_eligible(seen.get((name, day, variant)), day, spec):
                     continue
                 batch = [day]
                 if spec.kind == "date_range" and day not in split:
@@ -278,9 +322,15 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
                 fixed = {param: variant} if param else {}
                 req = build_request(name, spec, tuple(batch), variant, fixed)
                 rank = FIRST.index(name) if name in FIRST else len(FIRST)
-                queue.append(((bool(last), i > 0, last, rank, name, variant), req))
+                queue.append(((bool(last), last, rank, name, variant), req))
                 break
     return [r for _, r in sorted(queue, key=lambda x: (x[1].kind != "realtime_no_history", x[0]))]
+
+
+# Larger pages are still subject to the same per-API and shared request quotas.
+# Probe the next offset on a short response as the relay may impose a lower cap.
+LARGE_PAGES = {"ccass_hold_detail": 6000, "ccass_hold": 5000, "us_daily": 6000,
+               "us_daily_adj": 8000, "us_adjfactor": 15000}
 
 
 def collect(client, req, meta, max_pages=400):
@@ -291,10 +341,12 @@ def collect(client, req, meta, max_pages=400):
     # The CZCE multi-page endpoint can repeat rows between offsets.
     # Its documented 10k contract fits a complete exchange in a single call.
     size = 10000 if job.name == "fut_basic" else min(1000, meta["page"])
+    size = LARGE_PAGES.get(job.name, size)
     fields = None
     # Default projections can omit quote identifiers or report versions.
     # Ask for the catalogued columns and verify the response on every page.
-    requested = ",".join(meta["columns"]) if job.name == "bc_bestotcqt" else job.fields
+    full_projection = {"bc_bestotcqt", "bc_otcqt", "fut_wsr"}
+    requested = ",".join(meta["columns"]) if job.name in full_projection else job.fields
     if job.name == "fina_indicator":
         # Request the version and other key fields first, retaining the full projection.
         requested = ",".join(dict.fromkeys([*meta["key"], *meta["columns"]]))
@@ -316,7 +368,7 @@ def collect(client, req, meta, max_pages=400):
             raise RelayError("truncated")
         if not cols or len(set(cols)) != len(cols) or len(rows) > size:
             raise RelayError("schema")
-        if job.name == "bc_bestotcqt" and not set(meta["columns"]).issubset(cols):
+        if job.name in full_projection and not set(meta["columns"]).issubset(cols):
             raise RelayError("fields")
         if fields is None:
             fields = cols
@@ -372,7 +424,8 @@ def collect(client, req, meta, max_pages=400):
             buckets[day].append(row)
         more = hint is True
         if not more and len(rows) < size:
-            break
+            if job.name not in LARGE_PAGES or (hint is False and len(rows) < 100):
+                break
     else:
         raise RelayError("page_limit")
     if job.name in ("fut_inv_weekly", "balancesheet", "income", "cashflow", "fina_indicator") and buckets:
@@ -395,6 +448,30 @@ def collect(client, req, meta, max_pages=400):
                     for row in rows}
             if len(keys) != len(rows):
                 raise RelayError("duplicate")
+    if job.name in LARGE_PAGES and buckets:
+        keys = ["ts_code", "col_participant_id"] if job.name == "ccass_hold_detail" else ["ts_code"]
+        if not set(keys).issubset(fields):
+            raise RelayError("fields")
+        indices = [fields.index(k) for k in keys]
+        for rows in buckets.values():
+            identities = {tuple(r[i] for i in indices) for r in rows}
+            if job.name == "ccass_hold_detail" and job.variant.startswith("disclosed-"):
+                # One named row can have a null participant ID. Keep that
+                # source row unchanged, but never merge multiple missing IDs.
+                unnamed = [r for r in rows if r[indices[1]] in (None, "")]
+                if unnamed:
+                    if len(unnamed) != 1 or "col_participant_name" not in fields or not str(
+                            unnamed[0][fields.index("col_participant_name")] or "").strip():
+                        raise RelayError("duplicate_key")
+                    identities = {(code, pid if pid not in ("", None) else ("unassigned",))
+                                  for code, pid in identities}
+            if any(None in key or "" in key for key in identities) or len(identities) != len(rows):
+                raise RelayError("duplicate_key")
+    if job.name == "fut_index_daily" and buckets:
+        if not job.variant or job.params.get("ts_code") != job.variant or "close" not in fields:
+            raise RelayError("scope_ts_code")
+        if any(len(rows) != 1 for rows in buckets.values()):
+            raise RelayError("duplicate_key")
     if job.name == "us_etf_daily" and any(len(rows) != 1 for rows in buckets.values()):
         raise RelayError("duplicate")
     if job.name == "dc_concept_cons" and buckets:
@@ -563,7 +640,7 @@ def run(store, client, control, summary, seconds):
                         summary.update(at=now(), active=None, staged_rows=0)
                         save_json(control / "supplement.json", summary)
                         continue
-                    if job.name in OVERSEAS_SHARED and published_since(store.db, req, queued_at):
+                    if (job.name in OVERSEAS_SHARED or job.name == "ccass_hold_detail") and published_since(store.db, req, queued_at):
                         summary["published_since_queue_skipped"] = summary.get("published_since_queue_skipped", 0) + 1
                         summary.update(at=now(), active=None, staged_rows=0)
                         save_json(control / "supplement.json", summary)
@@ -571,6 +648,13 @@ def run(store, client, control, summary, seconds):
                     executed = True
                     guard = request_guard(bound, store.db, job, seconds)
                     fields, buckets, pages = collect(guard, req, meta[job.name])
+                    if job.name == "ccass_hold_detail":
+                        from .page_recovery import validate
+                        summary_frame = read("ccass_hold", job.day, root=store.root)
+                        total = summary_frame.loc[summary_frame.ts_code == job.params["ts_code"], "hold_nums"]
+                        if len(total) != 1:
+                            raise RelayError("participant_count")
+                        validate(req, buckets, int(total.iloc[0]))
                     state = publish(store, req, fields, buckets, pages)
                     summary["accepted_rows"] += sum(map(len, buckets.values()))
                     summary["accepted_partitions"] += len(buckets)

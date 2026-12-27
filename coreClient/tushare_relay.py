@@ -75,4 +75,5 @@ def get_relay_schema(api):
             mode="minutes",
             doc="https://tushare.pro/document/2?doc_id=370",
         )
-    return catalog()[api]
+    from offlineDataManager.scripts.service.relay_sync import replay
+    return replay.meta(api) if api in replay.RULES else catalog()[api]

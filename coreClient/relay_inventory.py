@@ -8,6 +8,7 @@ import sqlite3
 import pandas as pd
 
 from coreClient._paths import offline_data_dir
+from offlineDataManager.scripts.service.relay_sync import replay
 from offlineDataManager.scripts.service.relay_sync.plan import catalog, default_names
 from offlineDataManager.scripts.service.relay_sync.transport import MINUTE_APIS
 from offlineDataManager.scripts.service.relay_sync.remaining_specs import SPECS
@@ -93,6 +94,8 @@ def get_relay_inventory(api=None, *, root=None):
         if names is not None and not any((name in MINUTE_APIS) == minutes for name in names):
             continue
         data = _snapshot(base / ("tushare_" + source) / "catalog.sqlite3", minutes)
+        if not minutes:
+            meta.update({n: replay.meta(n) for n in replay.RULES})
         for name in sorted(set(meta) | set(data or {})):
             if (name in MINUTE_APIS) != minutes or (names is not None and name not in names):
                 continue
@@ -110,6 +113,13 @@ def get_relay_inventory(api=None, *, root=None):
                 date_field="trade_time" if minutes else spec.date_key if spec else None,
                 coverage_note=spec.reason if spec else info.get("note"),
             )
+            if name == "ccass_hold_detail":
+                row.update(partition_scope="disclosed-<ts_code>",
+                           coverage_note="单股披露行，参与者数可能少于同日汇总。请勿当作整日或全部参与者。")
+            if name in replay.RULES:
+                key = replay.RULES[name][1]
+                row.update(schedule=info["mode"], date_field=key, partition_scope=(
+                    "index_code" if name == "index_weight" else "ts_code" if name in replay.SCOPED else "variant"))
             if data is None:
                 row["status"] = "unavailable"
             else:
@@ -139,7 +149,7 @@ def get_relay_partitions(api, start_date, end_date, *, root=None):
         return raw
 
     lo, hi = key(start_date), key(end_date)
-    if lo > hi or not isinstance(api, str) or api not in set(catalog()) | set(MINUTE_APIS):
+    if lo > hi or not isinstance(api, str) or api not in set(catalog()) | set(MINUTE_APIS) | set(replay.RULES):
         raise ValueError("unknown API or invalid range")
     base = Path(root).expanduser() if root is not None else offline_data_dir()
     minute = api in MINUTE_APIS

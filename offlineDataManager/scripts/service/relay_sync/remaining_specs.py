@@ -55,6 +55,10 @@ def rule(api, meta):
     if api in {"cb_price_chg", "cb_rating", "cb_rate"}:
         return make("snapshot", "", dict(ts_code="{code}"), "snapshot",
                     "按转债代码采集完整事件集快照，事件日期与抓取日期分开。")
+    if api == "fut_index_daily":
+        return make("date_range", "trade_date",
+                    dict(ts_code="{code}", start_date="{day}", end_date="{day}"), "other",
+                    "按南华指数代码分别查询，交易日分区，空响应仅代表本次区间未返回。")
     if api == "fut_weekly_detail":
         return make("weekly", "week", {"week": "{week}"}, note="按报告周查询并核对周编号。")
     if api == "aichain_data":
@@ -96,7 +100,7 @@ def rule(api, meta):
     if api in {"fund_aum_amc_kofia", "stk_trend_kofia"}:
         # Multi-day queries produced duplicate rows. Keep offset and
         # duplicate checks intact, but isolate each source date.
-        return make("daily_date", "trade_date", {"trade_date": "{day}"})
+        return make("daily_date", "trade_date", {"start_date": "{day}", "end_date": "{day}"})
     if api in ranges or api.endswith("_kofia") or api in (
         "us_bp", "us_hs", "us_rs", "us_ppi", "us_unemployment", "us_pmi", "us_pce"
     ):

@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import time
 
-from . import archive
+from . import archive, replay
 from .auction import BASE, START, Guard, credentials, save_json
 from .history_lock import OVERSEAS_SHARED, history_slot
 from .monitor import is_running, quota, read_db
@@ -249,12 +249,29 @@ def still_needed(db, req):
             return False
         prev = db.execute("SELECT state,checked_at FROM events WHERE api=? AND day=? AND variant=? "
                           "ORDER BY id DESC LIMIT 1", key).fetchone()
-        if not ready(prev, datetime.now(CST)):
+        clock = datetime.now(CST)
+        if req.job.name in replay.RULES and replay.retry_empty(day, prev, clock):
+            continue
+        if not ready(prev, clock):
             return False
     return True
 
 
-def run(store, client, control, report, limit=None):
+def combined_plan(db, root, clock, *, disabled=(), include_replay=True):
+    queue, stats = backlog(db, root, clock, disabled=disabled)
+    if not include_replay:
+        return queue, stats, {}
+    extra, extended = replay.candidates(db, root, clock)
+    merged = []
+    for req in extra:
+        if req.job.name not in disabled:
+            merged.append(req)
+            merged.extend(queue[:3])
+            del queue[:3]
+    return merged + queue, stats, extended
+
+
+def run(store, client, control, report, limit=None, *, include_replay=False):
     meta = catalog()
     deadline = time.monotonic() + 25 * 60
     guard = HistoryGuard(client, store.root, control, deadline, report)
@@ -273,7 +290,9 @@ def run(store, client, control, report, limit=None):
             if not scope:
                 return kind
             denied.add(scope)
-        queue, stats = backlog(store.db, store.root, clock, disabled=denied)
+        queue, stats, extended = combined_plan(store.db, store.root, clock, disabled=denied,
+                                                include_replay=include_replay)
+        report["extended"] = extended
         report.update(coverage=stats, coverage_at=now(), ready=len(queue), state="running",
                       history_end=ymd(bounds(store.db)))
         if not queue:
@@ -291,7 +310,10 @@ def run(store, client, control, report, limit=None):
                     # Give grouped constituent calls a full slot, including near rotation.
                     if job.name in MEMBERS:
                         guard.until = max(deadline, time.monotonic() + 40 * 60)
-                    state = execute(store, guard, req, meta[job.name])
+                    if job.name in replay.RULES:
+                        state = replay.execute(store, guard, req)
+                    else:
+                        state = execute(store, guard, req, meta[job.name])
                 except RelayError as exc:
                     state = exc.kind
                     if state in STOP:
@@ -326,8 +348,8 @@ def main():
         raise ValueError("missing catalog")
     if args.plan:
         with read_db(root / "catalog.sqlite3") as db:
-            queue, stats = backlog(db, root, datetime.now(CST))
-            print(encode(dict(history_end=ymd(bounds(db)), coverage=stats,
+            queue, stats, extended = combined_plan(db, root, datetime.now(CST))
+            print(encode(dict(history_end=ymd(bounds(db)), coverage=stats, extended=extended,
                               next=[q.job.id for q in queue])))
         return 0
     with (control / "history.lock").open("a") as lock:
@@ -341,7 +363,7 @@ def main():
                 credentials(control.parent / "relay.url"), credentials(control.parent / "relay.token"),
                 control, supplement=True, rpm=SUPPLEMENT_RPM, daily_cap=SUPPLEMENT_CAP,
             )) as client:
-                report["state"] = run(store, client, control, report, args.limit)
+                report["state"] = run(store, client, control, report, args.limit, include_replay=True)
         except RelayError as exc:
             report["state"] = exc.kind
         except Exception as exc:
