@@ -161,14 +161,18 @@ def test_rate_interrupted_pages_yield_to_unattempted_sources(tmp_path):
                           checked + timedelta(minutes=31))
 
 
-@pytest.mark.parametrize("name", ["dc_concept_cons", "ths_member"])
-def test_theme_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypatch, name):
+@pytest.mark.parametrize("name,threshold", [
+    ("dc_concept_cons", 100), ("ths_member", 100), ("ccass_hold_detail", 50),
+])
+def test_large_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypatch, name, threshold):
     with closing(s.Store(tmp_path)) as store:
         bound = s.ProgressGuard(Mock(), tmp_path, tmp_path, 1500)
         bound.progress = {}
         job = s.Job(name, "20260106", {"trade_date": "20260106"})
         assert s.request_guard(bound, store.db, job, None) is bound
-        store.record(job, "deferred", pages=124)
+        store.record(job, "deferred", pages=threshold - 1)
+        assert s.request_guard(bound, store.db, job, None) is bound
+        store.record(job, "deferred", pages=threshold)
         assert s.request_guard(bound, store.db, job, 1500) is bound
         other = s.Job("dc_concept", job.day, job.params)
         assert s.request_guard(bound, store.db, other, None) is bound

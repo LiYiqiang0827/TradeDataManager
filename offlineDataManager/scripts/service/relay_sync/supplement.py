@@ -384,11 +384,14 @@ def request_guard(bound, db, job, seconds):
     # The shared request budget can push large constituent queries past a
     # 25-minute rotation. Grant one request enough time for the 400-page
     # ceiling. Explicit CLI deadlines and all per-page safeguards still apply.
-    if seconds is not None or job.variant or job.name not in {"dc_concept_cons", "ths_member"}:
+    # CCASS detail is capped locally at 5 rpm, half the constituent
+    # query rate. 50 pages therefore represent the same minimum work.
+    threshold = {"dc_concept_cons": 100, "ths_member": 100, "ccass_hold_detail": 50}.get(job.name)
+    if seconds is not None or job.variant or threshold is None:
         return bound
     large = db.execute(
-        "SELECT 1 FROM latest WHERE api=? AND pages>=100 "
-        "AND state IN ('deferred','rate','ok') LIMIT 1", (job.name,)
+        "SELECT 1 FROM latest WHERE api=? AND pages>=? "
+        "AND state IN ('deferred','rate','ok') LIMIT 1", (job.name, threshold)
     ).fetchone()
     if not large:
         return bound
