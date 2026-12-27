@@ -7,7 +7,9 @@ const time = t => t ? t.substring(0,19).replace("T"," ") : "—";
 const short = v => v>=10000 ? (v/10000).toFixed(1)+"万" : fmt(Math.round(v));
 const needsReview = x => !x.localBars && (x.status === "待复核" || x.errors > 0);
 const checked = x => ["已查完","已覆盖","下载结束"].includes(x.status);
-const dateRange = r => '<span class="range"><span>开始　'+date(r.start)+'</span><span>结束　'+date(r.end)+'</span></span>';
+const hasRange = r => r.start && r.end;
+const dateRange = r => hasRange(r)?'<span class="range"><span>开始　'+esc(date(r.start))+'</span><span>结束　'+esc(date(r.end))+'</span></span>':r.snapshot?"快照":"—";
+const rangeText = r => hasRange(r)?date(r.start)+" 至 "+date(r.end):r.snapshot?"快照无起止日":"暂无数据日期";
 const pct = x => x.goal ? (x.checked*100/x.goal).toFixed(1)+"%" : "—";
 const track = x => '<div class="track"><span style="width:'+pct(x)+'"></span></div>';
 const badge = x => '<span class="badge '+(checked(x)?"bDone":x.status==="下载中"?"bLive":x.status==="待复核"?"bWarn":"")+'">'+esc(x.status)+'</span>';
@@ -33,7 +35,7 @@ function renderSummary(){
  $("active").innerHTML=multi?renderLanes(s):'<div class="flex overline"><span>当前任务　<b>'+(a?String(a.index).padStart(3,"0")+' / '+all.length:"—")+'</b></span><span class="led '+(good?"":"idle")+'">'+esc(s.state)+'</span></div>'+
  (a?'<div><div class="name">'+esc(a.title)+'</div><div class="code">'+esc(a.api)+'　/　'+esc(s.groups[a.group].name)+'</div></div>'+
  '<div><div class="progressInfo"><span class="percent">'+(a.goal?pct(a):fmt(a.count))+'</span><span>'+(a.goal?fmt(a.checked)+' / '+fmt(a.goal)+' '+a.unit:"已发布分区 · 目标待核")+'</span></div>'+
- (a.goal?track(a):"")+'<small>首末分区　'+date(a.start)+' 至 '+date(a.end)+'</small></div>'+
+ (a.goal?track(a):"")+'<small>数据范围　'+esc(rangeText(a))+'</small></div>'+
  '<div class="facts"><div><small>累计入库行数</small><b>'+fmt(a.rows)+'</b></div><div><small>下载线程</small><b>'+s.workers+'</b></div><div><small>最近检查</small><b>'+time(a.last).slice(-8)+'</b></div></div>':'<p>等待历史队列开始下一批</p>');
  const check=s.preflight;
  $("presence").hidden=!check?.at;
@@ -69,6 +71,13 @@ function draw(){
  };
  svg.onpointerleave=()=>$("tip").hidden=true;
 }
+function progressCell(r){
+ if(r.localBars)return "由日线计算";
+ if(!r.goal)return fmt(r.count)+' 个分区<small>'+(r.legacy!=null?"原库补缺":"目标待核")+'</small>';
+ const progress='<strong>'+pct(r)+'</strong>'+track(r)+'<small>'+fmt(r.checked)+' / '+fmt(r.goal)+' '+r.unit+'</small>';
+ if(!checked(r)||!hasRange(r))return progress;
+ return '<span class="rangeMobile">'+dateRange(r)+'</span><div class="rangeDesktop">'+(r.status==="下载结束"?"—":progress)+'</div>';
+}
 function renderList(){
  const q=$("search").value.trim().toLowerCase(), status=$("status").value;
  const ok=x=>(!q||(x.title+" "+x.api).toLowerCase().includes(q))&&(status==="全部状态"||x.status===status||(status==="待复核"&&needsReview(x)));
@@ -83,7 +92,7 @@ function renderList(){
  $("found").textContent=showing.length+" 项";
  $("table").innerHTML=showing.slice(index*PER,index*PER+PER).map(r=>
   '<tr data-api="'+r.api+'" class="'+(r.status==="下载中"?"current":"")+'"><td><button class="namebtn">'+esc(r.title)+'</button><small class="code">'+esc(r.api)+'</small></td><td>'+badge(r)+(r.errors&&!r.localBars?'<small class="amber">'+fmt(r.errors)+' 待核</small>':"")+'</td><td><div class="mini">'+
-  (r.status==="下载结束"?'<span class="rangeMobile">'+dateRange(r)+'</span><span class="rangeDesktop">—</span>':r.localBars?"由日线计算":r.goal?'<strong>'+pct(r)+'</strong>'+track(r)+'<small>'+fmt(r.checked)+' / '+fmt(r.goal)+' '+r.unit+'</small>':fmt(r.count)+' 个分区<small>'+(r.legacy!=null?"原库补缺":"目标待核")+'</small>')+
+  progressCell(r)+
   '</div></td><td class="num">'+fmt(r.rows)+'</td><td>'+dateRange(r)+'</td><td class="num">'+fmt(r.calls)+'</td><td class="arrow">›</td></tr>').join("")||'<tr><td colspan="7" class="empty">未找到匹配的接口</td></tr>';
  $("footnote").textContent="已发布 "+fmt(showing.reduce((n,r)=>n+r.rows,0))+" 行 · 点击接口查看详情";
  $("pagination").innerHTML='<button id="prev" '+(index===0?"disabled":"")+'>上一页</button> '+(index+1)+' / '+pages+' <button id="next" '+(index+1>=pages?"disabled":"")+'>下一页</button>';
@@ -100,14 +109,14 @@ function showDetail(){
   if(!$("detail").open)$("detail").showModal();
   return;
  }
- const fields=[["所属大类",data.groups[r.group].name],["核查进度",r.goal?fmt(r.checked)+" / "+fmt(r.goal)+" "+r.unit:"暂无可靠分母"],["已发布行数",fmt(r.rows)],["已发布分区",fmt(r.count)],["首末分区",date(r.start)+" 至 "+date(r.end)],["无事件分区",fmt(r.empty)],["异常或空返回",fmt(r.errors)],["当前请求量",r.calls+" 次/分"],["最近检查",time(r.last)]];
+ const fields=[["所属大类",data.groups[r.group].name],["核查进度",r.goal?fmt(r.checked)+" / "+fmt(r.goal)+" "+r.unit:"暂无可靠分母"],["已发布行数",fmt(r.rows)],["已发布分区",fmt(r.count)],["数据范围",rangeText(r)],["无事件分区",fmt(r.empty)],["异常或空返回",fmt(r.errors)],["当前请求量",r.calls+" 次/分"],["最近检查",time(r.last)]];
  if(r.error)fields.push(["待核原因",({empty:"接口返回空数据",permission:"权限不足",page_overlap:"分页数据重叠",invalid:"参数或业务错误",schema:"字段结构不符",deferred:"等待续传",duplicate:"重复记录",quarantine_count:"数量校验未通过"})[r.error]||r.error]);
  if(r.dates?.length)fields.push(["待核分区示例",r.dates.map(date).join("、")]);
  if(r.internal!=null)fields.push(["启动前内盘 / 外盘",fmt(r.internal)+" / "+fmt(r.external)+" 个中转分区"]);
  if(r.originalKeys!=null)fields.push(["可复用的原库记录",fmt(r.originalKeys)+" 个代码与日期组合"]);
  if(r.legacy!=null)fields.push(["原库另计",fmt(r.legacy)+" 行"]);
  if(r.page)fields.push(["文档单页上限",fmt(r.page)+" 行"]);
- $("content").innerHTML='<h2>'+esc(r.title)+'　'+badge(r)+'</h2><div class="code">'+esc(r.api)+'</div><dl>'+fields.map(([k,v])=>'<dt>'+k+'</dt><dd>'+esc(v)+'</dd>').join("")+'</dl><p>'+(r.since?'按来源起始日 '+date(r.since)+' 起算。':'')+'空响应和无事件单独统计。已发布分区的首末日期不能证明中间没有缺口。'+(r.doc?' <a target="_blank" rel="noreferrer" href="https://tushare.pro/document/2?doc_id='+r.doc+'">官方接口说明 ↗</a>':"")+'</p>';
+ $("content").innerHTML='<h2>'+esc(r.title)+'　'+badge(r)+'</h2><div class="code">'+esc(r.api)+'</div><dl>'+fields.map(([k,v])=>'<dt>'+k+'</dt><dd>'+esc(v)+'</dd>').join("")+'</dl><p>'+(r.since?'目标从 '+esc(date(r.since))+' 起算。':'')+(r.snapshot?'快照不代表历史覆盖。':'数据起止不保证区间完整。')+(r.doc?' <a target="_blank" rel="noreferrer" href="https://tushare.pro/document/2?doc_id='+r.doc+'">官方接口说明 ↗</a>':"")+'</p>';
  if(!$("detail").open)$("detail").showModal();
 }
 async function refresh(){

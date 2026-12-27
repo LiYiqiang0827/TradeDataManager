@@ -79,8 +79,13 @@ def ready(prev, clock):
 
 def empty_review(db, key, prior):
     name, day, variant = key
-    if not prior or prior[0] != "empty" or name not in SOURCE_START or day < SOURCE_START[name]:
+    if not prior or prior[0] != "empty" or name not in SOURCE_START:
         return False
+    if day < SOURCE_START[name]:
+        from .history_bounds import read_bounds
+        verified = read_bounds(db, name).get(name, {}).get("floor")
+        if not verified or day < verified:
+            return False
     return db.execute(
         "SELECT COUNT(*) FROM events WHERE api=? AND day=? AND variant=? AND state='empty'",
         key).fetchone()[0] == 1
@@ -149,7 +154,7 @@ def validate_factor_review(store, job, fields, rows):
         raise RelayError("factor_conflict")
 
 
-def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, session=None, parallel=False):
+def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, session=None, parallel=False, bound=None):
     """Count all main targets. Prefetch only independent dates of a single API."""
     end = bounds(db)
     names = (historical_apis() | OVERSEAS_SHARED) if names is None else set(names)
@@ -191,12 +196,28 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
             dates = sorted(periods[name], reverse=True)
         else:
             dates = natural if name in EVENTS or name in OVERSEAS_SHARED else opened
+        original = len(dates)
+        if bound:
+            from .history_bounds import oldest_windows, prioritize
+            if name in PERIODS:
+                # Keep the existing full multi-year month/quarter request.
+                from .history_batch import RANGES
+                if name not in RANGES:
+                    dates = sorted(dates)
+            elif name in CALENDARS or name in ("new_share", "stock_st"):
+                floor = bound.get("floor", "")
+                dates = oldest_windows([d for d in dates if d >= floor],
+                                       31 if name in CALENDARS else 366)
+            else:
+                dates = prioritize(dates, bound)
         variants = ("",) if name in PERIODS or name in OVERSEAS_SHARED else tuple(
             j.variant for j in dated_jobs(name, end, [])
         )
         counts = Counter()
         prefetch = parallel and len(names) == 1 and name in history_pool.INDEPENDENT
-        since = SOURCE_START.get(name) if prefetch else None
+        since = SOURCE_START.get(name) if prefetch and not bound else None
+        if len(dates) < original:
+            counts["before_source"] = original - len(dates)
         if since and any(api == name and d < since for api, d, _ in accepted):
             since = None
         probed = set()
@@ -245,7 +266,7 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
                     batch = [day]
                     if name in CALENDARS:
                         for older in dates[i+1:i+31]:
-                            if (older[:4] != day[:4] or (name, older, "") in previous
+                            if (older >= batch[-1] or older[:4] != day[:4] or (name, older, "") in previous
                                     or (name, older, "") in accepted):
                                 break
                             batch.append(older)
@@ -266,6 +287,10 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
                         chosen = None
         if chosen:
             queue.append(chosen)
+        if (bound and bound.get("state") == "awaiting_publication" and queue
+                and queue[0].job.day == bound["candidate"]):
+            # Replan with the confirmed floor before filling a parallel window.
+            del queue[1:]
         stats[name] = dict(counts)
     return queue, stats
 
@@ -409,7 +434,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
         if sequence:
             if is_running(control, "supplement.lock"):
                 return "deferred"
-            queue = sequence.next(store, clock, denied, report)
+            queue = sequence.next(store, clock, denied, report, guard=guard, meta=meta)
         else:
             queue, stats, extended = combined_plan(store.db, store.root, clock, disabled=denied,
                                                    include_replay=include_replay)

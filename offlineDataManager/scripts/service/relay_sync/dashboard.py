@@ -14,6 +14,7 @@ import time
 
 from . import history as h, replay, supplement
 from .auction import BASE, START
+from .history_bounds import read_bounds, strategy
 from .monitor import read_db, quota, is_running
 from .ordered_history import GROUPS
 from .page_limits import PAGES, SOURCE_START
@@ -74,22 +75,48 @@ def targets(offline, cutoff):
             continue
         if len(variants) > 1:
             unit += " × 分组"
-        dates = frozenset(d for d in ds if d >= SOURCE_START.get(name, "20150101"))
-        goals[name] = (dates, frozenset(variants), unit)
+        # This cache predates the per-snapshot verification of source limits.
+        goals[name] = (frozenset(ds), frozenset(variants), unit)
     return goals
 
 
+def _before(day, floor):
+    # YYYYMM and YYYYQn have the same length but different units.
+    if not floor or day >= floor or len(day) != len(floor):
+        return False
+    return (len(day) in (6, 8) and day.isdigit() and floor.isdigit()) or (
+        len(day) == 6 and day[4] == floor[4] == "Q" and day[5] in "1234" and floor[5] in "1234"
+    )
+
+
 def rows_for(db, goals, legacy):
+    bounds = read_bounds(db)
+    goals = goals.copy()
     rows = {}
     for index, name in enumerate(NAMES, 1):
         dates, variants, unit = goals.get(name, ((), (), "分区"))
+        # An explicit empty floor revokes a formerly assumed source start.
+        floor = bounds[name]["floor"] if name in bounds else SOURCE_START.get(name, "")
+        if name in LOCAL_BARS:
+            floor = ""
+        if floor and dates:
+            dates = frozenset(day for day in dates if not _before(day, floor))
+            goals[name] = dates, variants, unit
         meta = META[name] if name in META else replay.meta(name)
         page, doc = PAGES.get(name, (None, None))
         old = legacy.get(name, {}) if name in replay.LEGACY or name == "index_basic" else {}
+        snapshot = (meta.get("mode") == "snapshot" or name in h.SNAP or
+                    getattr(h.SPECS.get(name), "kind", "") == "snapshot")
+        # A collection timestamp is not a historical observation date.
+        start = end = ""
+        if not snapshot and old.get("rows") and old.get("first") and old.get("last"):
+            start, end = old["first"], old["last"]
         rows[name] = dict(api=name, title=meta["title"], index=index, goal=len(dates)*len(variants),
                           unit=unit, count=0, rows=0, empty=0, checked=0, hits=0, errors=0,
-                          start="", end="", last="", error="", dates=[], page=page, doc=doc, calls=0,
-                          legacy=old.get("rows"), since=SOURCE_START.get(name,""),
+                          start=start, end=end, last="", error="", dates=[], page=page, doc=doc, calls=0,
+                          legacy=old.get("rows"), since=floor, snapshot=snapshot,
+                          startMethod=bounds.get(name, {}).get("method") or strategy(name, meta)[0],
+                          startState=bounds.get(name, {}).get("state", ""),
                           localBars=name in LOCAL_BARS, rateRows=0)
     # bak_basic gets one smaller-page retry. A reviewed empty before a
     # later published day closes that task, but never creates a data row.
@@ -110,8 +137,9 @@ def rows_for(db, goals, legacy):
         if n is not None:
             r["rows"] += n
             r["count"] += 1
-            r["start"] = min(r["start"] or day, day)
-            r["end"] = max(r["end"], day)
+            if n > 0 and not r["snapshot"]:
+                r["start"] = min(r["start"] or day, day)
+                r["end"] = max(r["end"], day)
         elif state == "no_event":
             r["empty"] += 1
         if (name == "bak_basic" and not var and state == "empty" and n is None
@@ -119,7 +147,7 @@ def rows_for(db, goals, legacy):
             r["checked"] += 1
             continue
         if state not in ("ok", "no_event") and not (
-                state == "empty" and day < SOURCE_START.get(name,"")):
+                state == "empty" and n is None and _before(day, r["since"])):
             r["errors"] += 1
             if len(r["dates"]) < 12 and day not in r["dates"]:
                 r["dates"].append(day)
@@ -128,8 +156,8 @@ def rows_for(db, goals, legacy):
         if r["goal"]:
             dates, variants, _ = goals[name]
             if day in dates and var in variants:
-                r["hits"] += int(n is not None)
-                r["checked"] += int(n is not None or state == "no_event")
+                r["hits"] += int(bool(n))
+                r["checked"] += int(bool(n) or state == "no_event")
     return rows
 
 

@@ -189,7 +189,7 @@ def policy_retry_days(db, seen):
     return split
 
 
-def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_only=False):
+def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_only=False, bound=None):
     """Offer each API work in rotation. Never build the full code × date product."""
     waiting = {} if waiting is None else waiting
     sources = {}
@@ -255,6 +255,16 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
             dates = tuple(day for day in dates if day.endswith(("0630", "1231")))
         if name == "hk_tradecal" and cutoff < clock.date():
             dates = (ymd(clock.date()), *dates)
+        if history_only and bound:
+            from .history_bounds import oldest_windows, prioritize
+            if bound["method"] == "security":
+                # annual_batch selects one contiguous block per security,
+                # respecting its listing/delisting boundaries.
+                dates = tuple(reversed(dates))
+            elif bound["method"] in {"window", "period"}:
+                dates = oldest_windows(dates, 31 if spec.kind == "date_range" else 1)
+            else:
+                dates = prioritize(dates, bound)
         if name == "ccass_hold_detail":
             from .page_recovery import next_detail
             root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
@@ -312,7 +322,7 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
             recent_span = min(5, len(dates))
             recent_available = bool(normal and normal[2] < recent_span)
             chosen = normal
-            if spec.kind != "snapshot" and earlier_turn(db, name, dates, recent_available):
+            if not (history_only and bound) and spec.kind != "snapshot" and earlier_turn(db, name, dates, recent_available):
                 older = older_candidate(
                     ordered, dates, seen, name, clock,
                     lambda previous, day: partition_eligible(previous, day, spec), limit,
@@ -322,6 +332,8 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
                     chosen = older
             if chosen:
                 variant, batch, _ = chosen
+                if history_only and bound:
+                    batch = tuple(sorted(batch, reverse=True))
                 req = build_request(name, spec, batch, variant, {SOURCES[name][1]: variant})
                 rank = FIRST.index(name) if name in FIRST else len(FIRST)
                 queue.append(((bool(last), last, rank, name, variant), req))
@@ -335,7 +347,7 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
                 batch = [day]
                 if spec.kind == "date_range" and day not in split:
                     for d in dates[i+1:i+31]:
-                        if d[:4] != day[:4] or (name, d, variant) in seen:
+                        if d >= batch[-1] or d[:4] != day[:4] or (name, d, variant) in seen:
                             break
                         batch.append(d)
                 fixed = {param: variant} if param else {}

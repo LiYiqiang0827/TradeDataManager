@@ -94,13 +94,16 @@ class Queue:
         self.width = 366
         self.opened = {}
         self.sessions = {}
+        self.bound = None
 
-    def next(self, store, clock, denied, report):
-        from .history import backlog
+    def next(self, store, clock, denied, report, *, guard=None, meta=None):
+        from . import history_bounds as discovery
+        from .history import backlog, bounds, catalog
         db, root = store.db, store.root
         while True:
             if not self.current:
                 self.current = next(self.targets, None)
+                self.bound = None
                 self.width = 366
                 if not self.current:
                     return []
@@ -110,8 +113,10 @@ class Queue:
                 continue
             report.update(category=category, api=name)
             waiting = report.setdefault("blocked", {})
+            if self.bound and self.bound.get("state") in {"awaiting_publication", "verified"}:
+                self.bound = discovery.read_bounds(db, name).get(name, {})
             if name in replay.RULES:
-                jobs, stats = replay.candidates(db, root, clock, names={name})
+                jobs, stats = replay.candidates(db, root, clock, names={name}, bound=self.bound)
                 report["extended"][name] = stats[name]
                 if stats[name].get("blocked"):
                     waiting[name] = stats[name]["blocked"]
@@ -124,13 +129,33 @@ class Queue:
                     self.opened[cutoff] = sorted(sessions)
                 jobs = supplement.candidates(db, clock, self.opened[cutoff], cutoff,
                                              specs={name: supplement.SPECS[name]}, waiting=waiting,
-                                             history_only=True)
+                                             history_only=True, bound=self.bound)
             else:
                 jobs, stats = backlog(db, root, clock, names={name}, batch_limit=self.width,
-                                      session=self.sessions, parallel=self.parallel)
+                                      session=self.sessions, parallel=self.parallel, bound=self.bound)
                 report["coverage"].update(stats)
                 if not jobs and stats[name].get("unattempted"):
                     waiting[name] = "dependency_or_backoff"
+            if self.bound is None:
+                end = bounds(db)
+                if (end - START).days >= 31:
+                    data = replay.meta(name) if name in replay.RULES else (meta or catalog())[name]
+                    if guard is None:
+                        # --plan must not claim a slot, send a probe or change a checkpoint.
+                        method, _ = discovery.strategy(name, data)
+                        self.bound = discovery.read_bounds(db, name).get(name, {"method": method})
+                    else:
+                        try:
+                            self.bound = discovery.prepare(store, name, data, guard, end, pending=bool(jobs))
+                        except RelayError as exc:
+                            if exc.kind != "permission":
+                                raise
+                            waiting[name] = exc.kind
+                            denied.add(name)
+                            self.current = None
+                            continue
+                    if jobs and self.bound:
+                        continue
             if jobs:
                 if self.parallel and not supplemental(name) and name not in replay.RULES:
                     return jobs

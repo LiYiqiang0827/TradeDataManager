@@ -71,6 +71,13 @@ LEGACY = {
     "cctv_news": ("新闻联播", "date", "title content"),
 }
 RULES.update(LEGACY)
+# Additional range parameters verified in the public source contracts.
+# Replay publication keeps using the original exact-day jobs.
+RANGE_FEEDS = frozenset("""
+    suspend_d cyq_perf bak_daily stk_account index_dailybasic margin margin_detail moneyflow
+    slb_len_mm slb_sec slb_sec_detail kpl_list limit_list_d limit_step hsgt_top10 fund_share
+    fund_nav
+""".split())
 
 
 def gaps_from_audit(data):
@@ -125,6 +132,8 @@ def meta(name):
     params = set().union(*(args for _, args in variants(name)))
     if name == "index_member":
         params.add("index_code")
+    if name in RANGE_FEEDS:
+        params.update(("start_date", "end_date"))
     if name in SCOPED or name in {"shibor", "news", "major_news"}:
         params.update(("start_date", "end_date"))
         if name in SCOPED:
@@ -226,7 +235,8 @@ def scoped_request(db, root, name, days, states, cache):
         minutes = name in ("idx_mins", "cb_mins")
         size = 4 if minutes else (20 if name == "index_weight" else 180)
         original = existing.get(code, ())
-        for day in days:
+        sequence = reversed(days) if cache.get("oldest") else days
+        for day in sequence:
             if not start <= day <= end or (day, code) in states or day in original:
                 if window:
                     break
@@ -238,6 +248,7 @@ def scoped_request(db, root, name, days, states, cache):
                 break
         if not window:
             continue
+        window.sort(reverse=True)
         hi, lo = window[0], window[-1]
         if minutes:
             iso = lambda d: datetime.strptime(d, "%Y%m%d").date().isoformat()
@@ -285,7 +296,7 @@ def pick(db, root, name, dates, states, cache):
         groups = industry_groups(db, root, dates[0], states)
     if name == "news":
         groups = [(v, dict(src=v)) for v in sorted(cache["audit"][name]["groups"])]
-    if name in SEEDS:
+    if name in SEEDS and not cache.get("oldest"):
         # Grow out in both directions from a known historic observation.
         from bisect import bisect_left
         asc = dates[::-1]
@@ -305,7 +316,7 @@ def pick(db, root, name, dates, states, cache):
             window = [day]
             if name == "shibor":
                 for older in dates[i+1:i+91]:
-                    if older[:4] != day[:4] or (older, label) in states:
+                    if older >= window[-1] or older[:4] != day[:4] or (older, label) in states:
                         break
                     window.append(older)
                 params.update(start_date=window[-1], end_date=day)
@@ -361,7 +372,7 @@ def margin_review(db, root, clock):
     return missing, due
 
 
-def candidates(db, root, clock, *, names=None):
+def candidates(db, root, clock, *, names=None, bound=None):
     today = clock.date()
     cutoff = today - DAY * int((clock.hour, clock.minute) < (21, 30))
     sessions, gaps = calendar(root.parent / "db_cn_basic.db", START, cutoff)
@@ -422,6 +433,23 @@ def candidates(db, root, clock, *, names=None):
             dates = natural
         else:
             dates = opened
+        if bound:
+            from .history_bounds import oldest_windows, prioritize
+            cache["oldest"] = True
+            if name == "shibor":
+                dates = oldest_windows(dates, 91)
+            elif name in LEGACY:
+                # A local observation earlier than the relay always wins.
+                first = cache["audit"].get(name, {}).get("first")
+                floor = min(bound.get("floor", ""), first or "")
+                dates = sorted(d for d in dates if d >= floor)
+                if bound.get("candidate") in dates:
+                    dates.remove(bound["candidate"])
+                    dates.insert(0, bound["candidate"])
+                if not dates:
+                    continue
+            elif name not in SCOPED:
+                dates = prioritize(dates, bound)
         req = pick(db, root, name, dates, states, cache)
         if req is not None:
             rank = PREFERRED.index(name) if name in PREFERRED else len(PREFERRED)
