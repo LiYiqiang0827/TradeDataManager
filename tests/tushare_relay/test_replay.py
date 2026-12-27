@@ -88,15 +88,21 @@ def test_late_release_retry_after_three_days_only_once():
     assert set(get_relay_schema("idx_mins")["params"]) == {"ts_code","freq","start_date","end_date"}
 
 
-@pytest.mark.parametrize("name", ["weekly", "monthly"])
-def test_stock_bar_retry_pins_sample_and_preserves_schema_checks(tmp_path, name):
+@pytest.mark.parametrize("name", ["weekly", "monthly", "moneyflow"])
+def test_retry_pins_sample_and_preserves_schema_checks(tmp_path, name):
     from datetime import datetime, timedelta
     from offlineDataManager.scripts.service.relay_sync import history
 
     day = "20261130"
     fields = "ts_code trade_date amount change close high low open pct_chg pre_close vol".split()
-    a = ["A", day, *range(9)]
-    b = ["B", day, *range(9)]
+    if name == "moneyflow":
+        fields = ["ts_code", "trade_date"] + [
+            f"{category}_{unit}" for category in
+            "buy_elg buy_lg buy_md buy_sm net_mf sell_elg sell_lg sell_md sell_sm".split()
+            for unit in ("amount", "vol")
+        ]
+    a = ["A", day, *range(len(fields)-2)]
+    b = ["B", day, *range(len(fields)-2)]
     with closing(Store(tmp_path)) as store:
         req = r.pick(store.db, tmp_path, name, [day], {}, {})
         store.record(req.job, "schema", pages=2)

@@ -348,7 +348,8 @@ def collect(client, req, meta, max_pages=400):
     # The wide factor endpoints have returned schema errors partway through
     # collection. Pin the requested fields and retain strict per-page checks.
     factors = {"fund_factor_pro", "stk_factor_pro"}
-    pinned = factors | {"weekly", "monthly"}
+    from .replay import PINNED_REPLAY
+    pinned = factors | PINNED_REPLAY
     full_projection = {"bc_bestotcqt", "bc_otcqt", "fut_wsr"} | pinned
     requested = ",".join(meta["columns"]) if job.name in full_projection else job.fields
     if job.name == "fina_indicator":

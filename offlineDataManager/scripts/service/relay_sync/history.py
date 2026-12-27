@@ -276,7 +276,7 @@ def still_needed(db, req, *, clock=None):
         prev = db.execute("SELECT state,checked_at FROM events WHERE api=? AND day=? AND variant=? "
                           "ORDER BY id DESC LIMIT 1", key).fetchone()
         if req.job.name in replay.RULES and (replay.retry_empty(day, prev, clock)
-                                             or replay.retry_bar_schema(req.job.name, prev, clock)):
+                                             or replay.retry_legacy_schema(req.job.name, prev, clock)):
             continue
         if not ready(prev, clock) and not member_recheck(db, key, prev, clock):
             return False

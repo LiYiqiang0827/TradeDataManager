@@ -16,6 +16,13 @@ from .transport import RelayError
 # Full stock bar projection observed in both relay samples.
 STOCK_BAR_COLUMNS = "ts_code amount change close high low open pct_chg pre_close vol"
 
+MONEYFLOW_COLUMNS = (
+    "ts_code buy_elg_amount buy_elg_vol buy_lg_amount buy_lg_vol buy_md_amount buy_md_vol "
+    "buy_sm_amount buy_sm_vol net_mf_amount net_mf_vol sell_elg_amount sell_elg_vol "
+    "sell_lg_amount sell_lg_vol sell_md_amount sell_md_vol sell_sm_amount sell_sm_vol"
+)
+PINNED_REPLAY = frozenset({"weekly", "monthly", "moneyflow"})
+
 # Minimal required response fields. The store retains all source columns.
 RULES = {
     "shibor": ("上海银行间同业拆放利率", "date", "on 1w 2w 1m 3m 6m 9m 1y"),
@@ -50,7 +57,7 @@ RULES = {
 }
 LEGACY = {
     "margin": ("融资融券汇总", "trade_date", "exchange_id rzye"),
-    "moneyflow": ("个股资金流向", "trade_date", "ts_code buy_elg_amount"),
+    "moneyflow": ("个股资金流向", "trade_date", MONEYFLOW_COLUMNS),
     "margin_detail": ("融资融券明细", "trade_date", "ts_code rzye"),
     "cyq_perf": ("筹码分布指标", "trade_date", "ts_code his_low"),
     "kpl_list": ("开盘啦榜单", "trade_date", "ts_code"),
@@ -306,10 +313,10 @@ def pick(db, root, name, dates, states, cache):
     return None
 
 
-def retry_bar_schema(name, previous, clock):
+def retry_legacy_schema(name, previous, clock):
     # Only legacy, unclassified failures. The pinned projection records a
     # specific error on a second failure, so it cannot enter this path again.
-    return (name in {"monthly", "weekly"} and previous is not None
+    return (name in PINNED_REPLAY and previous is not None
             and previous[0] == "schema" and clock - datetime.fromisoformat(previous[1]) >= DAY)
 
 
@@ -386,7 +393,7 @@ def candidates(db, root, clock):
                   if s not in {"transient", "deferred", "rate", "budget", "state", "dependency"}
                   or clock - datetime.fromisoformat(a) < timedelta(minutes=30)}
         states = {k: value for k, value in states.items() if not retry_empty(k[0], value, clock)
-                  and not retry_bar_schema(name, value, clock)}
+                  and not retry_legacy_schema(name, value, clock)}
         if name in LEGACY:
             dates = [d for d in repairs[name] if natural[-1] <= d <= natural[0]]
             if name == "margin":
