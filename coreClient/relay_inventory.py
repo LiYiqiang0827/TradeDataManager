@@ -120,6 +120,9 @@ def get_relay_inventory(api=None, *, root=None):
                 key = replay.RULES[name][1]
                 row.update(schedule=info["mode"], date_field=key, partition_scope=(
                     "index_code" if name == "index_weight" else "ts_code" if name in replay.SCOPED else "variant"))
+            if name == "index_member":
+                row.update(partition_scope="<index_code>-Y/N",
+                           coverage_note="按申万行业代码区分现有和历史成分，分区日期为采集日。")
             if data is None:
                 row["status"] = "unavailable"
             else:

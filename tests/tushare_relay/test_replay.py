@@ -113,3 +113,27 @@ def test_partial_margin_rechecks_once_without_dropping_venues(tmp_path):
         assert r.execute(store, client, req) == "ok"
         assert not history.still_needed(store.db, req, clock=clock)
         assert r.margin_review(store.db, tmp_path, clock) == ({}, [])
+
+
+def test_member_scopes_rotate_across_dates_and_reject_other_industries(tmp_path):
+    from datetime import datetime
+
+    day = datetime.now(r.CST).strftime("%Y%m%d")
+    prior = {("20180102", "Y"): ("page_overlap", "2018-01-02T10:00:00+08:00"),
+             ("20180102", "801010.SI-Y"): ("ok", "2018-01-02T11:00:00+08:00")}
+    with closing(Store(tmp_path)) as store:
+        assert not r.pick(store.db, tmp_path, "index_member", [day], prior, {})
+        store.save(r.Job("index_classify", day, {}, "L1"), ["index_code", "level"],
+                   [["801010.SI", "L1"], ["801020.SI", "L1"]], 1)
+        req = r.pick(store.db, tmp_path, "index_member", [day], prior, {})
+        assert req.job.variant == "801010.SI-N"
+        assert req.job.params == {"index_code": "801010.SI", "is_new": "N"}
+        fields = ["index_code", "con_code", "in_date", "out_date", "is_new"]
+        client = Mock()
+        client.fetch.return_value = fields, [["801020.SI", "S", "20100101", "20150101", "N"]], False
+        with pytest.raises(RelayError, match="scope_index_code"):
+            r.execute(store, client, req)
+        assert not store.published(req.job)
+        client.fetch.return_value = fields, [["801010.SI", "S", "20100101", "20150101", "N"]], False
+        assert r.execute(store, client, req) == "ok"
+        assert store.published(req.job)[0] == 1

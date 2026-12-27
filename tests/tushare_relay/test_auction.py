@@ -328,3 +328,26 @@ def test_busy_minutes_space_only_background_ticks(tmp_path, monkeypatch):
         assert clock[0] == start + 17  # no recent minute requests
     finally:
         client.close()
+
+
+def test_retry_only_days_do_not_starve_fresh_auction_history(store):
+    from datetime import timedelta
+
+    dates = ["20261223", "20261224", DAY]
+    for d in dates:
+        source(store, d, 12)
+    for d in dates[1:]:
+        for i in range(12):
+            store.record(Job(TICK, d, {}, f"{i+1:06d}.SZ"), "quarantine_terminal_price")
+    store.save(Job(TICK, dates[1], {}, CODE), COLS, [snapshot(15)], 1)
+    store.save(Job(TICK, dates[0], {}, CODE), COLS, [snapshot(15)], 1)
+    jobs = list(schedule(store, dates, datetime.now(CST) + timedelta(days=1), {}))
+    assert [j.day for j in jobs[:5]] == [dates[0]] * 4 + [DAY]
+    assert len({j.id for j in jobs}) == len(jobs) == 12 + 11 + 11
+
+
+def test_fresh_codes_and_cooldown_on_same_date(store):
+    source(store, DAY, 3)
+    store.record(TJOB, "quarantine_session")
+    jobs = list(schedule(store, [DAY], datetime.now(CST), {}))
+    assert [j.variant for j in jobs] == ["000002.SZ", "000003.SZ"]

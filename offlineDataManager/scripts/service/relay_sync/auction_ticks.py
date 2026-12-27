@@ -153,6 +153,9 @@ def pending(store, days, probes, clock):
         # Probe up to three actively traded names before bulk fetching an unconfirmed day.
         if probes:
             order = [c for c in order if codes[c][0] and codes[c][1] != 0][:3]
+        # Within the same source day, visit unattempted codes before retries.
+        # Preserve probe membership and the source's order within both groups.
+        order.sort(key=lambda code: code in seen)
         settled = True
         for code in order:
             if code in done:
@@ -207,11 +210,25 @@ def schedule(store, dates, clock, coverage):
         latest_expected=sum(sources[d] for d in recent),
         latest_published=sum(confirmed[d] for d in recent),
     )
-    live = pending(store, recent, False, clock)
-    history = pending(store, backlog, False, clock)
+    # On a fully attempted date the remaining requests often consist only
+    # of quarantined snapshots. Keep those dates on a separate retry lane
+    # so they cannot repeatedly trip the five-failure stop ahead of history.
+    attempted = dict(store.db.execute(
+        """SELECT day,count(DISTINCT variant) FROM events
+           WHERE api=? AND state!='raw_tick' AND variant NOT LIKE 'manual-%'
+           AND variant NOT LIKE 'extra-%' GROUP BY day""", (TICK,)
+    ))
+    revisits = [d for d in recent + backlog if attempted.get(d, 0) >= sources[d]]
+    retry_days = set(revisits)
+    live = pending(store, [d for d in recent if d not in retry_days], False, clock)
+    history = pending(store, [d for d in backlog if d not in retry_days], False, clock)
     probe = pending(store, unknown, True, clock)
-    # Prefer the newest trading day while reserving capacity for history and probes.
+    retry = pending(store, revisits, False, clock)
+    # Retain the priority for fresh daily data. When only history and
+    # retries remain, spend at most one slot in five on retry dates.
     lanes = [live, live, history, live, live, live, probe, live, live, live]
+    if revisits:
+        lanes.extend([history, history, history, retry])
     while lanes:
         for lane in lanes.copy():
             job = next(lane, None)

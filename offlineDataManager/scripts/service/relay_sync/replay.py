@@ -110,6 +110,8 @@ DAY = timedelta(days=1)
 def meta(name):
     title, key, required = RULES[name]
     params = set().union(*(args for _, args in variants(name)))
+    if name == "index_member":
+        params.add("index_code")
     if name in SCOPED or name in {"shibor", "news", "major_news"}:
         params.update(("start_date", "end_date"))
         if name in SCOPED:
@@ -233,12 +235,38 @@ def scoped_request(db, root, name, days, states, cache):
     return None
 
 
+def industry_groups(db, root, day, states):
+    """Rotate current and former members using verified SW classifications."""
+    codes = {}
+    for level in ("L1", "L2", "L3"):
+        latest = db.execute(
+            "SELECT max(day) FROM heads WHERE api='index_classify' AND variant=? AND day<=?",
+            (level, day),
+        ).fetchone()[0]
+        if not latest:
+            continue
+        frame = read("index_classify", latest, level, root=root)
+        for item in frame.itertuples(index=False):
+            code = str(item.index_code)
+            if str(item.level) == level and re.fullmatch(r"[0-9]{6}\.SI", code):
+                codes.setdefault(code, level)
+    last = {}
+    for (_, label), (_, at) in states.items():
+        last[label] = max(at, last.get(label, ""))
+    groups = [(code + "-" + flag, dict(index_code=code, is_new=flag))
+              for code in sorted(codes, key=lambda c: (codes[c], c)) for flag in "YN"]
+    # Today's first job must not keep resetting to the same code at midnight.
+    return sorted(groups, key=lambda pair: last.get(pair[0], ""))
+
+
 def pick(db, root, name, dates, states, cache):
     from .supplement import Request
     key = RULES[name][1]
     if name in SCOPED:
         return scoped_request(db, root, name, dates, states, cache)
     groups = variants(name)
+    if name == "index_member":
+        groups = industry_groups(db, root, dates[0], states)
     if name == "news":
         groups = [(v, dict(src=v)) for v in sorted(cache["audit"][name]["groups"])]
     if name in SEEDS:
@@ -335,7 +363,12 @@ def candidates(db, root, clock):
         statuses[name] = {"published": sum(s == "ok" for s, _ in states.values()),
                           "no_event": sum(s == "no_event" for s, _ in states.values()),
                           "errors": sum(s not in {"ok","no_event"} for s, _ in states.values())}
-        if at and state not in {"ok", "no_event", "transient", "deferred"} and (
+        # The old, all-industry page overlap does not invalidate a new,
+        # individual index scope. Keep the original failure in the audit.
+        old_overlap = name == "index_member" and state == "page_overlap" and any(
+            label in {"Y", "N"} and record == (state, at) for (_, label), record in states.items()
+        )
+        if at and not old_overlap and state not in {"ok", "no_event", "transient", "deferred"} and (
                 clock-datetime.fromisoformat(at) < DAY):
             statuses[name]["blocked"] = state
             continue
