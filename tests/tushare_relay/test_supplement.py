@@ -458,3 +458,24 @@ def test_weekly_inventory_keeps_warehouse_and_factory_totals_separate():
         client.fetch.return_value = cols, rows + [common + [label, 9]], False
         with pytest.raises(s.RelayError, match=error):
             s.collect(client, req, meta)
+
+
+@pytest.mark.parametrize("name", ["balancesheet", "income", "cashflow"])
+def test_statement_versions_keep_both_but_reject_conflicts(name):
+    code, day = "000014.SZ", "20261030"
+    req = s.build_request(name, s.SPECS[name], [day], code, {"ts_code": code})
+    meta = s.catalog()[name]
+    key = ["ts_code", "end_date", "ann_date", "f_ann_date", "report_type", "comp_type", "update_flag"]
+    assert meta["key"] == key
+    fields = key + ["amount"]
+    base = [code, "20260930", day, day, "1", "1"]
+    client = Mock()
+    rows = [base + [0, 123], base + [1, 124]]
+    client.fetch.return_value = fields, rows, False
+    assert s.collect(client, req, meta)[1][day] == rows
+    client.fetch.return_value = fields, rows + [base + [1, 125]], False
+    with pytest.raises(tr.RelayError, match="duplicate"):
+        s.collect(client, req, meta)
+    client.fetch.return_value = fields, [base + [None, 125]], False
+    with pytest.raises(tr.RelayError, match="fields"):
+        s.collect(client, req, meta)

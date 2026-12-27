@@ -141,7 +141,8 @@
       "ann_date",
       "f_ann_date",
       "report_type",
-      "comp_type"
+      "comp_type",
+      "update_flag"
     ],
     "params": {
       "ts_code": "股票代码",
@@ -697,7 +698,8 @@
       "ann_date",
       "f_ann_date",
       "report_type",
-      "comp_type"
+      "comp_type",
+      "update_flag"
     ],
     "params": {
       "ts_code": "股票代码",
@@ -5527,7 +5529,8 @@
       "ann_date",
       "f_ann_date",
       "report_type",
-      "comp_type"
+      "comp_type",
+      "update_flag"
     ],
     "params": {
       "ts_code": "股票代码",

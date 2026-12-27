@@ -321,16 +321,22 @@ def collect(client, req, meta, max_pages=400):
             break
     else:
         raise RelayError("page_limit")
-    if job.name == "fut_inv_weekly" and buckets:
-        # Warehouse and factory totals share the same warehouse label.
-        # Preserve the source's fut_name and reject conflicting totals.
+    if job.name in ("fut_inv_weekly", "balancesheet", "income", "cashflow") and buckets:
+        # Keep factory/warehouse totals and original/revised reports distinct.
+        # Conflicts within one source version must still block publication.
+        discriminator = "fut_name" if job.name == "fut_inv_weekly" else "update_flag"
         if not set(meta["key"]).issubset(fields):
             raise RelayError("fields")
         key_positions = [fields.index(k) for k in meta["key"]]
+        marker = fields.index(discriminator)
         for rows in buckets.values():
-            if any(not str(row[fields.index("fut_name")] or "").strip() for row in rows):
+            if discriminator == "fut_name":
+                if any(not str(row[marker] or "").strip() for row in rows):
+                    raise RelayError("fields")
+            elif any(row[marker] is None or not str(row[marker]).strip() for row in rows):
                 raise RelayError("fields")
-            keys = {tuple(row[i] for i in key_positions) for row in rows}
+            keys = {tuple(str(row[i]).strip() if i == marker else row[i] for i in key_positions)
+                    for row in rows}
             if len(keys) != len(rows):
                 raise RelayError("duplicate")
     if job.name == "dc_concept_cons" and buckets:
