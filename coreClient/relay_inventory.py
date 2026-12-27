@@ -48,9 +48,10 @@ def _snapshot(path, minutes):
             # identify the most recent accepted version for each (api, day, variant).
             counts = db.execute("""
                 SELECT api,count(*),coalesce(sum(n),0),min(day),max(day),NULL
-                FROM published GROUP BY api
+                FROM published WHERE NOT (api='us_etf_daily' AND variant='') GROUP BY api
             """)
-            attempts = "SELECT api,id,state,checked_at AS at FROM latest"
+            attempts = """SELECT api,id,CASE WHEN api='us_etf_daily' AND variant='' AND state='ok'
+                          THEN 'quarantine_scope' ELSE state END AS state,checked_at AS at FROM latest"""
         result = {
             api: dict(published_partitions=parts, published_rows=rows, first_date=first,
                       last_date=last, pending_windows=pending)
@@ -153,10 +154,12 @@ def get_relay_partitions(api, start_date, end_date, *, root=None):
                    SELECT api,day,variant,max(id) AS last FROM events
                    WHERE api=? AND day BETWEEN ? AND ? GROUP BY api,day,variant)
                  SELECT k.api,k.day AS start_date,k.day AS end_date,k.variant,
-                 a.state AS latest_state,a.checked_at AS last_checked_at,
+                 CASE WHEN k.api='us_etf_daily' AND k.variant='' AND a.state='ok'
+                      THEN 'quarantine_scope' ELSE a.state END AS latest_state,a.checked_at AS last_checked_at,
                  coalesce(p.n,0) AS published_rows,p.checked_at AS published_at
                  FROM keys k JOIN events a ON a.id=k.last
                  LEFT JOIN heads h ON h.api=k.api AND h.day=k.day AND h.variant=k.variant
-                 LEFT JOIN events p ON p.id=h.event_id ORDER BY k.day,k.variant"""
+                 LEFT JOIN events p ON p.id=h.event_id AND NOT (k.api='us_etf_daily' AND k.variant='')
+                 ORDER BY k.day,k.variant"""
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
         return pd.read_sql_query(sql, db, params=(api, lo, hi))

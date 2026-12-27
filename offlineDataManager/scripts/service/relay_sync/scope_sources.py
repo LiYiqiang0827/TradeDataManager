@@ -29,6 +29,7 @@ SOURCES = {
     "ft_mins": ("fut_basic", "ts_code"),
     "opt_basic": ("opt_undl", "exchange"),
     "etf_sh_cons": ("etf_basic", "ts_code"),
+    "us_etf_daily": ("us_etf_basic", "ts_code"),
     "opt_mins": ("opt_basic", "ts_code"),
     "hk_mins": ("hk_basic", "ts_code"),
     "rt_sw_k": ("sw_daily", "ts_code"),
@@ -132,6 +133,14 @@ def scopes(name, db, cache, today):
             continue
         start = _day(r.get("list_date", r.get("start_date", r.get("value_date"))), "20150101")
         end = _day(r.get("delist_date", r.get("maturity_date")), "99991231")
+        if name == "us_etf_daily":
+            # Never backfill before a verified listing or past a delisting.
+            if r.get("list_status") not in ("L", "D") or not _day(r.get("list_date"), ""):
+                continue
+            if r.get("list_status") == "D" and end == "99991231":
+                continue
+            if end < start:
+                continue
         if name == "etf_sh_cons":
             start = _day(r.get("list_date"), _day(r.get("setup_date"), start))
             if r.get("list_status") == "D":

@@ -36,6 +36,10 @@ def rule(api, meta):
         if "freq" in meta["params"]:
             query["freq"] = "1MIN"
         return make("realtime_no_history", "", query, "snapshot", "仅按当天实采时间及证券记快照，不回放。")
+    if api == "us_etf_daily":
+        return make("date_range", "trade_date",
+                    dict(ts_code="{code}", start_date="{day}", end_date="{day}"), "other",
+                    "按美股ETF清单及上市区间逐代码获取。未指定代码的响应混有普通股，禁止用于ETF回测。")
     if api in ADJUSTED_OVERSEAS:
         return make("date_range", "trade_date",
                     dict(ts_code="{code}", start_date="{day}", end_date="{day}"), "other",

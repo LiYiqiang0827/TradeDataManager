@@ -527,3 +527,39 @@ def test_policy_duplicate_retries_only_affected_dates_after_cooldown(tmp_path, m
         with pytest.raises(tr.RelayError, match="duplicate"):
             s.collect(client, retry, s.catalog()["npr"])
         assert not store.published(retry.job)
+
+
+def test_us_etf_mixed_legacy_history_isolated_and_replaced_by_symbol(tmp_path):
+    from coreClient.relay_inventory import get_relay_inventory, get_relay_partitions
+
+    name, day = "us_etf_daily", "20260106"
+    root = tmp_path / "tushare_relay"
+    with closing(s.Store(root)) as store:
+        raw = s.Job(name, day, {"trade_date": day})
+        columns = ["ts_code", "trade_date", "close"]
+        store.save(raw, columns, [["AAPL", day, 100], ["SPY", day, 500]], 1)
+        with pytest.raises(ValueError, match="ts_code"):
+            s.read(name, day, root=root)
+        with pytest.raises(ValueError, match="ts_code"):
+            read_range(name, day, day, root=root)
+        assert get_relay_inventory(name, root=tmp_path).iloc[0].status == "unpublished"
+        part = get_relay_partitions(name, day, day, root=tmp_path).iloc[0]
+        assert part.latest_state == "quarantine_scope" and part.published_rows == 0
+        store.save(s.Job("us_etf_basic", day, {}, "L"),
+                   ["ts_code", "list_status", "list_date", "delist_date"],
+                   [["SPY", "L", "20260105", None], ["AAA", "L", None, None],
+                    ["BBB", "D", "20250101", None]], 1)
+        req, = s.candidates(store.db, CLOCK, [], CLOCK.date(), {name: s.SPECS[name]})
+        assert req.job.params == {"ts_code": "SPY", "start_date": "20260105", "end_date": day}
+        client = Mock()
+        client.fetch.return_value = columns, [["AAPL", day, 100]], False
+        with pytest.raises(s.RelayError, match="scope_ts_code"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = columns, [["SPY", day, 500], ["SPY", day, 501]], False
+        with pytest.raises(s.RelayError, match="duplicate"):
+            s.collect(client, req, s.catalog()[name])
+        client.fetch.return_value = columns, [["SPY", day, 500]], False
+        assert s.publish(store, req, *s.collect(client, req, s.catalog()[name])) == "ok"
+        assert read_range(name, day, day, "SPY", root=root).ts_code.tolist() == ["SPY"]
+        assert get_relay_inventory(name, root=tmp_path).iloc[0].published_rows == 1
+        assert store.published(raw)[0] == 2

@@ -105,6 +105,8 @@ class Store:
 
 def read(api, day, variant="", *, as_of=None, root=None):
     """One exact partition. as_of is the local acquisition cutoff, never the upstream event time."""
+    if api == "us_etf_daily" and not variant:
+        raise ValueError("us_etf_daily requires ETF ts_code as variant; unscoped data includes equities")
     import pandas as pd
 
     if root is None:
@@ -144,6 +146,9 @@ def read_range(api, start_date, end_date, variant="", *, as_of=None, root=None):
     failed or never-published days.
     """
     import pandas as pd
+
+    if api == "us_etf_daily" and not variant:
+        raise ValueError("us_etf_daily requires ETF ts_code as variant; unscoped data includes equities")
 
     def day_key(value):
         value = str(value).strip().split(" ", 1)[0].replace("-", "").replace("/", "")

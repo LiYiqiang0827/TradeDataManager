@@ -282,6 +282,8 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
 def collect(client, req, meta, max_pages=400):
     """Validate the whole response before publishing even one date."""
     job = req.job
+    if job.name == "us_etf_daily" and (not job.variant or job.variant != job.params.get("ts_code")):
+        raise RelayError("scope_ts_code")
     # The CZCE multi-page endpoint can repeat rows between offsets.
     # Its documented 10k contract fits a complete exchange in a single call.
     size = 10000 if job.name == "fut_basic" else min(1000, meta["page"])
@@ -384,6 +386,8 @@ def collect(client, req, meta, max_pages=400):
                     for row in rows}
             if len(keys) != len(rows):
                 raise RelayError("duplicate")
+    if job.name == "us_etf_daily" and any(len(rows) != 1 for rows in buckets.values()):
+        raise RelayError("duplicate")
     if job.name == "dc_concept_cons" and buckets:
         # Date and theme are fixed by the validated request. A second row
         # for one security violates the key even if its reason differs.
