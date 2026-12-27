@@ -197,6 +197,24 @@ def test_members_reconcile(store):
         fetch_partition(store, Fake((cols, [["C", "x", "x", "20261225"]], False)), j, META)
 
 
+def test_partial_board_requires_consistent_full_replacement(store):
+    j = Job("ts_member", "20261218", {"trade_date": "20261218"})
+    store.save(Job("ts_index", j.day, {}), ["ts_code", "count"], [["A", 1000], ["B", 2]], 1)
+    cols = ["ts_code", "con_code", "name", "trade_date"]
+    known = ["B", "0", "original", j.day]
+    new = ["B", "1", "other", j.day]
+    rows = [["A", str(i), "x", j.day] for i in range(1000)] + [known]
+    assert fetch_partition(store, Fake((cols, rows, False)), j, META) == "quarantine_count"
+    for group, more in [([known], False), ([known, new], True), ([new, new], False),
+                        ([["B", "0", "changed", j.day], new], False)]:
+        f = Fake((cols, group, more))
+        assert fetch_partition(store, f, j, META) == "quarantine_count"
+        assert f.calls == [dict(trade_date=j.day, ts_code="B", limit=6000, offset=0)]
+        assert not store.published(j)
+    assert fetch_partition(store, Fake((cols, [known, new], False)), j, META) == "ok"
+    assert store.published(j)[0] == 1002
+
+
 def test_permission_isolation(store):
     class Client:
         def fetch(self, n, *a, **kw):

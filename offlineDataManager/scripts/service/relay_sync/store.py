@@ -635,11 +635,18 @@ def repair_missing(store, client, job, meta, expected):
     fields, rows = blocked
     idx = {k: i for i, k in enumerate(fields)}
     counts = Counter(r[idx["ts_code"]] for r in rows)
-    if any(expected.get(k) != v for k, v in counts.items()):
+    if any(k not in expected or v > expected[k] for k, v in counts.items()):
         return None
-    missing = sorted(set(expected) - set(counts))
+    missing = sorted(code for code, n in expected.items() if counts.get(code) != n)
     if not missing or len(missing) > 30:
         return None
+    # Re-fetch a partial board in isolation. A conflicting snapshot stays quarantined.
+    prior = {code: set() for code in missing}
+    for row in rows:
+        board = row[idx["ts_code"]]
+        if board in prior:
+            prior[board].add(tuple(row))
+    replacements = {}
     for code in missing:
         cols, group, more = client.fetch(
             job.name, dict(job.params, ts_code=code, limit=6000, offset=0), rpm=meta["rpm"]
@@ -652,8 +659,14 @@ def repair_missing(store, client, job, meta, expected):
             {r[idx["con_code"]] for r in group}
         ) != len(group):
             continue
-        rows.extend(group)
+        if not prior[code].issubset(map(tuple, group)):
+            continue
+        replacements[code] = group
         counts[code] = len(group)
-    if dict(counts) != expected:
+    if replacements:
+        rows = [row for row in rows if row[idx["ts_code"]] not in replacements]
+        for group in replacements.values():
+            rows.extend(group)
+    if dict(counts) != expected or len(rows) < 1000:
         return store.isolate(job, fields, rows, len(missing), "count")
     return store.save(job, fields, rows, len(missing))

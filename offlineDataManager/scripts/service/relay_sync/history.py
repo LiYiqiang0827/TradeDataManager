@@ -75,6 +75,18 @@ def ready(prev, clock):
     return clock - datetime.fromisoformat(at) >= timedelta(minutes=30)
 
 
+def member_recheck(db, key, prior, clock):
+    # One follow-up per isolated historical snapshot. Daily retries are independent.
+    if key[0] != "ts_member" or key[2] or not prior or prior[0] != "quarantine_count":
+        return False
+    if clock - datetime.fromisoformat(prior[1]) < timedelta(minutes=30):
+        return False
+    return db.execute(
+        "SELECT count(*) FROM events WHERE api=? AND day=? AND variant=? "
+        "AND state='quarantine_count' AND digest IS NOT NULL", key
+    ).fetchone()[0] == 1
+
+
 def order(names, served):
     # Re-sort by real checkpoint times on each pass and after every restart.
     def ranked(priority):
@@ -161,7 +173,9 @@ def backlog(db, root, clock, *, names=None, disabled=()):
                         counts["closed"] += 1
                         continue
                 counts[prior[0] if prior else "unattempted"] += 1
-                if chosen or name in disabled or not ready(prior, clock):
+                if chosen or name in disabled:
+                    continue
+                if not ready(prior, clock) and not member_recheck(db, key, prior, clock):
                     continue
                 if name in MEMBERS and (MEMBERS[name], day, "") not in accepted:
                     continue
@@ -263,7 +277,7 @@ def still_needed(db, req, *, clock=None):
                           "ORDER BY id DESC LIMIT 1", key).fetchone()
         if req.job.name in replay.RULES and replay.retry_empty(day, prev, clock):
             continue
-        if not ready(prev, clock):
+        if not ready(prev, clock) and not member_recheck(db, key, prev, clock):
             return False
     return True
 

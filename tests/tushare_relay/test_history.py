@@ -62,6 +62,23 @@ def test_checkpoints_dont_replay_or_invent_gaps(store):
     assert not h.ready(("empty", CLOCK.isoformat()), CLOCK)
 
 
+def test_historical_board_recheck_waits_then_runs_once(store):
+    j = Job("ts_member", "20150105", {})
+    store.save(Job("ts_index", j.day, {}), ["ts_code", "count"], [["A", 1000]], 1)
+    store.isolate(j, ["ts_code"], [["A"]], 1, "count")
+    at = datetime.fromisoformat(store.db.execute(
+        "SELECT checked_at FROM events WHERE api='ts_member'").fetchone()[0])
+    later = at + timedelta(minutes=31)
+    assert not h.backlog(store.db, store.root, at, names={j.name})[0]
+    queue, stats = h.backlog(store.db, store.root, later, names={j.name})
+    assert stats[j.name] == {"quarantine_count": 1}
+    assert len(queue) == 1 and queue[0].job.id == j.id
+    assert h.still_needed(store.db, queue[0], clock=later)
+    store.isolate(j, ["ts_code"], [["A"]], 1, "count")
+    assert not h.still_needed(store.db, queue[0], clock=later)
+    assert not h.backlog(store.db, store.root, later, names={j.name})[0]
+
+
 def test_market_sessions_and_recheck(store):
     names = {"hk_daily", "us_daily", "hk_tradecal", "us_tradecal"}
     jobs, stats = h.backlog(store.db, store.root, CLOCK, names=names)

@@ -104,7 +104,7 @@ SELECT api,max(day),count(*),sum(n) FROM published GROUP BY api;
 
 中转客户端通过独立 Session 禁用环境代理。原 Tushare SDK 客户端初始化时把 api.waditu.com 和 api.tushare.pro 追加到本进程的 NO_PROXY，不关闭系统代理，也不改变其他服务的路由。若 VPN 使用全局路由或透明隧道，应用内例外无法保证绕开网络层，应以系统实际出口为准。
 
-若 TS 目录的 count 与成分组不一致，整日成分只保留在隔离区。若仅缺少不超过 30 个完整分组，最近四天的复查只请求缺失分组，其他分组保留原始来源日期。超过自动复查期可用 --force 定向重试。若主表口径发生变化，需复核对应 ts_index 后再校验。具体缺口见 daily.json 的 health.ts_incomplete。正常查询不会返回未通过验收的数据。当前完整率与历史问题请分别查看本轮 outcomes、health.blocked 和 status 的逐项结果。
+若 TS 目录的 count 与成分组不一致，整日成分只保留在隔离区。若不超过 30 个板块整组缺失或只返回部分成分，复查时按原始日期逐个重取有缺口的板块。只有新结果无后续页、数量匹配、键唯一、范围和字段正确且完整包含旧记录时才替换该组。历史队列对首次数量隔离的分区等待至少 30 分钟后安排一次复核，仍有差异则继续隔离。日更独立复核最近四天。超过自动复查期可用 --force 定向重试。若主表口径发生变化，需复核对应 ts_index 后再校验。具体缺口见 daily.json 的 health.ts_incomplete。正常查询不会返回未通过验收的数据。当前完整率与历史问题请分别查看本轮 outcomes、health.blocked 和 status 的逐项结果。
 
 
 ## 竞价历史与增量
