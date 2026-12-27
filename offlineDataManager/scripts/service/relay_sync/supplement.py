@@ -566,6 +566,13 @@ def request_guard(bound, db, job, seconds):
         "SELECT 1 FROM latest WHERE api=? AND variant=? AND pages>=? "
         "AND state IN ('deferred','rate','ok') LIMIT 1", (job.name, job.variant, threshold)
     ).fetchone()
+    if not large and job.name == "fina_mainbz_vip":
+        # A rotation can cut off even a long report before page 100.
+        # Give only that unfinished period/type the existing long retry slot.
+        large = db.execute(
+            "SELECT 1 FROM latest WHERE api=? AND day=? AND variant=? "
+            "AND state='deferred' AND pages>0", job.id
+        ).fetchone()
     if not large:
         return bound
     extended = ProgressGuard(bound.client, bound.root, bound.control, max(bound.until, time.monotonic() + minutes * 60))

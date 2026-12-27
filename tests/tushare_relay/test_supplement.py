@@ -161,6 +161,30 @@ def test_rate_interrupted_pages_yield_to_unattempted_sources(tmp_path):
                           checked + timedelta(minutes=31))
 
 
+def test_report_rotation_under_100_pages_retries_same_partition_only(tmp_path, monkeypatch):
+    name = "fina_mainbz_vip"
+    with closing(s.Store(tmp_path)) as store:
+        def report(day, kind):
+            return s.build_request(name, s.SPECS[name], [day], kind, {"type": kind}).job
+
+        bound = s.ProgressGuard(Mock(), tmp_path, tmp_path, 1500)
+        bound.progress = {}
+        job = report("20260630", "I")
+        store.record(job, "deferred", pages=98)
+        monkeypatch.setattr(s.time, "monotonic", lambda: 1000)
+        assert s.request_guard(bound, store.db, job, 1500) is bound
+        assert s.request_guard(bound, store.db, report("20260630", "P"), None) is bound
+        assert s.request_guard(bound, store.db, report("20260331", "I"), None) is bound
+        guard = s.request_guard(bound, store.db, job, None)
+        assert guard.until == 6400 and bound.until == 1500
+        assert guard.progress is bound.progress and not store.published(job)
+        (tmp_path / "supplement.pause").touch()
+        with pytest.raises(s.RelayError, match="deferred"):
+            guard.page_checkpoint(1, 100)
+        store.record(job, "rate", pages=98)
+        assert s.request_guard(bound, store.db, job, None) is bound
+
+
 def test_long_report_retry_is_scoped_to_report_type(tmp_path, monkeypatch):
     name = "fina_mainbz_vip"
     with closing(s.Store(tmp_path)) as store:
