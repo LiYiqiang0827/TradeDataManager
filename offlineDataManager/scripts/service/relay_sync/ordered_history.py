@@ -1,0 +1,118 @@
+"""One active historical API at a time. The catalog is the durable cursor."""
+from datetime import timedelta
+
+from . import replay, supplement
+from .auction import START
+from .history_lock import OVERSEAS_SHARED
+from .plan import calendar
+from .transport import RelayError
+
+# Dependencies first within each category. Auction and minute workers are
+# independent, paused queues. Snapshots and live samples are not history.
+GROUPS = (
+    ("A 股基础与交易日历", "new_share stock_st bak_basic stk_premarket st"),
+    ("A 股行情、复权与因子", """
+        monthly weekly suspend_d cyq_perf bak_daily stk_week_month_adj stk_weekly_monthly
+        suspend stk_factor stk_nineturn stk_factor_pro factor_value cyq_chips"""),
+    ("A 股财务、股东与公司事件", """
+        income_vip balancesheet_vip cashflow_vip fina_indicator_vip forecast_vip express_vip
+        fina_mainbz_vip disclosure_date dividend pledge_detail pledge_stat repurchase share_float
+        stk_account stk_holdernumber stk_holdertrade stk_seasoned top10_floatholders top10_holders
+        stk_managers stk_rewards fina_audit fina_mainbz forecast balancesheet cashflow express
+        fina_indicator income"""),
+    ("指数、行业与成分权重", """
+        index_basic index_monthly index_weekly index_daily index_dailybasic index_weight
+        ci_daily ci_index_weight_d daily_info idx_anns idx_factor_pro index_global sw_daily
+        sz_daily_info vix_index"""),
+    ("资金流、两融与大宗交易", """
+        margin margin_detail moneyflow margin_mkt_m margin_mkt_d margin_secs margin_coll
+        slb_len slb_len_mm slb_sec slb_sec_detail moneyflow_cnt_ths moneyflow_dc
+        moneyflow_ind_dc moneyflow_ind_ths moneyflow_mkt_dc moneyflow_ths"""),
+    ("涨跌停、龙虎榜、题材与开盘啦", """
+        kpl_list limit_list_d kpl_concept_cons limit_step limit_list_ths limit_cpt_list
+        stk_alert stk_high_shock stk_shock dc_concept dc_concept_cons dc_daily dc_hot dc_index
+        dc_member hm_detail kpl_concept tdx_daily tdx_index tdx_member ths_daily ths_hot
+        ths_member ts_daily ts_index ts_member limit_list"""),
+    ("互联互通与跨境持仓", """
+        ggt_daily hsgt_top10 stock_hsgt ggt_top10 moneyflow_hsgt hk_hold stk_ah_comparison
+        ccass_hold ccass_hold_detail"""),
+    ("港股行情与财报", """
+        hk_tradecal hk_daily hk_adjfactor hk_daily_adj hk_adjfactor_backward hk_adjfactor_forward
+        hk_daily_adj_backward hk_daily_adj_forward hk_income hk_balancesheet hk_cashflow hk_fina_indicator"""),
+    ("美股行情与财报", """
+        us_tradecal us_daily us_adjfactor us_daily_adj us_adjfactor_backward us_adjfactor_forward
+        us_daily_adj_backward us_daily_adj_forward us_etf_daily us_income us_balancesheet
+        us_cashflow us_fina_indicator"""),
+    ("ETF 与公募基金", """
+        fund_daily fund_adj fund_share fund_nav fund_div fund_portfolio fund_manager
+        etf_share_size etf_limit etf_bs_sh_detail etf_bs_sz_detail etf_sh_cons etf_sz_cons
+        fund_factor_pro csrc_fund_new"""),
+    ("债券、期货、期权与现货", """
+        fut_trade_cal fut_mapping fut_daily fut_settle fut_daily_adj fut_adjfactor fut_holding
+        fut_index_daily fut_inv_weekly fut_weekly_detail fut_weekly_monthly fut_trade_param
+        fut_trade_param_cfx fut_trade_param_dce fut_trade_param_gfe ft_limit fut_rcpt_mat fut_wsr
+        cb_daily cb_issue cb_call cb_share cb_factor_pro top10_cb_holders repo_daily yc_cb
+        bond_blk bond_blk_detail bc_bestotcqt bc_otcqt opt_daily opt_factor opt_mkt_d opt_mkt_m
+        opt_oi_org opt_rank_org opt_vol_org sge_daily"""),
+    ("宏观、利率、外汇与行业经济", """
+        cn_gdp cn_cpi cn_m cn_pmi cn_ppi sf_month cn_schedule eco_cal fx_daily fx_midrate
+        fx_reserves gold_reserves sdr_reserves hibor shibor shibor_quote libor gz_index wz_index
+        us_bp us_hs us_job_offers us_pce us_pmi us_ppi us_rs us_tbr us_tltr us_trltr us_trycr
+        us_tycr us_unemployment fund_aum_amc_kofia stk_trend_kofia fund_aum_type_kofia
+        fund_flow_kofia fund_mmf_kofia fund_overseas_kofia fund_sales_kofia stk_funding_kofia"""),
+    ("新闻、公告、研报与调研", """
+        news major_news cctv_news anns_d research_report report_rc stk_surv broker_recommend
+        irm_qa_sh irm_qa_sz monetary_policy npr aichain_data fintech_award"""),
+)
+
+
+def supplemental(name):
+    return name in supplement.SPECS and name not in OVERSEAS_SHARED
+
+
+class Queue:
+    def __init__(self):
+        self.targets = iter((category, name) for category, names in GROUPS for name in names.split())
+        self.current = None
+        self.width = 366
+        self.opened = {}
+        self.sessions = {}
+
+    def next(self, store, clock, denied, report):
+        from .history import backlog
+        db, root = store.db, store.root
+        while True:
+            if not self.current:
+                self.current = next(self.targets, None)
+                self.width = 366
+                if not self.current:
+                    return []
+            category, name = self.current
+            if name in denied:
+                self.current = None
+                continue
+            report.update(category=category, api=name)
+            waiting = report.setdefault("blocked", {})
+            if name in replay.RULES:
+                jobs, stats = replay.candidates(db, root, clock, names={name})
+                report["extended"][name] = stats[name]
+                if stats[name].get("blocked"):
+                    waiting[name] = stats[name]["blocked"]
+            elif supplemental(name):
+                cutoff = clock.date() - timedelta(days=int((clock.hour, clock.minute) < (21, 30)))
+                if cutoff not in self.opened:
+                    sessions, gaps = calendar(root.parent / "db_cn_basic.db", START, cutoff)
+                    if gaps or not sessions:
+                        raise RelayError("calendar_gap")
+                    self.opened[cutoff] = sorted(sessions)
+                jobs = supplement.candidates(db, clock, self.opened[cutoff], cutoff,
+                                             specs={name: supplement.SPECS[name]}, waiting=waiting)
+            else:
+                jobs, stats = backlog(db, root, clock, names={name}, batch_limit=self.width,
+                                      session=self.sessions)
+                report["coverage"].update(stats)
+                if not jobs and stats[name].get("unattempted"):
+                    waiting[name] = "dependency_or_backoff"
+            if jobs:
+                return jobs[:1]
+            self.current = None

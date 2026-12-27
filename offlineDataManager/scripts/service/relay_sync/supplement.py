@@ -86,7 +86,10 @@ def build_request(name, spec, days, variant="", fixed=None):
     return Request(Job(name, day, params, variant, fields=fields, optional=True), spec.date_key, days, spec.kind)
 
 
-def latest(db):
+def latest(db, name=None):
+    if name is not None:
+        return {(name, d, v): (s, t) for d, v, s, t in db.execute(
+            "SELECT day,variant,state,checked_at FROM events WHERE api=? ORDER BY id", (name,))}
     # A versioned, per-partition checkpoint. Failed attempts never advance heads.
     return {(name, day, variant): (state, checked) for name, day, variant, state, checked
             in db.execute("SELECT api,day,variant,state,checked_at FROM latest")
@@ -186,7 +189,7 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
     waiting = {} if waiting is None else waiting
     sources = {}
     specs = SPECS if specs is None else specs
-    seen = latest(db)
+    seen = latest(db, next(iter(specs))) if len(specs) == 1 else latest(db)
     from .scope_progress import progress_by_scope
     scope_progress = progress_by_scope(seen)
 
@@ -343,6 +346,8 @@ def collect(client, req, meta, max_pages=400):
     size = 10000 if job.name == "fut_basic" else min(1000, meta["page"])
     if req.kind != "factor_review":
         size = LARGE_PAGES.get(job.name, size)
+    if req.kind == "history_range":
+        size = {"stock_st": 5000, "stk_premarket": 6000}.get(job.name, size)
     fields = None
     # Default projections can omit quote identifiers or report versions.
     # Ask for the catalogued columns and verify the response on every page.
@@ -438,6 +443,9 @@ def collect(client, req, meta, max_pages=400):
             buckets[day].append(row)
         more = hint is True
         if not more and len(rows) < size:
+            # Confirm the end even if a relay silently caps a range.
+            if req.kind == "history_range":
+                continue
             if job.name not in LARGE_PAGES or (hint is False and len(rows) < 100):
                 break
     else:
@@ -594,6 +602,23 @@ def published_since(db, req, queued_at):
     return False
 
 
+def execute(store, guard, req, meta, summary):
+    job = req.job
+    fields, buckets, pages = collect(guard, req, meta)
+    if job.name == "ccass_hold_detail":
+        from .page_recovery import validate
+        summary_frame = read("ccass_hold", job.day, root=store.root)
+        total = summary_frame.loc[summary_frame.ts_code == job.params["ts_code"], "hold_nums"]
+        if len(total) != 1:
+            raise RelayError("participant_count")
+        validate(req, buckets, int(total.iloc[0]))
+    guard.check()
+    state = publish(store, req, fields, buckets, pages)
+    summary["accepted_rows"] = summary.get("accepted_rows", 0) + sum(map(len, buckets.values()))
+    summary["accepted_partitions"] = summary.get("accepted_partitions", 0) + len(buckets)
+    return state
+
+
 def run(store, client, control, summary, seconds):
     meta = catalog()
     if set(SPECS) != set(meta) - set(default_names(meta)) - {"etf_mins"}:
@@ -672,17 +697,7 @@ def run(store, client, control, summary, seconds):
                         continue
                     executed = True
                     guard = request_guard(bound, store.db, job, seconds)
-                    fields, buckets, pages = collect(guard, req, meta[job.name])
-                    if job.name == "ccass_hold_detail":
-                        from .page_recovery import validate
-                        summary_frame = read("ccass_hold", job.day, root=store.root)
-                        total = summary_frame.loc[summary_frame.ts_code == job.params["ts_code"], "hold_nums"]
-                        if len(total) != 1:
-                            raise RelayError("participant_count")
-                        validate(req, buckets, int(total.iloc[0]))
-                    state = publish(store, req, fields, buckets, pages)
-                    summary["accepted_rows"] += sum(map(len, buckets.values()))
-                    summary["accepted_partitions"] += len(buckets)
+                    state = execute(store, guard, req, meta[job.name], summary)
             except RelayError as exc:
                 state = exc.kind
                 if state in ("deferred", "rate") and summary.get("pages_seen", 0) > 0:
@@ -720,6 +735,9 @@ def main():
     control = BASE / ".runtime/relay_control"
     if not root.is_absolute() or not (root / "catalog.sqlite3").is_file():
         raise ValueError("missing relay catalog")
+    if (control / "history.ordered").is_file():
+        # The ordered history worker is the sole owner of backfill in this mode.
+        return 0
     with (control / "supplement.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

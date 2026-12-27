@@ -355,7 +355,7 @@ def margin_review(db, root, clock):
     return missing, due
 
 
-def candidates(db, root, clock):
+def candidates(db, root, clock, *, names=None):
     today = clock.date()
     cutoff = today - DAY * int((clock.hour, clock.minute) < (21, 30))
     sessions, gaps = calendar(root.parent / "db_cn_basic.db", START, cutoff)
@@ -367,6 +367,8 @@ def candidates(db, root, clock):
     cache, jobs, statuses = {"audit": legacy_audit()}, [], {}
     repairs = gaps_from_audit(cache["audit"])
     for name, (_, key, _) in RULES.items():
+        if names is not None and name not in names:
+            continue
         states = {}
         for day, variant, state, at in db.execute(
             "SELECT day,variant,state,checked_at FROM events WHERE api=? ORDER BY id", (name,)

@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import time
 
-from . import archive, replay
+from . import archive, ordered_history, replay, supplement
 from .auction import BASE, START, Guard, credentials, save_json
 from .history_lock import OVERSEAS_SHARED, history_slot
 from .monitor import is_running, quota, read_db
@@ -138,7 +138,7 @@ def validate_factor_review(store, job, fields, rows):
         raise RelayError("factor_conflict")
 
 
-def backlog(db, root, clock, *, names=None, disabled=()):
+def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, session=None):
     """Count all main targets, returning only one ready request per API."""
     end = bounds(db)
     names = (historical_apis() | OVERSEAS_SHARED) if names is None else set(names)
@@ -174,7 +174,7 @@ def backlog(db, root, clock, *, names=None, disabled=()):
     # After the first round, last checkpoint time enforces fairness.
     started = db.execute("SELECT value FROM settings WHERE name='history_started'").fetchone()
     served = {n: at for n, at in served.items() if started and at >= started[0]}
-    session = {}
+    session = {} if session is None else session
     for name in order(names, served):
         if name in PERIODS:
             dates = sorted(periods[name], reverse=True)
@@ -233,6 +233,9 @@ def backlog(db, root, clock, *, names=None, disabled=()):
                         if j.variant == variant
                     )
                     chosen = Request(job, "", (day,), "main")
+                    if batch_limit is not None:
+                        from .history_batch import batch
+                        chosen = batch(chosen, dates[i:i+batch_limit], accepted, previous, batch_limit)
         if chosen:
             queue.append(chosen)
         stats[name] = dict(counts)
@@ -288,6 +291,9 @@ class HistoryGuard(Guard):
 
 def execute(store, guarded, req, meta):
     job = req.job
+    if req.kind == "history_range":
+        from .history_batch import execute as execute_batch
+        return execute_batch(store, guarded, req, meta)
     if req.kind == "main":
         return fetch_partition(store, guarded, job, meta)
     fields, buckets, pages = collect(guarded, req, meta)
@@ -341,7 +347,10 @@ def combined_plan(db, root, clock, *, disabled=(), include_replay=True):
     return merged + queue, stats, extended
 
 
-def run(store, client, control, report, limit=None, *, include_replay=False):
+def run(store, client, control, report, limit=None, *, include_replay=False, ordered=False):
+    sequence = ordered_history.Queue() if ordered else None
+    if ordered:
+        report.update(mode="ordered", coverage={}, extended={})
     meta = catalog()
     deadline = time.monotonic() + 25 * 60
     guard = HistoryGuard(client, store.root, control, deadline, report)
@@ -360,10 +369,15 @@ def run(store, client, control, report, limit=None, *, include_replay=False):
             if not scope:
                 return kind
             denied.add(scope)
-        queue, stats, extended = combined_plan(store.db, store.root, clock, disabled=denied,
-                                                include_replay=include_replay)
-        report["extended"] = extended
-        report.update(coverage=stats, coverage_at=now(), ready=len(queue), state="running",
+        if sequence:
+            if is_running(control, "supplement.lock"):
+                return "deferred"
+            queue = sequence.next(store, clock, denied, report)
+        else:
+            queue, stats, extended = combined_plan(store.db, store.root, clock, disabled=denied,
+                                                   include_replay=include_replay)
+            report.update(coverage=stats, extended=extended)
+        report.update(coverage_at=now(), ready=len(queue), state="running",
                       history_end=ymd(bounds(store.db)))
         if not queue:
             return "review"
@@ -372,15 +386,19 @@ def run(store, client, control, report, limit=None, *, include_replay=False):
             guard.check()
             job = req.job
             with history_slot(control, job.name) as acquired:
-                if not acquired or not still_needed(store.db, req):
+                extra = sequence and ordered_history.supplemental(job.name)
+                if not acquired or (not extra and not still_needed(store.db, req)):
                     continue
-                report.update(at=now(), active=list(job.id), pages=0)
+                report.update(at=now(), active=list(job.id), pages=0,
+                              batch_start=req.dates[-1], batch_size=len(req.dates))
                 save_json(control / "history.json", report)
                 try:
                     # Give grouped constituent calls a full slot, including near rotation.
                     if job.name in MEMBERS:
                         guard.until = max(deadline, time.monotonic() + 40 * 60)
-                    if job.name in replay.RULES:
+                    if extra:
+                        state = supplement.execute(store, guard, req, meta[job.name], report)
+                    elif job.name in replay.RULES:
                         state = replay.execute(store, guard, req)
                     else:
                         state = execute(store, guard, req, meta[job.name])
@@ -388,11 +406,22 @@ def run(store, client, control, report, limit=None, *, include_replay=False):
                     state = exc.kind
                     if state in STOP:
                         return state
+                    if sequence and req.kind == "history_range" and state in {
+                            "invalid", "incomplete_range", "scope_date", "duplicate", "duplicate_key",
+                            "page_overlap", "fields", "schema", "truncated", "oversize"}:
+                        # Retry a smaller contiguous window, ultimately an exact date.
+                        # An invalid range is not evidence about any single session.
+                        sequence.width = max(1, len(req.dates) // 2)
+                        report.update(range_retry=state, active=None)
+                        count += 1
+                        continue
                     store.record(job, state, pages=report["pages"])
                 finally:
                     guard.until = deadline
                 if state not in {"ok", "no_event"}:
                     denied.add(job.name)
+                    if sequence:
+                        report["blocked"][job.name] = state
                 count += 1
                 report["outcomes"][state] += 1
                 report.update(at=now(), active=None, last=[*job.id, state])
@@ -418,6 +447,14 @@ def main():
         raise ValueError("missing catalog")
     if args.plan:
         with read_db(root / "catalog.sqlite3") as db:
+            if (control / "history.ordered").is_file():
+                from types import SimpleNamespace
+                report = dict(mode="ordered", coverage={}, extended={})
+                jobs = ordered_history.Queue().next(
+                    SimpleNamespace(db=db, root=root), datetime.now(CST), set(), report)
+                print(encode(dict(report, next=[r.job.id for r in jobs],
+                                  batch_size=len(jobs[0].dates) if jobs else 0)))
+                return 0
             queue, stats, extended = combined_plan(db, root, datetime.now(CST))
             print(encode(dict(history_end=ymd(bounds(db)), coverage=stats, extended=extended,
                               next=[q.job.id for q in queue])))
@@ -433,7 +470,8 @@ def main():
                 credentials(control.parent / "relay.url"), credentials(control.parent / "relay.token"),
                 control, supplement=True, rpm=SUPPLEMENT_RPM, daily_cap=SUPPLEMENT_CAP,
             )) as client:
-                report["state"] = run(store, client, control, report, args.limit, include_replay=True)
+                report["state"] = run(store, client, control, report, args.limit, include_replay=True,
+                                      ordered=(control / "history.ordered").is_file())
         except RelayError as exc:
             report["state"] = exc.kind
         except Exception as exc:

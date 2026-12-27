@@ -223,3 +223,19 @@ keys = get_relay_partitions("fut_index_daily", "20180101", "20181231")
 copper = get_relay_range("fut_index_daily", "20180101", "20181231", variant="CU.NH")
 reported = get_relay_range("ccass_hold_detail", "20261225", "20261225", variant="disclosed-00005.HK")
 ```
+
+## 按大类顺序回填
+
+在 Mac mini 的项目根目录创建空文件 `.runtime/relay_control/history.ordered`，由原有的 `tushareRelay.history` LaunchAgent 在下一轮读取。切换前应先等待在途请求提交，确保独立的 supplement 已退出。标记存在时，独立 supplement 下载入口会退出，避免并发轮转。主日更及其 `first_day` 保持原配置。分钟、竞价、实时采样及 Luna 的开关独立管理。此模式不会另行运行补充队列的实时采样及快照刷新。
+
+[大类顺序和接口表](../offlineDataManager/scripts/service/relay_sync/ordered_history.py) 包含 13 类的 233 个历史接口及 14 个原库补缺接口。每批提交后重新检查同一个接口，直到没有可执行的日期、标的或分组，再处理下一项。重启后按同一顺序查询已发布记录与尝试日志。遇到接口错误、依赖未满足或冷却期时保留记录，后续轮次重新评估。全局配额、日更、缺盘和低空间保护仍然生效。覆盖检查仍须区分无事件日期、未查询、隔离、权限及已发布状态。
+
+在项目根目录查看下一批，不发网络请求。
+
+```sh
+.venv/bin/python -B -m offlineDataManager.scripts.service.relay_sync.history --plan
+```
+
+运行状态记录于 `.runtime/relay_control/history.json`。查看 `category`、`api`、`batch_start`、`batch_size`、`pages`、`last` 和 `blocked`。覆盖计数为选取请求时的快照，`outcomes` 按本轮批次数统计。实际进度以 `get_relay_partitions` 和 `get_relay_range` 为准。创建 `history.pause` 可在检查点暂停。移除 `history.ordered` 后，下一次启动恢复轮转模式，独立 LaunchAgent 的启停仍须按本机设置管理。
+
+[区间取数](../offlineDataManager/scripts/service/relay_sync/history_batch.py) 只合并相邻未查询区间。新股按自然年内的申购日期取数，按 `ipo_date` 分区。ST 名单每批最多 20 个交易日，盘前股本使用全市场单日大页。GDP 按季度，CPI、PPI、货币供应、PMI 与社融按月。短页继续探测下一偏移量，按返回日期及业务键校验后分区提交。发现缺期、重复或范围错误时缩小请求，必要时退回单日或单期。历史新股空区间不会直接整年标成无事件。跨盘读取应核对结果中的 `observed_days`、`failed_days` 和 `no_event_days`。
