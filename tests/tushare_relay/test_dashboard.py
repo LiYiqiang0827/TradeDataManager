@@ -46,3 +46,35 @@ def test_speed_windows_isolate_queues_and_duplicate_versions(tmp_path):
         speeds = d.speeds(store.db,ledger,current,rows)
         assert len(speeds) == 60 and speeds[-1] == [2,1,1] and speeds[-2] == [0,0,1]
         assert rows["bak_basic"]["calls"] == 1
+
+
+def test_bak_basic_finished_dates_come_only_from_published_data(tmp_path, monkeypatch):
+    days = {"20260105", "20260106", "20260107", "20260108"}
+    monkeypatch.setattr(d, "targets", lambda *_: {"bak_basic": (days, {""}, "交易日")})
+    monkeypatch.setattr(d, "quota", lambda *_: {"gates": []})
+    monkeypatch.setattr(d, "is_running", lambda *a: False)
+    with closing(sqlite3.connect(tmp_path/"relay_quota.sqlite3")) as ledger, ledger:
+        ledger.execute("CREATE TABLE calls(api,at,pool)")
+
+    def row():
+        status = d.snapshot(tmp_path, tmp_path)
+        return next(r for g in status["groups"] for r in g["items"] if r["api"] == "bak_basic")
+
+    with closing(Store(tmp_path/"tushare_relay")) as store:
+        for day in ("20260106", "20260108"):
+            store.save(Job("bak_basic", day, {}), ["ts_code"], [["A"]], 1)
+        for day in ("20260105", "20260107"):
+            store.record(Job("bak_basic", day, {}), "empty")
+        assert row()["status"] == "待复核"
+        for day in ("20260105", "20260107"):
+            store.record(Job("bak_basic", day, {}), "empty")
+        data = row()
+        assert (data["status"], data["start"], data["end"]) == ("下载结束", "20260106", "20260108")
+        assert data["hits"] == data["count"] == 2 and data["checked"] == 4
+        assert not data["errors"]
+        days.add("20260109")
+        assert row()["status"] != "下载结束"
+        store.save(Job("bak_basic", "20260109", {}), ["ts_code"], [["A"]], 1)
+        assert row()["end"] == "20260109" and row()["status"] == "下载结束"
+        store.record(Job("bak_basic", "20260107", {}), "transient")
+        assert row()["status"] == "待复核"

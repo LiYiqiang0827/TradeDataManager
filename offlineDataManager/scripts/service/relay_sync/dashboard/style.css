@@ -21,3 +21,7 @@ dialog{width:min(470px,92%);border:0;border-radius:14px;color:var(--ink);padding
 .lane .track{height:4px;margin:6px 0 0}
 
 #presence{font-size:12px;color:var(--gray);margin:-6px 0 14px;line-height:1.8}
+
+.range>span{display:block;font-size:12px;line-height:1.8;white-space:nowrap}
+.rangeMobile{display:none}
+@media(max-width:560px){.rangeMobile{display:block}.rangeDesktop{display:none}.range>span{font-size:11px}}

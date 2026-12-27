@@ -6,7 +6,8 @@ const date = d => !d?"—":d.replace(/^(\d{4})(\d{2})(\d{2})$/,"$1-$2-$3").repla
 const time = t => t ? t.substring(0,19).replace("T"," ") : "—";
 const short = v => v>=10000 ? (v/10000).toFixed(1)+"万" : fmt(Math.round(v));
 const needsReview = x => !x.localBars && (x.status === "待复核" || x.errors > 0);
-const checked = x => ["已查完","已覆盖"].includes(x.status);
+const checked = x => ["已查完","已覆盖","下载结束"].includes(x.status);
+const dateRange = r => '<span class="range"><span>开始　'+date(r.start)+'</span><span>结束　'+date(r.end)+'</span></span>';
 const pct = x => x.goal ? (x.checked*100/x.goal).toFixed(1)+"%" : "—";
 const track = x => '<div class="track"><span style="width:'+pct(x)+'"></span></div>';
 const badge = x => '<span class="badge '+(checked(x)?"bDone":x.status==="下载中"?"bLive":x.status==="待复核"?"bWarn":"")+'">'+esc(x.status)+'</span>';
@@ -24,7 +25,7 @@ function renderLanes(s){
 function renderSummary(){
  const s=data, a=all.find(x=>x.api===s.active), n=all.filter(checked).length, good=s.state==="下载中";
  const local=all.filter(r=>r.localBars).length, multi=s.parallel>1;
- $("sub").textContent=s.groups.length+" 个大类　·　"+(all.length-local)+" 项下载　·　"+n+" 项已查完或已覆盖　·　"+local+" 项日线合成";
+ $("sub").textContent=s.groups.length+" 个大类　·　"+(all.length-local)+" 项下载　·　"+n+" 项已结束　·　"+local+" 项日线合成";
  $("mode").textContent=multi?"按大类并行回填":s.mode?"顺序回填 · 高速模式":"顺序回填";
  $("jump").textContent=multi?"查看并行任务 ↘":"定位当前接口 ↘";
  $("jump").disabled=!a||!good;
@@ -82,13 +83,18 @@ function renderList(){
  $("found").textContent=showing.length+" 项";
  $("table").innerHTML=showing.slice(index*PER,index*PER+PER).map(r=>
   '<tr data-api="'+r.api+'" class="'+(r.status==="下载中"?"current":"")+'"><td><button class="namebtn">'+esc(r.title)+'</button><small class="code">'+esc(r.api)+'</small></td><td>'+badge(r)+(r.errors&&!r.localBars?'<small class="amber">'+fmt(r.errors)+' 待核</small>':"")+'</td><td><div class="mini">'+
-  (r.localBars?"由日线计算":r.goal?'<strong>'+pct(r)+'</strong>'+track(r)+'<small>'+fmt(r.checked)+' / '+fmt(r.goal)+' '+r.unit+'</small>':fmt(r.count)+' 个分区<small>'+(r.legacy!=null?"原库补缺":"目标待核")+'</small>')+
-  '</div></td><td class="num">'+fmt(r.rows)+'</td><td>'+date(r.start)+'<small>'+date(r.end)+'</small></td><td class="num">'+fmt(r.calls)+'</td><td class="arrow">›</td></tr>').join("")||'<tr><td colspan="7" class="empty">未找到匹配的接口</td></tr>';
+  (r.status==="下载结束"?'<span class="rangeMobile">'+dateRange(r)+'</span><span class="rangeDesktop">—</span>':r.localBars?"由日线计算":r.goal?'<strong>'+pct(r)+'</strong>'+track(r)+'<small>'+fmt(r.checked)+' / '+fmt(r.goal)+' '+r.unit+'</small>':fmt(r.count)+' 个分区<small>'+(r.legacy!=null?"原库补缺":"目标待核")+'</small>')+
+  '</div></td><td class="num">'+fmt(r.rows)+'</td><td>'+dateRange(r)+'</td><td class="num">'+fmt(r.calls)+'</td><td class="arrow">›</td></tr>').join("")||'<tr><td colspan="7" class="empty">未找到匹配的接口</td></tr>';
  $("footnote").textContent="已发布 "+fmt(showing.reduce((n,r)=>n+r.rows,0))+" 行 · 点击接口查看详情";
  $("pagination").innerHTML='<button id="prev" '+(index===0?"disabled":"")+'>上一页</button> '+(index+1)+' / '+pages+' <button id="next" '+(index+1>=pages?"disabled":"")+'>下一页</button>';
 }
 function showDetail(){
  const r=all.find(x=>x.api===selected); if(!r)return;
+ if(r.status==="下载结束"){
+  $("content").innerHTML='<h2>'+esc(r.title)+'　'+badge(r)+'</h2><div class="code">'+esc(r.api)+'</div><dl><dt>数据开始日期</dt><dd>'+date(r.start)+'</dd><dt>数据结束日期</dt><dd>'+date(r.end)+'</dd></dl>';
+  if(!$("detail").open)$("detail").showModal();
+  return;
+ }
  if(r.localBars){
   $("content").innerHTML='<h2>'+esc(r.title)+'　'+badge(r)+'</h2><div class="code">'+esc(r.api)+'</div><p>周月线由日线合成，已退出历史下载和增量请求。旧中转记录保留供查验，不计入回填进度。</p>';
   if(!$("detail").open)$("detail").showModal();
@@ -133,7 +139,7 @@ $("span").onclick=e=>{const b=e.target.closest("button");if(b){span=+b.dataset.s
 $("speeds").onclick=e=>{const b=e.target.closest("button");if(b){metric=+b.dataset.metric;renderSummary()}};
 $("jump").onclick=()=>{if(!data)return;const a=all.find(x=>x.api===data.active);if(!a)return;if(data.parallel>1){group=-1;index=0;$("status").value="下载中"}else{group=a.group;index=Math.floor(data.groups[group].items.findIndex(x=>x.api===a.api)/PER);$("status").selectedIndex=0}$("search").value="";renderList();document.querySelector("tr.current")?.scrollIntoView({block:"center",behavior:"smooth"})};
 $("csv").onclick=()=>{
- const rows=[["大类","接口","名称","状态","已查分区","目标分区","单位","已发布分区","入库行数","首分区","末分区","请求/分","异常或空返回","文档上限","更新时间"],...showing.map(r=>[data.groups[r.group].name,r.api,r.title,r.status,r.goal?r.checked:"",r.goal||"",r.unit,r.count,r.rows,r.start,r.end,r.calls,r.errors,r.page,time(r.last)])];
+ const rows=[["大类","接口","名称","状态","已查分区","目标分区","单位","已发布分区","入库行数","数据开始日期","数据结束日期","请求/分","待核分区","文档上限","更新时间"],...showing.map(r=>[data.groups[r.group].name,r.api,r.title,r.status,r.goal?r.checked:"",r.goal||"",r.unit,r.count,r.rows,r.start,r.end,r.calls,r.errors,r.page,time(r.last)])];
  const url=URL.createObjectURL(new Blob(["\ufeff"+rows.map(row=>row.map(c=>'"'+String(c??"").replaceAll('"','""')+'"').join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"}));
  const a=document.createElement("a");a.href=url;a.download="Tushare历史下载_"+data.time.slice(0,10)+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 };

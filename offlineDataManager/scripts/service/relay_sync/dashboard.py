@@ -91,6 +91,12 @@ def rows_for(db, goals, legacy):
                           start="", end="", last="", error="", dates=[], page=page, doc=doc, calls=0,
                           legacy=old.get("rows"), since=SOURCE_START.get(name,""),
                           localBars=name in LOCAL_BARS, rateRows=0)
+    # bak_basic gets one smaller-page retry. A reviewed empty before a
+    # later published day closes that task, but never creates a data row.
+    reviewed = {day for day, in db.execute("""
+        SELECT day FROM events WHERE api='bak_basic' AND variant='' AND state='empty'
+        AND day < (SELECT max(day) FROM heads WHERE api='bak_basic' AND variant='')
+        GROUP BY day HAVING count(*) >= 2""")}
     # The last attempt may have failed with a good previous version still available.
     for name, day, var, state, at, n in db.execute("""
         SELECT l.api,l.day,l.variant,l.state,l.checked_at,p.n FROM latest l
@@ -108,6 +114,10 @@ def rows_for(db, goals, legacy):
             r["end"] = max(r["end"], day)
         elif state == "no_event":
             r["empty"] += 1
+        if (name == "bak_basic" and not var and state == "empty" and n is None
+                and day in reviewed and day in goals.get(name, ((),))[0]):
+            r["checked"] += 1
+            continue
         if state not in ("ok", "no_event") and not (
                 state == "empty" and day < SOURCE_START.get(name,"")):
             r["errors"] += 1
@@ -203,6 +213,8 @@ def snapshot(offline=OFFLINE, control=CONTROL):
             r["error"] = r["error"] or status.get("blocked", {}).get(name)
         elif r["goal"] and r["checked"] == r["goal"]:
             label = "已覆盖" if r["hits"] == r["goal"] else "已查完"
+            if name == "bak_basic" and r["hits"]:
+                label = "下载结束"
         else:
             label = "排队中"
         r["status"] = label
