@@ -71,7 +71,8 @@ def supplemental(name):
 
 
 class Queue:
-    def __init__(self):
+    def __init__(self, *, parallel=False):
+        self.parallel = parallel
         self.targets = iter((category, name) for category, names in GROUPS for name in names.split())
         self.current = None
         self.width = 366
@@ -109,10 +110,12 @@ class Queue:
                                              specs={name: supplement.SPECS[name]}, waiting=waiting)
             else:
                 jobs, stats = backlog(db, root, clock, names={name}, batch_limit=self.width,
-                                      session=self.sessions)
+                                      session=self.sessions, parallel=self.parallel)
                 report["coverage"].update(stats)
                 if not jobs and stats[name].get("unattempted"):
                     waiting[name] = "dependency_or_backoff"
             if jobs:
+                if self.parallel and not supplemental(name) and name not in replay.RULES:
+                    return jobs
                 return jobs[:1]
             self.current = None

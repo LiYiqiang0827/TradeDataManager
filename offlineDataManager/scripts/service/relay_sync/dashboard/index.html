@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tushare 历史下载监控 · TradingDataManager</title>
+<link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body>
+<header><div class="frame bar">
+<div class="brand"><svg width="31" height="31" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#13a58e"/><path d="M7 23V13m6 10V8m6 15v-7m6 7V6" stroke="white" stroke-width="3.3" stroke-linecap="round"/></svg>TradingDataManager</div>
+<span class="crumb">数据中心　/　历史下载</span>
+<div class="sync"><span id="sync">正在读取本机数据</span><button id="refresh" title="立即刷新" aria-label="立即刷新"><svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none"><path d="M20 7a9 9 0 1 0 1 8M20 2v6h-6"/></svg></button></div>
+</div></header>
+<main class="frame">
+<div class="heading"><div><h1>Tushare 历史下载监控</h1><div id="sub">按大类顺序回填 · 北京时间</div></div><div class="headtools"><span id="mode"></span><button id="jump">定位当前接口 ↘</button></div></div>
+<div id="warning" role="status" hidden></div>
+<div class="summary">
+<section id="active" class="dark"><div class="placeholder">正在连接历史任务…</div></section>
+<section class="chart"><div class="flex"><h2>下载速度</h2><div class="segment" id="span"><button data-span="15">15 分钟</button><button data-span="30" class="sel">30 分钟</button><button data-span="60">1 小时</button></div></div>
+<div class="speeds" id="speeds"></div><div id="plot"><svg id="graph" viewBox="0 0 680 138" preserveAspectRatio="none" role="img" aria-label="每分钟下载量趋势"></svg><div id="tip" hidden></div></div></section>
+</div>
+<div id="resources"></div>
+<div class="workspace">
+<aside><div class="navTitle"><h2>数据大类</h2><small>接口数</small></div><nav id="nav"></nav></aside>
+<section class="list"><div class="filters"><div><h2 id="tabname">全部接口</h2><small id="found"></small></div>
+<div class="tools"><input id="search" type="search" placeholder="搜索接口或中文名称" aria-label="全库搜索"><select id="status" aria-label="筛选接口状态"><option>全部状态</option><option>下载中</option><option>已覆盖</option><option>已查完</option><option>排队中</option><option>待复核</option></select><button id="csv" title="导出当前列表">导出 CSV</button></div></div>
+<div class="tablebox"><table><thead><tr><th>接口 / 数据名称</th><th>状态</th><th>历史进度</th><th class="num">已入库行数</th><th>首末分区</th><th class="num">请求 / 分</th><th></th></tr></thead><tbody id="table"></tbody></table></div>
+<div class="foot"><div id="footnote"></div><div id="pagination"></div></div></section></div>
+<details><summary>统计口径与数据来源</summary>
+<p>页面每 5 秒刷新。速度以本机记录的最近 60 秒为准。入库行数来自当前已发布版本，请求数来自历史补采池，包含分页、空返回和重试。设置的请求频率仅是本机上限。点选速度指标可切换趋势图。</p>
+<p>历史进度按目标分区核查。已覆盖表示目标分区都有发布记录。已查完包含明确无事件的日期，不保证每个证券都有记录。首末分区之间可能有缺口。多标的、跨市场或原库补缺任务无法确认分母时只显示已发布分区数。原库行数与补采行数分开计算。</p>
+<p>目标从 2015 年起，按交易日历、自然日或统计期计算。股票历史列表按 2016 年起算，盘前股本按 2024 年 5 月起算。盘中以昨日为截止，21:30 后计入当日。来源起始日之前的额外探查不计入目标进度。按接口查看来源与详情。</p>
+</details>
+<footer>TradingDataManager　·　Mac mini 本机只读监控　·　不包含独立的分钟与竞价队列</footer>
+</main>
+<dialog id="detail"><div class="flex"><span>接口详情</span><button id="close" aria-label="关闭">✕</button></div><div id="content"></div></dialog>
+</body></html>

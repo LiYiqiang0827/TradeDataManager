@@ -9,7 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from .transport import RelayError
 from . import expanded as ex
-from . import archive
+from . import archive, page_limits
 
 CST = ZoneInfo("Asia/Shanghai")
 
@@ -404,7 +404,7 @@ def check(job, cols, row):
             raise RelayError("key_" + k)
 
 
-def fetch_partition(store, client, job, meta, *, max_pages=400):
+def fetch_partition(store, client, job, meta, *, max_pages=400, review_empty=False):
     """Never publish a partial result. A capped page is probed even if has_more is false."""
     if job.name in ("ts_member", "dc_member") and not job.variant:
         return members(store, client, job, meta)
@@ -424,14 +424,16 @@ def fetch_partition(store, client, job, meta, *, max_pages=400):
         "etf_basic": 3000,
         "etf_share_size": 3000,
     }.get(job.name, min(1000, meta["page"]))
+    default = page
+    page = 1000 if review_empty else page_limits.page_size(client, job.name, default)
     rpm = min(10, meta["rpm"])
     rows, seen, keys, columns = [], set(), set(), None
     more = False
     collision = False
     cross_page = False
     for i in range(max_pages):
-        fields, batch, hint = client.fetch(
-            job.name, dict(job.params, limit=page, offset=len(rows)), fields=job.fields, rpm=rpm
+        fields, batch, hint, page = page_limits.fetch_page(
+            client, job, job.fields, rpm, len(rows), page, default
         )
         if not batch:
             if more or hint:
@@ -490,6 +492,7 @@ def fetch_partition(store, client, job, meta, *, max_pages=400):
         if (
             not more
             and len(batch) < page
+            and not page_limits.probe_short(len(batch), page, default, hint)
             and (
                 hint is False
                 or job.name

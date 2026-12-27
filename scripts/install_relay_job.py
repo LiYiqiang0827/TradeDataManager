@@ -75,6 +75,7 @@ def main():
     parser = argparse.ArgumentParser()
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--history", action="store_true")
+    modes.add_argument("--dashboard", action="store_true", help="Install loopback read-only progress server")
     modes.add_argument("--supplement", action="store_true")
     modes.add_argument("--minutes", action="store_true")
     modes.add_argument("--auction", choices=["bars", "ticks"])
@@ -89,7 +90,7 @@ def main():
     if not db.is_absolute() or not (db / "offline/db_cn_basic.db").is_file():
         raise SystemExit("Missing trading calendar")
     rt.mkdir(exist_ok=True)
-    for f in [] if args.monitor else [rt / "relay.token", rt / "relay.url"]:
+    for f in [] if args.monitor or args.dashboard else [rt / "relay.token", rt / "relay.url"]:
         if (
             not f.is_file()
             or f.is_symlink()
@@ -98,6 +99,12 @@ def main():
         ):
             raise SystemExit("Expected private file: " + str(f))
     job = plist(root, db, monitor=args.monitor, auction=args.auction, minutes=args.minutes, supplement=args.supplement, history=args.history)
+    if args.dashboard:
+        job["Label"] += ".dashboard"
+        job["ProgramArguments"][-2:] = ["offlineDataManager.scripts.service.relay_sync.dashboard"]
+        del job["StartCalendarInterval"]
+        job.update(KeepAlive=True, ThrottleInterval=30, StandardOutPath="/dev/null",
+                   StandardErrorPath=str(rt / "relay-dashboard.err"))
     label = job["Label"]
     target = Path.home() / "Library/LaunchAgents" / (label + ".plist")
     content = plistlib.dumps(job)

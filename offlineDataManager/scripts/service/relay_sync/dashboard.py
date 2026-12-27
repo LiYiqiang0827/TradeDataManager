@@ -1,0 +1,251 @@
+"""Loopback-only, read-only monitor of the ordered relay history catalog."""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timedelta
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+from threading import Lock
+import time
+
+from . import history as h, replay, supplement
+from .auction import BASE, START
+from .monitor import read_db, quota, is_running
+from .ordered_history import GROUPS
+from .page_limits import PAGES, SOURCE_START
+from .store import CST
+from .transport import HISTORY_RPM
+
+PORT = 18763
+CONTROL = BASE / ".runtime/relay_control"
+OFFLINE = Path(os.environ.get("TRADING_DATABASE_ROOT", Path.home() / "TradingDatabase")) / "offline"
+NAMES = [n for _, names in GROUPS for n in names.split()]
+META = h.catalog()
+MAIN = h.historical_apis()
+ASSETS = Path(__file__).with_name("dashboard")
+
+
+def load(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+@lru_cache(maxsize=2)
+def targets(offline, cutoff):
+    """Dates or date × group. Don't estimate unknown universes by date span."""
+    path = offline / "db_cn_basic.db"
+    days, gaps = h.calendar(path, START, cutoff)
+    if gaps or not days:
+        return {}
+    opened = sorted(days)
+    natural = [h.ymd(START + h.DAY * i) for i in range((cutoff - START).days + 1)]
+    goals = {}
+    periods, _ = h.plan(META, sorted(h.PERIODS), cutoff, cutoff, START, path, [])
+    for name in NAMES:
+        variants = [""]
+        unit = "交易日"
+        if name in h.PERIODS:
+            ds = [r.day for r in periods if r.name == name and r.day >= "2015"]
+            unit = "季度" if name == "cn_gdp" else "月"
+        elif name in MAIN - h.MARKETS:
+            ds = natural if name in h.EVENTS else opened
+            variants = [j.variant for j in h.dated_jobs(name, cutoff, [])]
+            if name in h.EVENTS:
+                unit = "自然日"
+        elif name in ("weekly", "monthly", "index_weekly", "index_monthly"):
+            ds = replay.period_ends(opened[::-1], cutoff, name.endswith("monthly"))
+            unit = "月" if name.endswith("monthly") else "周"
+        elif (name in h.SPECS and name not in supplement.SOURCES and
+              name not in {"dc_concept_cons", "ccass_hold_detail"} and
+              h.SPECS[name].calendar in {"SSE", "natural"}):
+            spec = h.SPECS[name]
+            ds = supplement.period_dates(spec.kind, spec.calendar, cutoff, cutoff, opened)
+            variants = supplement.VARIANTS.get(name, ("", [""]))[1]
+            unit = {"annual": "年", "monthly": "月", "report_period": "报告期",
+                    "weekly": "周"}.get(spec.kind, "交易日" if spec.calendar == "SSE" else "自然日")
+        else:
+            continue
+        if not variants:
+            continue
+        if len(variants) > 1:
+            unit += " × 分组"
+        dates = frozenset(d for d in ds if d >= SOURCE_START.get(name, "20150101"))
+        goals[name] = (dates, frozenset(variants), unit)
+    return goals
+
+
+def rows_for(db, goals, legacy):
+    rows = {}
+    for index, name in enumerate(NAMES, 1):
+        dates, variants, unit = goals.get(name, ((), (), "分区"))
+        meta = META[name] if name in META else replay.meta(name)
+        page, doc = PAGES.get(name, (None, None))
+        old = legacy.get(name, {}) if name in replay.LEGACY or name == "index_basic" else {}
+        rows[name] = dict(api=name, title=meta["title"], index=index, goal=len(dates)*len(variants),
+                          unit=unit, count=0, rows=0, empty=0, checked=0, hits=0, errors=0,
+                          start="", end="", last="", error="", dates=[], page=page, doc=doc, calls=0,
+                          legacy=old.get("rows"), since=SOURCE_START.get(name,""))
+    # The last attempt may have failed with a good previous version still available.
+    for name, day, var, state, at, n in db.execute("""
+        SELECT l.api,l.day,l.variant,l.state,l.checked_at,p.n FROM latest l
+        LEFT JOIN heads h USING(api,day,variant)
+        LEFT JOIN events p ON p.id=h.event_id
+        WHERE l.day>='2015' AND l.variant NOT LIKE 'manual-%' AND l.variant NOT LIKE 'extra-%'"""):
+        r = rows.get(name)
+        if not r:
+            continue
+        r["last"] = max(at, r["last"])
+        if n is not None:
+            r["rows"] += n
+            r["count"] += 1
+            r["start"] = min(r["start"] or day, day)
+            r["end"] = max(r["end"], day)
+        elif state == "no_event":
+            r["empty"] += 1
+        if state not in ("ok", "no_event") and not (
+                state == "empty" and day < SOURCE_START.get(name,"")):
+            r["errors"] += 1
+            if len(r["dates"]) < 12 and day not in r["dates"]:
+                r["dates"].append(day)
+            if at > r.get("errorAt", ""):
+                r.update(errorAt=at, error=state)
+        if r["goal"]:
+            dates, variants, _ = goals[name]
+            if day in dates and var in variants:
+                r["hits"] += int(n is not None)
+                r["checked"] += int(n is not None or state == "no_event")
+    return rows
+
+
+def speeds(db, ledger, now, rows):
+    # One-minute rolling buckets anchored at the snapshot time. Rows are
+    # current accepted partitions only. Retried HTTP attempts count separately.
+    series = [[0,0,0] for _ in range(60)]
+    for name, checked, count in db.execute(
+            "SELECT api,checked_at,n FROM published WHERE checked_at>=?",
+            ((now - timedelta(hours=1)).isoformat(),)):
+        if name in rows:
+            i = int((now - datetime.fromisoformat(checked)).total_seconds() // 60)
+            if 0 <= i < 60:
+                series[i][0] += count
+                series[i][1] += 1
+    for name, stamp in ledger.execute(
+            "SELECT api,at FROM calls WHERE pool='supplement' AND at>?", (now.timestamp()-3600,)):
+        i = int((now.timestamp()-stamp)//60)
+        if name in rows and 0 <= i < 60:
+            series[i][2] += 1
+            if i == 0:
+                rows[name]["calls"] += 1
+    return series[::-1]
+
+
+def snapshot(offline=OFFLINE, control=CONTROL):
+    now = datetime.now(CST)
+    cutoff = now.date() - timedelta(days=int((now.hour, now.minute) < (21, 30)))
+    goals = targets(offline, cutoff)
+    status = load(control/"history.json")
+    q = quota(control, now)
+    locked = is_running(control,"history.lock")
+    active = status.get("api")
+    if active not in NAMES:
+        active = None
+    root = offline / "tushare_relay"
+    legacy = load(control/"legacy_coverage.json").get("apis", {})
+    with read_db(root/"catalog.sqlite3") as db, read_db(control/"relay_quota.sqlite3") as ledger:
+        db.execute("BEGIN")
+        rows = rows_for(db, goals, legacy)
+        series = speeds(db, ledger, now, rows)
+    gates = [g for g in q["gates"] if not g[0] or g[0] == active]
+    paused = any((control/(k+".pause")).exists() for k in ("supplement","history"))
+    try:
+        cold = h.archive.location(root)
+        free = int(shutil.disk_usage(cold).free/2**30) if cold and cold.is_file() else None
+    except (ValueError, OSError):
+        free = None
+    if paused:
+        state = "已暂停"
+    elif free is None:
+        state = "外盘离线"
+    elif gates:
+        state = "等待重试"
+    elif locked:
+        state = "下载中" if status.get("state") == "running" else "准备中"
+    elif is_running(control):
+        state = "日更中"
+    else:
+        state = {"budget":"额度用尽","review":"等待核验","low_disk":"空间不足",
+                 "deferred":"等待调度","rate":"等待调度","limited":"本轮结束"}.get(
+                     status.get("state"),"等待调度" if not status else "检查任务")
+    for name, r in rows.items():
+        if name == active and locked and state == "下载中":
+            label = "下载中"
+        elif r["errors"] or name in status.get("blocked", {}):
+            label = "待复核"
+            r["error"] = r["error"] or status.get("blocked", {}).get(name)
+        elif r["goal"] and r["checked"] == r["goal"]:
+            label = "已覆盖" if r["hits"] == r["goal"] else "已查完"
+        else:
+            label = "排队中"
+        r["status"] = label
+    groups = [dict(name=title, items=[rows[k] for k in names.split()]) for title,names in GROUPS]
+    return dict(time=now.isoformat(), cutoff=h.ymd(cutoff), groups=groups, active=active, state=state,
+                series=series, running=locked, workers=status.get("workers",0) if locked else 0,
+                pace=(min(q["history_pace"][active]["rpm"], 5 if
+                          META.get(active, {}).get("rpm",5) == 5 else HISTORY_RPM)
+                      if active in q.get("history_pace",{}) else None),
+                cap=q.get("supplement_cap",0), used=q.get("supplement_calls",0),
+                mode=status.get("fast", False), disk=free, local=int(shutil.disk_usage(root).free/2**30),
+                retry=max((g[2] for g in gates),default=None),
+                last=status.get("at"), window=status.get("batch_size",0),
+                daily=load(control/"daily.json").get("failed_or_unfinished"))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.headers.get("Host") not in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}:
+            return self.send_error(403)
+        path = self.path.split("?")[0]
+        if path == "/api/status":
+            try:
+                with self.server.lock:
+                    if time.monotonic() >= self.server.expiry:
+                        self.server.payload = json.dumps(snapshot(),ensure_ascii=False).encode()
+                        self.server.expiry = time.monotonic()+3
+                    data = self.server.payload
+            except Exception:
+                return self.send_error(503)
+            mime = "application/json"
+        elif path in {"/", "/app.js", "/style.css"}:
+            data = (ASSETS / ("index.html" if path == "/" else path[1:])).read_bytes()
+            mime = {"/":"text/html", "/app.js":"text/javascript", "/style.css":"text/css"}[path]
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Type",mime+"; charset=utf-8")
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Length",str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def main():
+    with ThreadingHTTPServer(("127.0.0.1",PORT),Handler) as server:
+        server.lock = Lock()
+        server.expiry = 0
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

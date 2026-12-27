@@ -15,7 +15,7 @@ import re
 import shutil
 import time
 
-from . import archive
+from . import archive, page_limits
 from .auction import BASE, START, Guard, credentials, save_json, sessions
 from .plan import catalog, default_names, ymd
 from .remaining_specs import SPECS, VARIANTS
@@ -348,6 +348,9 @@ def collect(client, req, meta, max_pages=400):
         size = LARGE_PAGES.get(job.name, size)
     if req.kind == "history_range":
         size = {"stock_st": 5000, "stk_premarket": 6000}.get(job.name, size)
+    default = size
+    if req.kind != "factor_review":
+        size = page_limits.page_size(client, job.name, size)
     fields = None
     # Default projections can omit quote identifiers or report versions.
     # Ask for the catalogued columns and verify the response on every page.
@@ -368,9 +371,13 @@ def collect(client, req, meta, max_pages=400):
     for index in range(max_pages):
         if isinstance(client, ProgressGuard):
             client.page_checkpoint(index, len(seen))
-        params = job.params if live else dict(job.params, limit=size, offset=len(seen))
-        cols, rows, hint = client.fetch(job.name, params,
-                                        rpm=min(10, meta["rpm"]), fields=requested)
+        rpm = min(10, meta["rpm"])
+        if live:
+            cols, rows, hint = client.fetch(job.name, job.params, rpm=rpm, fields=requested)
+        else:
+            cols, rows, hint, size = page_limits.fetch_page(
+                client, job, requested, rpm, len(seen), size, default
+            )
         if job.name in pinned and isinstance(client, ProgressGuard):
             # Before the HTTP call pages_seen counts completed pages only.
             # Include the received page if validation rejects its schema.
@@ -443,7 +450,13 @@ def collect(client, req, meta, max_pages=400):
             buckets[day].append(row)
         more = hint is True
         if not more and len(rows) < size:
-            # Confirm the end even if a relay silently caps a range.
+            if page_limits.probe_short(len(rows), size, default, hint):
+                continue
+            # Range requests may span entire years. A daily market cross
+            # section can end on an explicit, non-capped final page.
+            if (req.kind == "history_range" and job.name == "stk_premarket"
+                    and size == 8000 and hint is False and len(rows) > 2500):
+                break
             if req.kind == "history_range":
                 continue
             if job.name not in LARGE_PAGES or (hint is False and len(rows) < 100):

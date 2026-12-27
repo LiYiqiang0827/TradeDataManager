@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 
 from .plan import default_names
 from .store import encode
-from .transport import AUCTION_CAP, MINUTE_CAP, MINUTE_APIS, SUPPLEMENT_CAP
+from .transport import AUCTION_APIS, AUCTION_CAP, HISTORY_CAP, MINUTE_CAP, MINUTE_APIS, SUPPLEMENT_CAP
 from datetime import datetime
 
 DAILY_CAP = 1500
@@ -72,14 +72,18 @@ def quota(control, clock):
         gates = db.execute(
             "SELECT scope,kind,until FROM gates WHERE until>?", (clock.timestamp(),)
         ).fetchall()
+    fast = (control / "history.ordered").is_file() and (control / "history.fast").is_file()
+    cap = HISTORY_CAP if fast else SUPPLEMENT_CAP
     return dict(
         calls=used,
         regular_calls=used - auction - minute - supplement,
         supplement_calls=supplement,
-        supplement_remaining=max(0, SUPPLEMENT_CAP - supplement),
+        supplement_remaining=max(0, cap - supplement),
+        supplement_cap=cap,
         remaining=max(0, DAILY_CAP - used + auction + minute + supplement),
         auction_calls=auction,
-        auction_pace={k: v for k, v in pace.items() if k not in MINUTE_APIS},
+        auction_pace={k: v for k, v in pace.items() if k in AUCTION_APIS},
+        history_pace={k: v for k, v in pace.items() if k not in MINUTE_APIS and k not in AUCTION_APIS},
         minute_pace={k: v for k, v in pace.items() if k in MINUTE_APIS},
         minute_calls_24h=rolling,
         minute_remaining=max(0, MINUTE_CAP - rolling),

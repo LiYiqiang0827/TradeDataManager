@@ -11,14 +11,16 @@ from pathlib import Path
 import shutil
 import time
 
-from . import archive, ordered_history, replay, supplement
+from . import archive, history_pool, ordered_history, replay, supplement
 from .auction import BASE, START, Guard, credentials, save_json
 from .history_lock import OVERSEAS_SHARED, history_slot
 from .monitor import is_running, quota, read_db
+from .page_limits import SOURCE_START
 from .plan import SNAP, MONTHS, EVENTS, calendar, catalog, dated_jobs, default_names, plan, ymd
 from .store import CST, Store, encode, fetch_partition, now, read
 from .supplement import SPECS, Request, build_request, collect, publish
-from .transport import AUCTION_APIS, Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
+from .transport import (AUCTION_APIS, Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM,
+                        HISTORY_CAP, HISTORY_RPM)
 
 DAY = timedelta(days=1)
 PERIODS = MONTHS | {"cn_schedule", "cn_gdp"}
@@ -73,6 +75,15 @@ def ready(prev, clock):
     if state not in {"deferred", "transient", "rate", "budget", "state", "dependency"}:
         return False
     return clock - datetime.fromisoformat(at) >= timedelta(minutes=30)
+
+
+def empty_review(db, key, prior):
+    name, day, variant = key
+    if not prior or prior[0] != "empty" or name not in SOURCE_START or day < SOURCE_START[name]:
+        return False
+    return db.execute(
+        "SELECT COUNT(*) FROM events WHERE api=? AND day=? AND variant=? AND state='empty'",
+        key).fetchone()[0] == 1
 
 
 def member_recheck(db, key, prior, clock):
@@ -138,8 +149,8 @@ def validate_factor_review(store, job, fields, rows):
         raise RelayError("factor_conflict")
 
 
-def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, session=None):
-    """Count all main targets, returning only one ready request per API."""
+def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, session=None, parallel=False):
+    """Count all main targets. Prefetch only independent dates of a single API."""
     end = bounds(db)
     names = (historical_apis() | OVERSEAS_SHARED) if names is None else set(names)
     calpath = root.parent / "db_cn_basic.db"
@@ -184,6 +195,11 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
             j.variant for j in dated_jobs(name, end, [])
         )
         counts = Counter()
+        prefetch = parallel and len(names) == 1 and name in history_pool.INDEPENDENT
+        since = SOURCE_START.get(name) if prefetch else None
+        if since and any(api == name and d < since for api, d, _ in accepted):
+            since = None
+        probed = set()
         chosen = None
         if name == "us_adjfactor" and name not in disabled:
             review = factor_review(db, clock)
@@ -191,6 +207,12 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
                 req = build_request(name, SPECS[name], (review,))
                 chosen = Request(req.job, req.key, req.dates, "factor_review")
         for i, day in enumerate(dates):
+            if since and day < since:
+                quarter = (day[:4], (int(day[4:6])-1)//3)
+                if quarter in probed:
+                    counts["before_source"] += 1
+                    continue
+                probed.add(quarter)
             for variant in variants:
                 key = name, day, variant
                 prior = previous.get(key)
@@ -212,9 +234,10 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
                         counts["closed"] += 1
                         continue
                 counts[prior[0] if prior else "unattempted"] += 1
-                if chosen or name in disabled:
+                if chosen or name in disabled or (prefetch and len(queue) >= history_pool.WINDOW):
                     continue
-                if not ready(prior, clock) and not member_recheck(db, key, prior, clock):
+                review_empty = prefetch and empty_review(db, key, prior)
+                if not review_empty and not ready(prior, clock) and not member_recheck(db, key, prior, clock):
                     continue
                 if name in MEMBERS and (MEMBERS[name], day, "") not in accepted:
                     continue
@@ -233,9 +256,14 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
                         if j.variant == variant
                     )
                     chosen = Request(job, "", (day,), "main")
-                    if batch_limit is not None:
+                    if review_empty:
+                        chosen = Request(job, "", (day,), "empty_review")
+                    elif batch_limit is not None:
                         from .history_batch import batch
                         chosen = batch(chosen, dates[i:i+batch_limit], accepted, previous, batch_limit)
+                    if prefetch:
+                        queue.append(chosen)
+                        chosen = None
         if chosen:
             queue.append(chosen)
         stats[name] = dict(counts)
@@ -246,6 +274,7 @@ class HistoryGuard(Guard):
     def __init__(self, client, root, control, until, report):
         super().__init__(client, root, control, until)
         self.report = report
+        self.fast_history = getattr(client, "fast_history", False) is True
 
     def check(self):
         super().check()
@@ -325,6 +354,8 @@ def still_needed(db, req, *, clock=None):
             return False
         prev = db.execute("SELECT state,checked_at FROM events WHERE api=? AND day=? AND variant=? "
                           "ORDER BY id DESC LIMIT 1", key).fetchone()
+        if req.kind == "empty_review" and empty_review(db, key, prev):
+            continue
         if req.job.name in replay.RULES and (replay.retry_empty(day, prev, clock)
                                              or replay.retry_legacy_schema(req.job.name, prev, clock)):
             continue
@@ -348,9 +379,10 @@ def combined_plan(db, root, clock, *, disabled=(), include_replay=True):
 
 
 def run(store, client, control, report, limit=None, *, include_replay=False, ordered=False):
-    sequence = ordered_history.Queue() if ordered else None
+    fast = ordered and getattr(client, "fast_history", False) is True
+    sequence = ordered_history.Queue(parallel=fast) if ordered else None
     if ordered:
-        report.update(mode="ordered", coverage={}, extended={})
+        report.update(mode="ordered", fast=fast, coverage={}, extended={})
     meta = catalog()
     deadline = time.monotonic() + 25 * 60
     guard = HistoryGuard(client, store.root, control, deadline, report)
@@ -381,7 +413,21 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                       history_end=ymd(bounds(store.db)))
         if not queue:
             return "review"
+        if fast and queue[0].job.name in history_pool.INDEPENDENT:
+            name = queue[0].job.name
+            if limit:
+                queue = queue[:limit - sum(report["outcomes"].values())]
+            report["pace"] = budget.get("history_pace", {}).get(name)
+            state = history_pool.run(store, client, guard, queue, meta[name], still_needed, report)
+            if state in STOP or state == "transient":
+                return state
+            if state:
+                denied.add(name)
+            if limit and sum(report["outcomes"].values()) >= limit:
+                return "limited"
+            continue
         count = 0
+        report.update(workers=1, inflight=0)
         for req in queue:
             guard.check()
             job = req.job
@@ -450,10 +496,10 @@ def main():
             if (control / "history.ordered").is_file():
                 from types import SimpleNamespace
                 report = dict(mode="ordered", coverage={}, extended={})
-                jobs = ordered_history.Queue().next(
+                jobs = ordered_history.Queue(parallel=(control / "history.fast").is_file()).next(
                     SimpleNamespace(db=db, root=root), datetime.now(CST), set(), report)
-                print(encode(dict(report, next=[r.job.id for r in jobs],
-                                  batch_size=len(jobs[0].dates) if jobs else 0)))
+                print(encode(dict(report, next=[r.job.id for r in jobs[:1]],
+                                  batch_size=sum(len(r.dates) for r in jobs))))
                 return 0
             queue, stats, extended = combined_plan(db, root, datetime.now(CST))
             print(encode(dict(history_end=ymd(bounds(db)), coverage=stats, extended=extended,
@@ -464,19 +510,23 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 75
+        ordered = (control / "history.ordered").is_file()
+        fast = ordered and (control / "history.fast").is_file()
         report = dict(started=now(), outcomes=Counter(), state="planning", active=None)
         try:
             with closing(Store(root, require_archive=True)) as store, closing(Client(
                 credentials(control.parent / "relay.url"), credentials(control.parent / "relay.token"),
-                control, supplement=True, rpm=SUPPLEMENT_RPM, daily_cap=SUPPLEMENT_CAP,
+                control, supplement=True, fast_history=fast,
+                rpm=HISTORY_RPM if fast else SUPPLEMENT_RPM,
+                daily_cap=HISTORY_CAP if fast else SUPPLEMENT_CAP,
             )) as client:
                 report["state"] = run(store, client, control, report, args.limit, include_replay=True,
-                                      ordered=(control / "history.ordered").is_file())
+                                      ordered=ordered)
         except RelayError as exc:
             report["state"] = exc.kind
         except Exception as exc:
             report["state"] = type(exc).__name__
-        report.update(at=now(), active=None)
+        report.update(at=now(), active=None, inflight=0)
         save_json(control / "history.json", report)
         print(report["at"], report["state"], dict(report["outcomes"]), flush=True)
         return 0 if report["state"] in {"deferred", "limited", "review"} else 2

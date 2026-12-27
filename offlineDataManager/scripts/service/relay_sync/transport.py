@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import Lock
 from time import sleep, time
 from urllib.parse import urlsplit
 
@@ -92,6 +93,10 @@ MINUTE_RPM = 180
 MINUTE_APIS = {"stk_mins": 180, "etf_mins": 60}
 SUPPLEMENT_CAP = 12_000
 SUPPLEMENT_RPM = 12
+# The fast worker remains inside the shared post-throttle ceiling. Include
+# retries in the full Beijing day budget while respecting remote daily gates.
+HISTORY_RPM = 120
+HISTORY_CAP = HISTORY_RPM * 1440
 AUCTION_CAP = 100_000
 TICK_API = "stk_auction_tick"
 TICK_MAX = 60
@@ -114,6 +119,7 @@ class Client:
         auction=False,
         minutes=False,
         supplement=False,
+        fast_history=False,
     ):
         try:
             parts = urlsplit(url)
@@ -137,6 +143,10 @@ class Client:
             or timeout <= 0
         ):
             raise RelayError("invalid")
+        if fast_history and not supplement:
+            raise RelayError("invalid")
+        self.fast_history = fast_history
+        self._dispatch = Lock() if fast_history else None
         if sum(map(bool, (auction, minutes, supplement))) > 1:
             raise RelayError("invalid")
         self.before_reserve = None
@@ -145,7 +155,9 @@ class Client:
             rpm, daily_cap = min(rpm, MINUTE_RPM), min(daily_cap, MINUTE_CAP)
         if supplement:
             self._pool = "supplement"
-            rpm, daily_cap = min(rpm, SUPPLEMENT_RPM), min(daily_cap, SUPPLEMENT_CAP)
+            maximum, budget = ((HISTORY_RPM, HISTORY_CAP) if fast_history
+                               else (SUPPLEMENT_RPM, SUPPLEMENT_CAP))
+            rpm, daily_cap = min(rpm, maximum), min(daily_cap, budget)
         self._url, self._token = url, token
         self._rpm, self._cap, self._timeout = rpm, daily_cap, timeout
         self._session = requests.Session()
@@ -163,7 +175,7 @@ class Client:
                 scope TEXT, kind TEXT, until REAL, failures INTEGER, PRIMARY KEY(scope, kind))"""
             )
 
-            if auction or minutes:
+            if auction or minutes or fast_history:
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS auction_pace (
                     api TEXT PRIMARY KEY, rpm INTEGER NOT NULL, successes INTEGER NOT NULL,
@@ -176,6 +188,17 @@ class Client:
                     api TEXT, reason TEXT, last_at REAL NOT NULL, failures INTEGER NOT NULL,
                     PRIMARY KEY(api, reason))"""
                 )
+
+    def history_worker(self):
+        """Each thread owns a separate HTTP session, sharing the same quota DB."""
+        if not self.fast_history:
+            raise RelayError("invalid")
+        worker = Client(self._url, self._token, self._db.parent, supplement=True, fast_history=True,
+                        rpm=self._rpm, daily_cap=self._cap, timeout=self._timeout)
+        # Queue only the reservation step. Avoid a dozen threads racing to
+        # lock the same quota database on each tick. HTTP stays concurrent.
+        worker._dispatch = self._dispatch
+        return worker
 
     def close(self):
         self._session.close()
@@ -194,14 +217,16 @@ class Client:
 
     def _pace(self, db, name, requested, now):
         # Spacing is shared across processes for each backfill API.
-        start = 60 if name in MINUTE_APIS else (30 if name == TICK_API else 10)
+        start = 60 if name in MINUTE_APIS or self.fast_history else (30 if name == TICK_API else 10)
         db.execute(
             "INSERT OR IGNORE INTO auction_pace VALUES(?,?,0,?,NULL,NULL)", (name, start, now + 30)
         )
         ceiling = db.execute("SELECT rpm FROM auction_pace WHERE api=?", (name,)).fetchone()[0]
         rpm = min(requested, ceiling)
         previous = db.execute("SELECT max(at) FROM calls WHERE api=?", (name,)).fetchone()[0]
-        delay = 0 if previous is None else max(0, previous + 60 / rpm - now)
+        # Even a short burst can be rejected below the rolling ceiling.
+        interval = 60 / rpm
+        delay = 0 if previous is None else max(0, previous + interval - now)
         return rpm, delay
 
     def _feedback(self, db, name, kind, now, retry_after):
@@ -211,8 +236,16 @@ class Client:
         if not row:
             return
         rpm, successes, after = row
-        maximum = MINUTE_APIS.get(name, TICK_MAX if name == TICK_API else 10)
+        maximum = (HISTORY_RPM if self.fast_history else
+                   MINUTE_APIS.get(name, TICK_MAX if name == TICK_API else 10))
         if kind in ("rate", "transient"):
+            # Count a burst of failures from in-flight requests as one slowdown.
+            # All responses still update the shared server gates in _record.
+            if self.fast_history and db.execute(
+                "SELECT 1 FROM auction_pace WHERE api=? AND error_at>? AND last_error=?",
+                (name, now - 30, kind),
+            ).fetchone():
+                return
             # Keep the slower rate across process restarts and midnight.
             cooldown = max(1800, _retry_after(retry_after) + 300) if kind == "rate" else 300
             db.execute(
@@ -225,7 +258,7 @@ class Client:
         elif rpm < maximum:
             successes += 1
             if now >= after and successes >= 12:
-                rpm = min(maximum, rpm + min(30 if name in MINUTE_APIS else 15, max(1, rpm // 2)))
+                rpm = min(maximum, rpm + min(30 if name in MINUTE_APIS or self.fast_history else 15, max(1, rpm // 2)))
                 successes, after = 0, now + 30
             db.execute(
                 "UPDATE auction_pace SET rpm=?,successes=?,raise_after=? WHERE api=?",
@@ -257,7 +290,7 @@ class Client:
                         raise RelayError(kind)
                     wait = max(wait, until - now)
                 effective = rpm
-                if self._pool in ("auction", "minute"):
+                if self._pool in ("auction", "minute") or self.fast_history:
                     effective, delay = self._pace(db, name, rpm, now)
                     wait = max(wait, delay)
                 # Preserve the aggregate ceiling and existing daily/auction windows.
@@ -292,11 +325,14 @@ class Client:
                 ]
                 if self._pool != "minute":
                     combined = AUCTION_RPM if self._pool == "supplement" else min(AUCTION_RPM, self._rpm)
+                    if self.fast_history:
+                        combined = min(shared, HISTORY_RPM)
                     ceilings.append(("pool!='minute'", (), combined))
                 if self._pool == "supplement":
                     last = db.execute("SELECT max(at) FROM calls WHERE pool='supplement'").fetchone()[0]
                     if last is not None:
-                        wait = max(wait, last + 60 / self._rpm - now)
+                        interval = 60 / self._rpm
+                        wait = max(wait, last + interval - now)
                 for clause, params, limit in ceilings:
                     sql = "SELECT at FROM calls WHERE at > ? AND " + clause
                     args = [now - 60, *params]
@@ -308,12 +344,12 @@ class Client:
                 if wait <= 0:
                     db.execute("INSERT INTO calls(at,api,pool) VALUES (?,?,?)", (now, name, self._pool))
                     return
-            sleep(wait)
+            sleep(min(max(0, wait - (time() - now)), 1) if self.fast_history else wait)
 
     def _record(self, name, kind, retry_after, *, reason=None):
         with self._transaction() as db:
             now = time()
-            if self._pool in ("auction", "minute"):
+            if self._pool in ("auction", "minute") or self.fast_history:
                 self._feedback(db, name, kind, now, retry_after)
             scope, failures = "", 0
             if kind == "transient":
@@ -364,9 +400,17 @@ class Client:
             or not isinstance(fields, str)
         ):
             raise RelayError("invalid")
+        # Ten was the local default for generic relay requests. Retain explicit
+        # lower endpoint limits, and never change the regular or live pools.
+        if self.fast_history and rpm == 10:
+            rpm = self._rpm
         payload = dict(api_name=name, params=params, fields=fields, token=self._token)
         for attempt in range(3):
-            self._reserve(name, rpm)
+            if self._dispatch is None:
+                self._reserve(name, rpm)
+            else:
+                with self._dispatch:
+                    self._reserve(name, rpm)
             retry_after = ""
             timed_out = False
             reason = None
