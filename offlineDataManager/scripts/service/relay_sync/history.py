@@ -242,14 +242,18 @@ def execute(store, guarded, req, meta):
     return publish(store, req, fields, buckets, pages)
 
 
-def still_needed(db, req):
+def still_needed(db, req, *, clock=None):
+    clock = clock or datetime.now(CST)
     for day in req.dates:
         key = (req.job.name, day, req.job.variant)
         if db.execute("SELECT 1 FROM heads WHERE api=? AND day=? AND variant=?", key).fetchone():
+            if req.job.name == "margin" and not req.job.variant:
+                root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+                if day in replay.margin_review(db, root, clock)[1]:
+                    continue
             return False
         prev = db.execute("SELECT state,checked_at FROM events WHERE api=? AND day=? AND variant=? "
                           "ORDER BY id DESC LIMIT 1", key).fetchone()
-        clock = datetime.now(CST)
         if req.job.name in replay.RULES and replay.retry_empty(day, prev, clock):
             continue
         if not ready(prev, clock):

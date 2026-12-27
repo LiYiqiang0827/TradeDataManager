@@ -285,6 +285,31 @@ def retry_empty(day, previous, clock):
             and 3 <= (clock.date() - business_day).days <= 7)
 
 
+def margin_review(db, root, clock):
+    """Keep a late venue visible even if another exchange already published."""
+    cutoff = clock.date() - DAY * int((clock.hour, clock.minute) < (21, 30))
+    missing, due = {}, []
+    for day, event_id in db.execute(
+        "SELECT day,event_id FROM heads WHERE api='margin' AND variant='' AND day BETWEEN ? AND ? "
+        "ORDER BY day DESC", (ymd(cutoff - 7 * DAY), ymd(cutoff))
+    ):
+        frame = read("margin", day, root=root)
+        venues = {"SSE", "SZSE"} - set(frame.exchange_id)
+        if not venues:
+            continue
+        missing[day] = sorted(venues)
+        last_id, checked = db.execute(
+            "SELECT id,checked_at FROM events WHERE api='margin' AND variant='' AND day=? "
+            "ORDER BY id DESC LIMIT 1", (day,)
+        ).fetchone()
+        # One retry once the third evening has passed. A later failure
+        # remains visible, and does not trigger an unbounded retry loop.
+        release = datetime.strptime(day, "%Y%m%d").replace(hour=21, minute=30, tzinfo=CST) + 3 * DAY
+        if last_id == event_id and datetime.fromisoformat(checked) < release <= clock:
+            due.append(day)
+    return missing, due
+
+
 def candidates(db, root, clock):
     today = clock.date()
     cutoff = today - DAY * int((clock.hour, clock.minute) < (21, 30))
@@ -320,6 +345,12 @@ def candidates(db, root, clock):
         states = {k: value for k, value in states.items() if not retry_empty(k[0], value, clock)}
         if name in LEGACY:
             dates = [d for d in repairs[name] if natural[-1] <= d <= natural[0]]
+            if name == "margin":
+                missing, due = margin_review(db, root, clock)
+                statuses[name]["recent_missing_venues"] = missing
+                dates = due + [d for d in dates if d not in due]
+                for day in due:
+                    states.pop((day, ""), None)
             statuses[name]["review_dates"] = len(dates)
             if not dates:
                 continue
@@ -348,6 +379,15 @@ def execute(store, client, req):
     if buckets:
         if not set(contract["columns"]) <= set(fields):
             raise RelayError("fields")
+        if job.name == "margin":
+            rows = buckets[job.day]
+            venues = {row[fields.index("exchange_id")] for row in rows}
+            if len(venues) != len(rows) or not all(venues):
+                raise RelayError("duplicate_key")
+            if store.published(job):
+                previous = read("margin", job.day, root=store.root)
+                if not set(previous.exchange_id) <= venues or not set(previous.columns) <= set(fields):
+                    raise RelayError("shrink")
         for col in ("index_code", "hs_type", "is_new", "market", "limit_type"):
             if col not in job.params or col not in fields:
                 continue

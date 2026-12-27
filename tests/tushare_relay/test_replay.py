@@ -86,3 +86,30 @@ def test_late_release_retry_after_three_days_only_once():
     assert not r.retry_empty("20260104", ("ok", first[1]), clock)
     assert not r.retry_empty("20251215", first, clock)
     assert set(get_relay_schema("idx_mins")["params"]) == {"ts_code","freq","start_date","end_date"}
+
+
+def test_partial_margin_rechecks_once_without_dropping_venues(tmp_path):
+    from datetime import datetime, timedelta
+    from offlineDataManager.scripts.service.relay_sync import history
+
+    day = "20261225"
+    clock = datetime(2026, 12, 28, 21, 30, tzinfo=r.CST)
+    fields = ["trade_date", "exchange_id", "rzye"]
+    sse, szse = [day, "SSE", 12], [day, "SZSE", 13]
+    client = Mock()
+    with closing(Store(tmp_path)) as store:
+        req = r.pick(store.db, tmp_path, "margin", [day], {}, {})
+        store.save(req.job, fields, [sse], 1)
+        store.db.execute("UPDATE events SET checked_at=?", ((clock - timedelta(days=2)).isoformat(),))
+        store.db.commit()
+        assert r.margin_review(store.db, tmp_path, clock) == ({day: ["SZSE"]}, [day])
+        assert not history.still_needed(store.db, req, clock=clock-timedelta(seconds=1))
+        assert history.still_needed(store.db, req, clock=clock)
+        client.fetch.return_value = fields, [szse], False
+        with pytest.raises(RelayError, match="shrink"):
+            r.execute(store, client, req)
+        assert store.published(req.job)[0] == 1
+        client.fetch.return_value = fields, [sse, szse], False
+        assert r.execute(store, client, req) == "ok"
+        assert not history.still_needed(store.db, req, clock=clock)
+        assert r.margin_review(store.db, tmp_path, clock) == ({}, [])
