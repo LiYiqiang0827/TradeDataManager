@@ -131,7 +131,8 @@ def test_range_crosses_new_year_storage_tiers_and_fails_closed(tmp_path, monkeyp
                         root=tmp_path, control=tmp_path)
 
 
-def test_rolling_pool_publishes_while_first_request_waits(tmp_path, monkeypatch):
+@pytest.mark.parametrize("named_etfs", [None, set()])
+def test_rolling_pool_publishes_while_first_request_waits(tmp_path, monkeypatch, named_etfs):
     import threading
 
     monkeypatch.setenv("TDM_MINUTE_WORKERS", "2")
@@ -172,7 +173,7 @@ def test_rolling_pool_publishes_while_first_request_waits(tmp_path, monkeypatch)
         for i in range(6):
             db.execute("INSERT INTO jobs(api,code,lo,hi,priority) VALUES(?,?,'20260105','20260105',?)",
                        (m.STOCK, str(i), i))
-        assert m.worker(tmp_path, tmp_path, db, [], report, lambda: None) == "idle"
+        assert m.worker(tmp_path, tmp_path, db, [], report, lambda: None, named_etfs=named_etfs) == "idle"
     assert sorted(seen) == list("012345") and seen[0] == "1"
     assert report["workers"] == 2 and report["outcomes"] == {"ok": 6}
 
@@ -267,3 +268,31 @@ def test_minute_sqlite_diagnostic_retains_code_without_sensitive_text():
     assert info["kind"] == "SQLITE_ERROR" and info["code"] == 1
     assert any("test_minutes.py:" in item for item in info["frames"])
     assert "private_query_example" not in str(info)
+
+
+def test_priority_keeps_daily_repairs_and_legacy_history(tmp_path):
+    with closing(m.catalog(tmp_path)) as db:
+        for api in (m.STOCK, m.ETF):
+            for code, day, priority in [
+                ("old", "20150105", 1), ("daily", "20261225", -20261225),
+                ("repair", "20150106", -1), ("a", "20260105", 10),
+                ("b", "20260106", 11), ("c", "20260107", 12),
+                ("d", "20260108", 13), ("e", "20260109", 14),
+            ]:
+                db.execute("INSERT INTO jobs(api,code,lo,hi,priority) VALUES(?,?,?,?,?)",
+                           (api, code, day, day, priority))
+        before = db.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+        m.prepare_priority(db, {"a", "b", "c", "d"})
+        jobs = m.upcoming(db, True, 0, prefer_recent=True)
+        assert [j[2] for j in jobs if j[1] == m.STOCK][:6] == ["daily", "repair", "e", "d", "c", "old"]
+        assert [j[2] for j in jobs if j[1] == m.ETF][:6] == ["daily", "repair", "d", "c", "b", "old"]
+        assert len(jobs) == len(set(jobs)) == 16
+        assert db.execute("SELECT * FROM jobs ORDER BY id").fetchall() == before
+        # Recheck eligibility at dispatch, even after preparing the index.
+        db.execute("UPDATE jobs SET state='ok' WHERE code='a'")
+        db.execute("UPDATE jobs SET retry=123 WHERE code='b'")
+        db.execute("UPDATE jobs SET attempts=3 WHERE code='c'")
+        m.register_etf_bounds(db, {"d": "20251231"})
+        batch = m.upcoming(db, False, 0, {m.STOCK}, check_etf_bounds=True, prefer_recent=True)
+        assert [(j[1], j[2]) for j in batch] == [(m.ETF, "daily"), (m.ETF, "e")]
+        assert db.execute("SELECT count(*) FROM sqlite_master WHERE name='preferred_minutes'").fetchone()[0] == 0

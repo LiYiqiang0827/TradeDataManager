@@ -262,6 +262,19 @@ class Client:
                     # without a new rejection, then raise by five per day.
                     periods = max(0, int((now - last_gate[0]) // 86400))
                     shared = min(shared, 130 + periods * 5)
+                if self._pool == "auction" and name == TICK_API:
+                    # A busy minute backfill gets first use of the shared
+                    # window. Only pace background snapshots, never daily jobs.
+                    recent, total = db.execute(
+                        "SELECT max(CASE WHEN pool='minute' THEN at END),count(*) "
+                        "FROM calls WHERE at>?", (now - 60,)
+                    ).fetchone()
+                    if recent is not None and recent > now - 10 and total >= shared - 20:
+                        last_tick = db.execute(
+                            "SELECT max(at) FROM calls WHERE api=?", (TICK_API,)
+                        ).fetchone()[0]
+                        if last_tick is not None:
+                            wait = max(wait, last_tick + 5 - now)
                 ceilings = [
                     ("1", (), shared),
                     ("pool=?", (self._pool,), self._rpm),
@@ -357,5 +370,9 @@ class Client:
                 return result
             self._record(name, kind, retry_after)
             # Raise outside except blocks to avoid retaining a request exception as context.
+            # A single broken connection should not idle all minute workers
+            # until the next launchd cycle. Re-enter _reserve on every retry.
+            if self._pool == "minute" and kind == "transient" and attempt == 0:
+                continue
             if not timed_out or attempt == 2:
                 raise RelayError(kind)

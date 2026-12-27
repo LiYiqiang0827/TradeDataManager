@@ -303,3 +303,28 @@ def test_shared_recovery_holds_a_day_across_pools(tmp_path, monkeypatch, elapsed
         assert t[0] == start + wait
     finally:
         c.close()
+
+
+def test_busy_minutes_space_only_background_ticks(tmp_path, monkeypatch):
+    clock = [CLOCK.timestamp()]
+    monkeypatch.setattr(tr, "time", lambda: clock[0])
+    monkeypatch.setattr(tr, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    client = tr.Client("https://example.invalid", "dummy", tmp_path, rpm=tr.AUCTION_RPM, auction=True)
+    try:
+        client._record(TICK, "rate", "60")
+        clock[0] += 61
+        with client._transaction() as db:
+            db.executemany("INSERT INTO calls(at,api,pool) VALUES (?,?,?)",
+                           [(clock[0] - 1, "stk_mins", "minute")] * 110)
+        start = clock[0]
+        client._reserve(TICK, tr.TICK_MAX)
+        client._reserve("stk_auction_o", 10)
+        assert clock[0] == start
+        client._reserve(TICK, tr.TICK_MAX)
+        assert clock[0] == start + 5
+        clock[0] += 10
+        client._reserve(TICK, tr.TICK_MAX)
+        client._reserve(TICK, tr.TICK_MAX)
+        assert clock[0] == start + 17  # no recent minute requests
+    finally:
+        client.close()

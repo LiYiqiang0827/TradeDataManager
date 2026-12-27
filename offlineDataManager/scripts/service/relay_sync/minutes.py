@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from bisect import bisect_left, bisect_right
+from collections import deque
 from dataclasses import dataclass
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
@@ -100,7 +101,7 @@ def bound_delisted_etfs(etfs, retired, active, funds):
     return confirmed
 
 
-def universe(offline, *, confirmed_ends=None):
+def universe(offline, *, confirmed_ends=None, named_etfs=None):
     stocks = {}
     with read_db(offline / "db_cn_basic.db") as src:
         for code, lo in src.execute("SELECT ts_code,list_date FROM tbl_cn_basic"):
@@ -120,6 +121,11 @@ def universe(offline, *, confirmed_ends=None):
                     continue
                 if api == "etf_basic":
                     (retired if status == "D" else active).add(r.ts_code)
+                    # etf_basic also contains LOFs and linked funds. Only use
+                    # this hint for ordering, never to drop a security.
+                    name = str(getattr(r, "csname", "")).upper()
+                    if named_etfs is not None and "ETF" in name and "联接" not in name:
+                        named_etfs.add(r.ts_code)
                 dest = stocks if api == "stock_basic" else etfs
                 if r.ts_code not in dest:
                     dest[r.ts_code] = (
@@ -499,7 +505,40 @@ def register_etf_bounds(db, confirmed_ends):
     ))
 
 
-def upcoming(db, online, clock, denied=(), weight=4, check_etf_bounds=False):
+def prepare_priority(db, named_etfs):
+    # Local to this connection. Rebuild once per worker from the current
+    # master, without rewriting existing priorities, retries or checkpoints.
+    db.create_function("named_etf", 1, named_etfs.__contains__)
+    with db:
+        db.execute("DROP TABLE IF EXISTS temp.preferred_minutes")
+        db.execute(
+            """CREATE TEMP TABLE preferred_minutes AS
+            SELECT id,api,hi,priority FROM jobs WHERE state='pending' AND priority>=0
+              AND ((api=? AND lo>=?) OR (api=? AND named_etf(code)))""",
+            (STOCK, CUT, ETF),
+        )
+        db.execute("CREATE INDEX temp.recent_minutes ON preferred_minutes(api,hi DESC,priority,id)")
+
+
+def mix_priority(regular, preferred):
+    # Daily increments and single-day repairs win. Then retain at least one
+    # slot in four for the original queue, even during a long recent backfill.
+    if not preferred:
+        return [row[:5] for row in regular]
+    chosen = {row[0]: row[:5] for row in regular if row[5] < 0}
+    normal = deque(row[:5] for row in regular if row[5] >= 0)
+    fast = deque(preferred)
+    slot = 0
+    while (fast or normal) and len(chosen) < 100:
+        queue = fast if fast and (not normal or slot % 4 != 3) else normal
+        row = queue.popleft()
+        if row[0] not in chosen:
+            chosen[row[0]] = row
+            slot += 1
+    return list(chosen.values())
+
+
+def upcoming(db, online, clock, denied=(), weight=4, check_etf_bounds=False, prefer_recent=False):
     # Recent daily jobs retain their ordering within each API.
     clause = "" if online else " AND lo>='20260101'"
     groups = {}
@@ -510,14 +549,20 @@ def upcoming(db, online, clock, denied=(), weight=4, check_etf_bounds=False):
         eligible = ""
         if api == ETF and check_etf_bounds:
             eligible = " AND NOT (state IN ('pending','empty') AND after_etf_delist(code,lo))"
-        groups[api] = db.execute(
-            """SELECT id,api,code,lo,hi FROM jobs WHERE api=?
-            AND state!='ok' AND attempts<3 AND retry<=?"""
-            + clause
-            + eligible
-            + " ORDER BY priority,id LIMIT 100",
-            (api, clock),
+        ready = " AND state!='ok' AND attempts<3 AND retry<=?" + clause + eligible
+        regular = db.execute(
+            "SELECT id,api,code,lo,hi,coalesce(priority,0) FROM jobs WHERE api=?" + ready
+            + " ORDER BY priority,id LIMIT 100", (api, clock)
         ).fetchall()
+        preferred = []
+        if prefer_recent:
+            preferred = db.execute(
+                """SELECT j.id,j.api,j.code,j.lo,j.hi
+                FROM preferred_minutes p CROSS JOIN jobs j ON j.id=p.id
+                WHERE p.api=? AND j.state='pending'""" + ready
+                + " ORDER BY p.hi DESC,p.priority,p.id LIMIT 100", (api, clock)
+            ).fetchall()
+        groups[api] = mix_priority(regular, preferred)
     stocks, etfs = groups[STOCK], groups[ETF]
     ordered = []
     while (stocks or etfs) and len(ordered) < 100:
@@ -532,11 +577,14 @@ def worker_count():
     return max(1, min(24, int(os.environ.get("TDM_MINUTE_WORKERS", "12"))))
 
 
-def worker(root, control, db, dates, report, checkpoint, confirmed_ends=None):
+def worker(root, control, db, dates, report, checkpoint, confirmed_ends=None, named_etfs=None):
     if confirmed_ends:
         report["after_etf_delist"] = register_etf_bounds(db, confirmed_ends)
     valid = set(dates)
-    until = time.monotonic() + 25 * 60
+    if named_etfs is not None:
+        prepare_priority(db, named_etfs)
+        report["priority_etfs"] = len(named_etfs)
+    until = time.monotonic() + 90 * 60
     local = threading.local()
     clients = []
     denied = set()
@@ -590,7 +638,8 @@ def worker(root, control, db, dates, report, checkpoint, confirmed_ends=None):
                         online = report["archive"] == "online"
                         busy = {item[0] for item in pending.values()}
                         weight = report["stocks_per_etf"] = stock_weight(control)
-                        jobs = upcoming(db, online, time.time(), denied, weight, bool(confirmed_ends))
+                        jobs = upcoming(db, online, time.time(), denied, weight,
+                                        bool(confirmed_ends), named_etfs is not None)
                         queue = iter([item for item in jobs if item[0] not in busy])
                         job = next(queue, None)
                         if job is None:
@@ -706,11 +755,12 @@ def main():
                 dates = sessions(control, cutoff, calendar)
                 report["migrated"] = migrate(db, root, control, dates)
                 confirmed_ends = {}
-                symbols = universe(offline, confirmed_ends=confirmed_ends)
+                named_etfs = set()
+                symbols = universe(offline, confirmed_ends=confirmed_ends, named_etfs=named_etfs)
                 if db.execute("SELECT max(end) FROM plan").fetchone()[0] != dates[-1]:
                     plan(db, dates, symbols)
                 report.update(state="running", latest=dates[-1])
-                report["state"] = worker(root, control, db, dates, report, checkpoint, confirmed_ends)
+                report["state"] = worker(root, control, db, dates, report, checkpoint, confirmed_ends, named_etfs)
         except RelayError as e:
             report["state"] = e.kind
         except Exception as e:

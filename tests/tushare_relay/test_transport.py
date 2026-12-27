@@ -136,6 +136,22 @@ class TransportTests(unittest.TestCase):
         self.advance(86400)
         self.client().fetch("daily", {})
 
+    def test_minute_transient_retry_reserves_budget_and_respects_rate(self):
+        client = self.client(minutes=True, rpm=180)
+        self.post.side_effect = [response(status=503), response(), response(status=429)]
+        assert client.fetch("stk_mins", {}, rpm=180)[1] == [["X"]]
+        with client._transaction() as db:
+            assert db.execute("SELECT count(*) FROM calls WHERE pool='minute'").fetchone()[0] == 2
+            assert db.execute("SELECT rpm FROM auction_pace WHERE api='stk_mins'").fetchone()[0] == 30
+        self.error(client, "rate", "stk_mins")
+        assert self.post.call_count == 3
+
+    def test_minute_transient_retry_stops_after_second_failure(self):
+        client = self.client(minutes=True, rpm=180)
+        self.post.side_effect = [requests.ConnectionError(TOKEN), response(status=503), response()]
+        self.error(client, "transient", "etf_mins")
+        assert self.post.call_count == 2
+
     def test_timeout_retries_and_global_breaker(self):
         self.post.side_effect = [requests.Timeout(TOKEN) for _ in range(3)] + [response()]
         self.error(self.client(), "transient")
