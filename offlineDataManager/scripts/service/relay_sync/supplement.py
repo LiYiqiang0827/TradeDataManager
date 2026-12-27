@@ -290,7 +290,10 @@ def collect(client, req, meta, max_pages=400):
     fields = None
     # Default projections can omit quote identifiers or report versions.
     # Ask for the catalogued columns and verify the response on every page.
-    requested = ",".join(meta["columns"]) if job.name in ("bc_bestotcqt", "fina_indicator") else job.fields
+    requested = ",".join(meta["columns"]) if job.name == "bc_bestotcqt" else job.fields
+    if job.name == "fina_indicator":
+        # Request the version and other key fields first, retaining the full projection.
+        requested = ",".join(dict.fromkeys([*meta["key"], *meta["columns"]]))
     seen = set()
     buckets = defaultdict(list)
     more = False
@@ -372,8 +375,10 @@ def collect(client, req, meta, max_pages=400):
         # Keep factory/warehouse totals and original/revised reports distinct.
         # Conflicts within one source version must still block publication.
         discriminator = "fut_name" if job.name == "fut_inv_weekly" else "update_flag"
+        if job.name == "fina_indicator" and "update_flag" not in fields:
+            raise RelayError("fields_missing_update_flag")
         if not set(meta["key"]).issubset(fields):
-            raise RelayError("fields")
+            raise RelayError("fields_missing_key" if job.name == "fina_indicator" else "fields")
         key_positions = [fields.index(k) for k in meta["key"]]
         marker = fields.index(discriminator)
         for rows in buckets.values():
@@ -381,7 +386,7 @@ def collect(client, req, meta, max_pages=400):
                 if any(not str(row[marker] or "").strip() for row in rows):
                     raise RelayError("fields")
             elif any(row[marker] is None or not str(row[marker]).strip() for row in rows):
-                raise RelayError("fields")
+                raise RelayError("fields_empty_update_flag" if job.name == "fina_indicator" else "fields")
             keys = {tuple(str(row[i]).strip() if i == marker else row[i] for i in key_positions)
                     for row in rows}
             if len(keys) != len(rows):
@@ -418,7 +423,7 @@ def publish(store, req, fields, buckets, pages):
         if prior and job.name == "fina_indicator":
             previous = read(job.name, job.day, job.variant, root=store.root)
             if not set(previous.columns).issubset(fields or ()):
-                raise RelayError("fields")
+                raise RelayError("fields_lost_columns")
         if prior and len(buckets.get(job.day, ())) < prior[0] * 0.8:
             raise RelayError("shrink")
     for job in jobs:

@@ -497,9 +497,16 @@ def test_indicator_projection_and_legacy_retry(tmp_path, monkeypatch):
         assert req.job.id == job.id and req.dates == (day,)
         client = Mock()
         client.fetch.return_value = fields, [row], False
-        with pytest.raises(s.RelayError, match="fields"):
+        with pytest.raises(s.RelayError, match="fields_missing_update_flag"):
             s.collect(client, req, meta)
-        assert "update_flag" in client.fetch.call_args.kwargs["fields"].split(",")
+        requested = client.fetch.call_args.kwargs["fields"].split(",")
+        assert requested[:4] == meta["key"]
+        assert len(requested) == len(meta["columns"]) and set(requested) == set(meta["columns"])
+        client.fetch.return_value = fields + ["update_flag"], [row + [None]], False
+        with pytest.raises(s.RelayError, match="fields_empty_update_flag"):
+            s.collect(client, req, meta)
+        with pytest.raises(s.RelayError, match="fields_lost_columns"):
+            s.publish(store, req, meta["key"], {day: [row[:3] + ["1"]]}, 1)
         assert meta["key"] == ["ts_code", "end_date", "ann_date", "update_flag"]
         client.fetch.return_value = fields + ["update_flag"], [row + ["0"], row + ["1"]], False
         assert len(s.collect(client, req, meta)[1][day]) == 2
