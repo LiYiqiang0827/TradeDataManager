@@ -16,19 +16,24 @@ def test_parallel_claims_reports_and_serial_publication(tmp_path, monkeypatch):
     with closing(h.Store(root)):
         pass
     monkeypatch.setattr(lanes, "credentials", lambda p: "http://example.invalid/" if p.suffix == ".url" else "test")
-    monkeypatch.setattr(h.ordered_history, "GROUPS", (("A", "bak_basic weekly stk_premarket st"), ("B","margin")))
-    barrier = Barrier(3, timeout=5)
+    expected = "bak_basic stk_premarket st margin cyq_perf bak_daily suspend stk_factor".split()
+    monkeypatch.setattr(h.ordered_history, "GROUPS", (("A", "bak_basic weekly stk_premarket st"),
+                                                    ("B","margin cyq_perf bak_daily suspend stk_factor fund_nav")))
+    assert lanes.LANES == len(expected)
+    barrier = Barrier(len(expected), timeout=5)
     live, claimed = [], []
 
     def run(store, client, control, report, *, targets, **kwargs):
         category, name = next(targets)
         claimed.append(name)
-        report.update(state="running", category=category, api=name, workers=report.capacity)
-        lanes.checkpoint(control/"history.json", report)
-        barrier.wait()
-        if report["slot"] == 1:
-            live.append(json.loads((control/"history.json").read_text()))
-        barrier.wait()
+        assert client.history_dispatch is report.coordinator.dispatch
+        with lanes.worker_budget(report, 256):
+            report.update(state="running", category=category, api=name, workers=report.capacity)
+            lanes.checkpoint(control/"history.json", report)
+            barrier.wait()
+            if report["slot"] == 1:
+                live.append(json.loads((control/"history.json").read_text()))
+            barrier.wait()
         job = h.supplement.Job(name, "20261204", {})
         store.save(job, ["x"], [[name]], 1)
         report["outcomes"]["ok"] += 1
@@ -36,13 +41,15 @@ def test_parallel_claims_reports_and_serial_publication(tmp_path, monkeypatch):
         return "review"
 
     assert lanes.run_parallel(root, tmp_path, run, 16) == 0
-    assert sorted(claimed) == sorted(["bak_basic", "stk_premarket", "st", "margin"])
-    assert {x["api"] for x in live[0]["lanes"]} == {"bak_basic","stk_premarket","st"}
+    assert sorted(claimed) == sorted([*expected, "fund_nav"])
+    assert {x["api"] for x in live[0]["lanes"]} == set(expected)
+    assert live[0]["parallel"] == 8
+    assert sorted(x["workers"] for x in live[0]["lanes"]) == [1]*6 + [5,5]
     assert live[0]["state"] == "running" and live[0]["workers"] == 16
     final = json.loads((tmp_path/"history.json").read_text())
-    assert final["workers"] == 0 and final["outcomes"] == {"ok":3}
+    assert final["workers"] == 0 and final["outcomes"] == {"ok":8}
     with closing(h.Store(root)) as store:
-        assert store.db.execute("SELECT count(*) FROM published").fetchone()[0] == 3
+        assert store.db.execute("SELECT count(*) FROM published").fetchone()[0] == 8
 
 
 def test_local_bars_never_request_or_consume_quota(tmp_path, monkeypatch):
@@ -64,3 +71,102 @@ def test_local_bars_never_request_or_consume_quota(tmp_path, monkeypatch):
             with pytest.raises(tr.RelayError, match="local_aggregation"):
                 client.fetch(api, {})
         client._reserve.assert_not_called()
+
+def test_worker_slots_return_on_failure(tmp_path):
+    coord = lanes.Coordinator(tmp_path, 16)
+    first, second, third = coord.reports[:3]
+    with pytest.raises(tr.RelayError), lanes.worker_budget(first, 100), lanes.worker_budget(second, 2):
+        assert (first.capacity, second.capacity, coord.spare) == (5, 2, 3)
+        with lanes.worker_budget(third, 40):
+            assert coord.spare == 0 and third.capacity == 4
+            raise tr.RelayError("deferred")
+    assert coord.spare == 8 and all(r.capacity == 1 for r in coord.reports)
+
+
+def test_shared_dispatch_across_connections_and_guard_cleanup(tmp_path):
+    queue = lanes.ReservationQueue()
+    with closing(tr.Client("http://example.invalid", "test", tmp_path, supplement=True,
+                           fast_history=True, rpm=120, daily_cap=1000)) as client:
+        client.history_dispatch = queue
+        with closing(client.history_worker()) as worker:
+            assert worker.history_dispatch is queue
+            worker.before_reserve = Mock(side_effect=tr.RelayError("deferred"))
+            with pytest.raises(tr.RelayError, match="deferred"):
+                worker._reserve("st",120)
+            assert not queue._waiting
+            worker.before_reserve = None
+            worker._reserve("st",120)
+            client._reserve("bak_basic",120)
+            with client._transaction() as db:
+                stamps = db.execute("SELECT at FROM calls ORDER BY at").fetchall()
+            assert len(stamps) == 2 and stamps[1][0] - stamps[0][0] >= .5
+
+
+@pytest.mark.parametrize("probe", [True,False])
+def test_transient_does_not_retire_parallel_lane(tmp_path, monkeypatch, probe):
+    from collections import Counter
+    from types import SimpleNamespace
+    monkeypatch.setattr(h.HistoryGuard, "check", lambda _: None)
+    monkeypatch.setattr(h, "quota", lambda *a: dict(supplement_remaining=100, gates=[]))
+    monkeypatch.setattr(h, "is_running", lambda *a: False)
+    attempts = []
+    def planned(self, store, clock, denied, report, **kwargs):
+        name = "bak_basic" if "st" in denied else "st"
+        attempts.append(name)
+        self.current = ("A",name)
+        report.setdefault("blocked", {})
+        if name == "st" and probe:
+            raise h.RelayError("transient")
+        if name == "bak_basic":
+            assert "st" in denied
+        return [SimpleNamespace(job=SimpleNamespace(name=name))]
+    def execute(store, client, guard, jobs, meta, needed, report):
+        kind = "transient" if jobs[0].job.name == "st" else "ok"
+        report["outcomes"][kind] += 1
+        return kind if kind != "ok" else None
+    monkeypatch.setattr(h.ordered_history.Queue, "next", planned)
+    monkeypatch.setattr(h.history_pool, "run", execute)
+    with closing(h.Store(tmp_path)) as store:
+        store.db.execute("INSERT INTO settings VALUES ('first_day', '20150106')")
+        report = dict(outcomes=Counter())
+        failures = 1 if probe else 2
+        assert h.run(store, SimpleNamespace(fast_history=True), tmp_path, report, limit=failures+1,
+                     ordered=True, targets=iter(())) == "limited"
+        assert attempts == ["st"] * failures + ["bak_basic"]
+        assert report["outcomes"] == {"ok":1, "transient":failures}
+
+def test_slow_feed_yields_while_waiting_for_its_next_slot(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    # Simulate quota time without waiting twelve real seconds.
+    clock = [1737025200.]
+    monkeypatch.setattr(tr, "time", lambda: clock[0])
+
+    class Dispatch:
+        inside = False
+
+        @contextmanager
+        def turn(self):
+            assert not self.inside
+            self.inside = True
+            try:
+                yield
+            finally:
+                self.inside = False
+
+        def reserved(self, rpm):
+            assert self.inside and rpm == 120
+
+    with closing(tr.Client("http://example.invalid", "test", tmp_path, supplement=True,
+                           fast_history=True, rpm=120, daily_cap=1000)) as client:
+        client.history_dispatch = Dispatch()
+        client._reserve("suspend_d", 5)
+        def sleep(seconds):
+            assert not client.history_dispatch.inside and seconds <= 1
+            clock[0] += seconds
+            if clock[0] == 1737025201.:
+                client._reserve("st", 120)
+        monkeypatch.setattr(tr, "sleep", sleep)
+        client._reserve("suspend_d", 5)
+        with client._transaction() as db:
+            assert db.execute("SELECT api,at FROM calls ORDER BY at").fetchall() == [
+                ("suspend_d",1737025200.), ("st",1737025201.), ("suspend_d",1737025212.)]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import Lock
@@ -160,6 +160,7 @@ class Client:
         if sum(map(bool, (auction, minutes, supplement))) > 1:
             raise RelayError("invalid")
         self.before_reserve = None
+        self.history_dispatch = None
         self._pool = "minute" if minutes else "auction" if auction else "regular"
         if minutes:
             rpm, daily_cap = min(rpm, MINUTE_RPM), min(daily_cap, MINUTE_CAP)
@@ -207,6 +208,7 @@ class Client:
         # Queue only the reservation step. Avoid a dozen threads racing to
         # lock the same quota database on each tick. HTTP stays concurrent.
         worker._dispatch = self._dispatch
+        worker.history_dispatch = self.history_dispatch
         return worker
 
     def close(self):
@@ -274,12 +276,19 @@ class Client:
                 (rpm, successes, after, name),
             )
 
-    def _reserve(self, name, rpm):
-        # Commit each attempt before I/O. Never hold the lock during sleep or HTTP.
-        while True:
+    @contextmanager
+    def _reservation(self):
+        # Release the shared turn before HTTP or a per-API cooldown.
+        with self.history_dispatch.turn() if self.history_dispatch else nullcontext():
             if self.before_reserve is not None:
                 self.before_reserve()
             with self._transaction() as db:
+                yield db
+
+    def _reserve(self, name, rpm):
+        # Commit each attempt before I/O. Never hold the lock during sleep or HTTP.
+        while True:
+            with self._reservation() as db:
                 now = time()
                 start = now - 86400 if self._pool == "minute" else _midnight(now)
                 db.execute("DELETE FROM calls WHERE at < ?", (now - 86400,))
@@ -352,7 +361,16 @@ class Client:
                         wait = max(wait, row[0] + 60 - now)
                 if wait <= 0:
                     db.execute("INSERT INTO calls(at,api,pool) VALUES (?,?,?)", (now, name, self._pool))
+                    if self.history_dispatch:
+                        self.history_dispatch.reserved(self._rpm)
                     return
+            if self.history_dispatch:
+                # Wait outside the FIFO for a slow feed's own deadline. Keep
+                # checking for daily ownership or cancellation once a second.
+                while (remaining := now + wait - time()) > 1:
+                    sleep(1)
+                    if self.before_reserve is not None:
+                        self.before_reserve()
             sleep(min(max(0, wait - (time() - now)), 1) if self.fast_history else wait)
 
     def _record(self, name, kind, retry_after, *, reason=None):

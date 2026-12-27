@@ -40,6 +40,9 @@ def test_inventory_history_limits_and_install(store, tmp_path):
     cfg = plist(tmp_path, tmp_path, history=True)
     assert cfg["Label"].endswith(".history") and cfg["StartInterval"] == 120
     assert cfg["ProgramArguments"][-1].endswith(".history")
+    assert "ProcessType" not in cfg
+    assert plist(tmp_path, tmp_path)["ProcessType"] == "Background"
+    assert plist(tmp_path, tmp_path, supplement=True)["ProcessType"] == "Background"
     assert "StartCalendarInterval" not in cfg and "history.lock" in h.archive.LOCKS
     with pytest.raises(ValueError):
         plist(tmp_path, tmp_path, history=True, supplement=True)

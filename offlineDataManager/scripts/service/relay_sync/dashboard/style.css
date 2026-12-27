@@ -25,3 +25,21 @@ dialog{width:min(470px,92%);border:0;border-radius:14px;color:var(--ink);padding
 .range>span{display:block;font-size:12px;line-height:1.8;white-space:nowrap}
 .rangeMobile{display:none}
 @media(max-width:560px){.rangeMobile{display:block}.rangeDesktop{display:none}.range>span{font-size:11px}}
+
+.laneGrid{display:grid;grid-template-columns:minmax(0,1fr);gap:9px}
+.laneGrid.dense{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 20px}
+.dense .lane{min-width:0;align-self:start;border-radius:5px;padding:5px 0}
+.dense .lane .flex{gap:6px}
+.dense .lane .flex:nth-child(2){display:grid;gap:0}
+.dense .lane strong,.dense .lane b{font-size:14px}
+.dense .lane small,.dense .lane .code{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dense .lane .track{height:3px;margin:5px 0 0}
+@media(min-width:871px){
+ .summary:has(.dense) .chart{display:flex;flex-direction:column}
+ .summary:has(.dense) #plot{flex:1;min-height:138px}
+}
+@media(max-width:1120px){
+ .laneGrid.dense{column-gap:12px}
+ .dense .lane strong,.dense .lane b{font-size:13px}
+}
+@media(max-width:355px){.laneGrid.dense{grid-template-columns:minmax(0,1fr)}}

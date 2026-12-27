@@ -1,17 +1,46 @@
 """Concurrent API owners under one history.lock, quota ledger and checkpoint."""
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
-from threading import Lock
+from threading import Condition, Lock
+from time import monotonic
 
 from .auction import credentials, save_json
 from .ordered_history import Targets
 from .store import Store, now
 from .transport import Client, HISTORY_CAP, HISTORY_RPM, RelayError
 
-LANES = 3
+LANES = 8
 _WRITE = Lock()
+
+
+class ReservationQueue:
+    """One waiting request per API, in arrival order. The ledger still decides."""
+    def __init__(self):
+        self._condition = Condition()
+        self._waiting = deque()
+        self._next = 0
+
+    @contextmanager
+    def turn(self):
+        ticket = object()
+        with self._condition:
+            self._waiting.append(ticket)
+            try:
+                self._condition.wait_for(lambda: self._waiting[0] is ticket)
+                while (left := self._next - monotonic()) > 0:
+                    # Background timers can be coalesced on macOS. Recheck
+                    # near the deadline without spinning or sending early.
+                    self._condition.wait(left * .80 if left > .025 else left)
+                yield
+            finally:
+                self._waiting.remove(ticket)
+                self._condition.notify_all()
+
+    def reserved(self, rpm):
+        # Called only on accepted reservations, before releasing the turn.
+        self._next = monotonic() + 60 / rpm
 
 
 class LaneStore(Store):
@@ -23,11 +52,32 @@ class LaneStore(Store):
 
 
 class LaneReport(dict):
-    def __init__(self, coordinator, slot, capacity):
+    def __init__(self, coordinator, slot):
         super().__init__(started=coordinator.started, slot=slot, state="planning",
                          outcomes=Counter(), active=None)
         self.coordinator = coordinator
-        self.capacity = capacity
+        self.capacity = 1
+
+
+@contextmanager
+def worker_budget(report, requested):
+    """One slot per API. Lend spare workers to independent-date windows."""
+    if not isinstance(report, LaneReport):
+        yield
+        return
+    coordinator = report.coordinator
+    with coordinator.lock:
+        extra = min(coordinator.spare, 4, requested - 1)
+        coordinator.spare -= extra
+        report.capacity = extra + 1
+    try:
+        yield
+    finally:
+        with coordinator.lock:
+            coordinator.spare += extra
+            report.capacity = 1
+            report.update(workers=0, inflight=0)
+            coordinator.snapshots[report["slot"] - 1].update(workers=0, inflight=0)
 
 
 def checkpoint(path, report):
@@ -43,8 +93,10 @@ class Coordinator:
         self.started = now()
         self.lock = Lock()
         self.targets = Targets()
-        share, extra = divmod(workers, LANES)
-        self.reports = [LaneReport(self, i+1, share + int(i < extra)) for i in range(LANES)]
+        self.dispatch = ReservationQueue()
+        count = min(LANES, workers)
+        self.spare = workers - count
+        self.reports = [LaneReport(self, i+1) for i in range(count)]
         self.snapshots = [dict(r) for r in self.reports]
 
     def update(self, report):
@@ -63,7 +115,7 @@ class Coordinator:
             info = {k: main[k] for k in ("api", "category", "active", "history_end", "batch_size",
                                          "pages", "batch_start", "coverage_at") if k in main}
             info.update(at=now(), started=self.started, mode="ordered", fast=True,
-                        parallel=LANES, state=state, outcomes=Counter(),
+                        parallel=len(lanes), state=state, outcomes=Counter(),
                         lanes=[{k: v for k, v in r.items() if k not in ("coverage","extended","blocked")}
                                for r in lanes])
             for field in ("coverage", "extended", "blocked"):
@@ -88,6 +140,7 @@ def run_parallel(root, control, run, workers):
                     credentials(control.parent / "relay.url"), credentials(control.parent / "relay.token"),
                     control, supplement=True, fast_history=True, rpm=HISTORY_RPM, daily_cap=HISTORY_CAP,
             )) as client:
+                client.history_dispatch = coordinator.dispatch
                 state = run(store, client, control, report, ordered=True, include_replay=True,
                             targets=coordinator.targets)
         except RelayError as exc:

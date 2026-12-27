@@ -19,10 +19,12 @@ const PER=10;
 function renderLanes(s){
  const jobs=s.lanes.map(l=>all.find(r=>r.api===l.api)).filter(Boolean);
  const heading='<div class="flex overline"><span>并行任务　<b>'+jobs.length+' / '+s.parallel+'</b>　·　'+s.workers+' 线程</span><span class="led '+(jobs.length?"":"idle")+'">'+esc(s.state)+'</span></div>';
- return heading+(jobs.length?jobs.map(a=>
-  '<button class="lane" data-job="'+a.api+'"><span class="flex"><strong>'+esc(a.title)+'</strong><b>'+(a.goal?pct(a):fmt(a.count)+' 个分区')+'</b></span>'+
+ if(!jobs.length)return heading+'<p>等待历史任务继续</p>';
+ const dense=s.parallel>4;
+ return heading+'<div class="laneGrid'+(dense?' dense':'')+'">'+jobs.map(a=>
+  '<button class="lane" data-job="'+a.api+'" title="'+esc(a.title)+' · '+esc(a.api)+'"><span class="flex"><strong>'+esc(a.title)+'</strong><b>'+(a.startState==="probing"?'探测中':a.goal?pct(a):fmt(a.count)+' 个分区')+'</b></span>'+
   '<span class="flex"><span class="code">'+esc(a.api)+'</span><small>'+fmt(a.calls)+' 次/分　'+fmt(a.rateRows)+' 行/分</small></span>'+
-  (a.goal?track(a):"")+'</button>').join(""):'<p>等待历史任务继续</p>');
+  (a.goal?track(a):"")+'</button>').join("")+'</div>';
 }
 function renderSummary(){
  const s=data, a=all.find(x=>x.api===s.active), n=all.filter(checked).length, good=s.state==="下载中";

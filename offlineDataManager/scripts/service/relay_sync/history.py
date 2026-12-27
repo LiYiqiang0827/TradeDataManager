@@ -417,6 +417,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
     deadline = time.monotonic() + 25 * 60
     guard = HistoryGuard(client, store.root, control, deadline, report)
     denied = set()
+    replanned = set()
     client.before_reserve = guard.before_reserve
     guard.check()
     with store.db:
@@ -434,7 +435,20 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
         if sequence:
             if is_running(control, "supplement.lock"):
                 return "deferred"
-            queue = sequence.next(store, clock, denied, report, guard=guard, meta=meta)
+            try:
+                queue = sequence.next(store, clock, denied, report, guard=guard, meta=meta)
+            except RelayError as exc:
+                if targets is None or exc.kind != "transient" or not sequence.current:
+                    raise
+                # Preserve the interrupted range probe. Another API can
+                # use this lane unless the shared server gate is closed.
+                name = sequence.current[1]
+                denied.add(name)
+                report["blocked"][name] = exc.kind
+                report["outcomes"][exc.kind] += 1
+                if report["outcomes"][exc.kind] >= 3:
+                    return exc.kind
+                continue
         else:
             queue, stats, extended = combined_plan(store.db, store.root, clock, disabled=denied,
                                                    include_replay=include_replay)
@@ -448,10 +462,16 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
             if limit:
                 queue = queue[:limit - sum(report["outcomes"].values())]
             report["pace"] = budget.get("history_pace", {}).get(name)
-            state = history_pool.run(store, client, guard, queue, meta[name], still_needed, report)
-            if state in STOP or state == "transient":
+            with history_lanes.worker_budget(report, len(queue)):
+                state = history_pool.run(store, client, guard, queue, meta[name], still_needed, report)
+            if state in STOP or (state == "transient" and
+                                 (targets is None or report["outcomes"]["transient"] >= 3)):
                 return state
-            if state:
+            if state == "transient" and name not in replanned:
+                # The failed day is on its own backoff. Preserve this API's
+                # priority for other dates once before yielding its lane.
+                replanned.add(name)
+            elif state:
                 denied.add(name)
             if limit and sum(report["outcomes"].values()) >= limit:
                 return "limited"

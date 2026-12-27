@@ -34,6 +34,10 @@ def plist(root, db, *, monitor=False, auction=None, minutes=False, supplement=Fa
         if minutes or monitor or auction or (history and supplement):
             raise ValueError("conflicting jobs")
         mode = "history" if history else "supplement"
+        if history:
+            # Keep normal timer resolution for the shared paced request queue.
+            # All other services retain their original background scheduling.
+            del job["ProcessType"]
         job["Label"] += "." + mode
         job["ProgramArguments"][-2:] = ["offlineDataManager.scripts.service.relay_sync." + mode]
         del job["StartCalendarInterval"]
