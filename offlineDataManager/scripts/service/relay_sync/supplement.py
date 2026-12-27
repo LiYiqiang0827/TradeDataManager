@@ -345,7 +345,10 @@ def collect(client, req, meta, max_pages=400):
     fields = None
     # Default projections can omit quote identifiers or report versions.
     # Ask for the catalogued columns and verify the response on every page.
-    full_projection = {"bc_bestotcqt", "bc_otcqt", "fut_wsr"}
+    # The wide factor endpoints have returned schema errors partway through
+    # collection. Pin the requested fields and retain strict per-page checks.
+    factors = {"fund_factor_pro", "stk_factor_pro"}
+    full_projection = {"bc_bestotcqt", "bc_otcqt", "fut_wsr"} | factors
     requested = ",".join(meta["columns"]) if job.name in full_projection else job.fields
     if job.name == "fina_indicator":
         # Request the version and other key fields first, retaining the full projection.
@@ -360,6 +363,10 @@ def collect(client, req, meta, max_pages=400):
         params = job.params if live else dict(job.params, limit=size, offset=len(seen))
         cols, rows, hint = client.fetch(job.name, params,
                                         rpm=min(10, meta["rpm"]), fields=requested)
+        if job.name in factors and isinstance(client, ProgressGuard):
+            # Before the HTTP call pages_seen counts completed pages only.
+            # Include the received page if validation rejects its schema.
+            client.progress["pages_seen"] = index + 1
         if not rows:
             if hint or more:
                 raise RelayError("truncated")
@@ -367,6 +374,8 @@ def collect(client, req, meta, max_pages=400):
         if live and (hint or len(rows) >= size):
             raise RelayError("truncated")
         if not cols or len(set(cols)) != len(cols) or len(rows) > size:
+            if job.name in factors:
+                raise RelayError("schema_page_size" if len(rows) > size else "schema_columns")
             raise RelayError("schema")
         if job.name in full_projection and not set(meta["columns"]).issubset(cols):
             raise RelayError("fields")
@@ -377,11 +386,13 @@ def collect(client, req, meta, max_pages=400):
             if "ts_code" in meta["columns"] and "ts_code" not in cols:
                 raise RelayError("fields")
         if fields != cols:
+            if job.name in factors:
+                raise RelayError("schema_order" if set(fields) == set(cols) else "schema_change")
             raise RelayError("schema")
         pos = {k: i for i, k in enumerate(fields)}
         for row in rows:
             if len(row) != len(cols):
-                raise RelayError("schema")
+                raise RelayError("schema_width" if job.name in factors else "schema")
             digest = hashlib.sha256(encode(row).encode()).digest()
             if digest in seen:
                 raise RelayError("duplicate" if index == 0 else "page_overlap")
@@ -467,6 +478,10 @@ def collect(client, req, meta, max_pages=400):
                                   for code, pid in identities}
             if any(None in key or "" in key for key in identities) or len(identities) != len(rows):
                 raise RelayError("duplicate_key")
+    if job.name in factors and buckets:
+        code = fields.index("ts_code")
+        if any(len({row[code] for row in rows}) != len(rows) for rows in buckets.values()):
+            raise RelayError("duplicate_key")
     if job.name == "fut_index_daily" and buckets:
         if not job.variant or job.params.get("ts_code") != job.variant or "close" not in fields:
             raise RelayError("scope_ts_code")
@@ -669,7 +684,7 @@ def run(store, client, control, summary, seconds):
                         denied.add((job.name, job.variant))
                     else:
                         denied.add(job.name)
-                    store.record(job, state)
+                    store.record(job, state, pages=summary.get("pages_seen", 0))
             summary["outcomes"][state] += 1
             summary.update(at=now(), active=None, last=[*job.id, state], staged_rows=0)
             save_json(control / "supplement.json", summary)

@@ -576,3 +576,34 @@ def test_us_etf_mixed_legacy_history_isolated_and_replaced_by_symbol(tmp_path):
         assert read_range(name, day, day, "SPY", root=root).ts_code.tolist() == ["SPY"]
         assert get_relay_inventory(name, root=tmp_path).iloc[0].published_rows == 1
         assert store.published(raw)[0] == 2
+
+
+@pytest.mark.parametrize("name", ["fund_factor_pro", "stk_factor_pro"])
+def test_factor_pages_request_full_projection_and_diagnose_bad_page(name, tmp_path):
+    day = "20261222"
+    meta = s.catalog()[name]
+    fields = list(meta["columns"])
+    req = s.build_request(name, s.SPECS[name], (day,))
+    first = [{"ts_code": "000001.SZ", "trade_date": day}.get(k, 1) for k in fields]
+    second = [{"ts_code": "000002.SZ", "trade_date": day}.get(k, 2) for k in fields]
+    client = Mock()
+    client.fetch.side_effect = [(fields, [first], True), (fields, [second], False)]
+    assert s.collect(client, req, meta)[1][day] == [first, second]
+    assert all(call.kwargs["fields"] == ",".join(fields) for call in client.fetch.call_args_list)
+    guard = s.ProgressGuard(client, tmp_path, tmp_path, s.time.monotonic()+60)
+    guard.progress = {}
+    for cols, row, kind in (
+        (fields[::-1], second[::-1], "schema_order"),
+        (fields[:-1], second[:-1], "fields"),
+        (fields, second[:-1], "schema_width"),
+        (fields + ["extra"], second + [1], "schema_change"),
+        (fields + [fields[0]], second + [1], "schema_columns"),
+    ):
+        client.fetch.side_effect = [(fields, [first], True), (cols, [row], False)]
+        with pytest.raises(s.RelayError, match=kind):
+            s.collect(guard, req, meta)
+        assert guard.progress["pages_seen"] == 2
+    second[fields.index("ts_code")] = first[fields.index("ts_code")]
+    client.fetch.side_effect = [(fields, [first], True), (fields, [second], False)]
+    with pytest.raises(s.RelayError, match="duplicate_key"):
+        s.collect(client, req, meta)
