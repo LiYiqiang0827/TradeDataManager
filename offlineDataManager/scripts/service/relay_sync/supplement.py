@@ -381,17 +381,24 @@ class ProgressGuard(Guard):
 
 
 def request_guard(bound, db, job, seconds):
-    # The shared request budget can push large constituent queries past a
+    # The shared request budget can push large paginated queries past a
     # 25-minute rotation. Grant one request enough time for the 400-page
     # ceiling. Explicit CLI deadlines and all per-page safeguards still apply.
     # CCASS detail is capped locally at 5 rpm, half the constituent
     # query rate. 50 pages therefore represent the same minimum work.
-    threshold = {"dc_concept_cons": 100, "ths_member": 100, "ccass_hold_detail": 50}.get(job.name)
-    if seconds is not None or job.variant or threshold is None:
+    # Main business reports vary greatly by type. A large regional
+    # response must not extend the deadline for the other report types.
+    if job.name == "fina_mainbz_vip" and job.variant in ("P", "D", "I", "S"):
+        threshold = 100
+    elif not job.variant:
+        threshold = {"dc_concept_cons": 100, "ths_member": 100, "ccass_hold_detail": 50}.get(job.name)
+    else:
+        return bound
+    if seconds is not None or threshold is None:
         return bound
     large = db.execute(
-        "SELECT 1 FROM latest WHERE api=? AND pages>=? "
-        "AND state IN ('deferred','rate','ok') LIMIT 1", (job.name, threshold)
+        "SELECT 1 FROM latest WHERE api=? AND variant=? AND pages>=? "
+        "AND state IN ('deferred','rate','ok') LIMIT 1", (job.name, job.variant, threshold)
     ).fetchone()
     if not large:
         return bound

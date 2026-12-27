@@ -161,6 +161,26 @@ def test_rate_interrupted_pages_yield_to_unattempted_sources(tmp_path):
                           checked + timedelta(minutes=31))
 
 
+def test_long_report_retry_is_scoped_to_report_type(tmp_path, monkeypatch):
+    name = "fina_mainbz_vip"
+    with closing(s.Store(tmp_path)) as store:
+        bound = s.ProgressGuard(Mock(), tmp_path, tmp_path, 1500)
+        bound.progress = {}
+        def report(kind):
+            return s.build_request(name, s.SPECS[name], ["20260630"], kind, {"type": kind}).job
+
+        job = report("D")
+        store.record(job, "rate", pages=13)
+        assert s.request_guard(bound, store.db, job, None) is bound
+        store.record(job, "deferred", pages=132)
+        assert s.request_guard(bound, store.db, job, 1500) is bound
+        assert s.request_guard(bound, store.db, report("I"), None) is bound
+        monkeypatch.setattr(s.time, "monotonic", lambda: 1000)
+        guard = s.request_guard(bound, store.db, job, None)
+        assert guard.until == 6400 and bound.until == 1500
+        assert guard.client is bound.client and not store.published(job)
+
+
 @pytest.mark.parametrize("name,threshold", [
     ("dc_concept_cons", 100), ("ths_member", 100), ("ccass_hold_detail", 50),
 ])
