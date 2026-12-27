@@ -506,3 +506,24 @@ def test_indicator_projection_and_legacy_retry(tmp_path, monkeypatch):
         store.record(job, "fields")
         assert s.legacy_indicator(store.db, spec, CLOCK.date()) is None
         assert store.published(job)[0] == 1
+
+
+def test_policy_duplicate_retries_only_affected_dates_after_cooldown(tmp_path, monkeypatch):
+    from offlineDataManager.scripts.service.relay_sync import store as store_module
+    specs = {"npr": s.SPECS["npr"]}
+    with closing(s.Store(tmp_path)) as store:
+        monkeypatch.setattr(store_module, "now", lambda: CLOCK.isoformat())
+        def next_request(hours):
+            return s.candidates(store.db, CLOCK + timedelta(hours=hours), [], CLOCK.date(), specs)[0]
+        original = next_request(0)
+        assert original.dates == tuple(f"2026010{i}" for i in range(6, 0, -1))
+        store.record(original.job, "duplicate")
+        assert next_request(25).job.day == "20251231"
+        retry = next_request(73)
+        assert retry.dates == ("20260106",)
+        assert retry.job.params["start_date"] == "2026-01-06 00:00:00"
+        client = Mock()
+        client.fetch.return_value = ["pubtime", "title"], [["2026-01-06", "report"]] * 2, False
+        with pytest.raises(tr.RelayError, match="duplicate"):
+            s.collect(client, retry, s.catalog()["npr"])
+        assert not store.published(retry.job)

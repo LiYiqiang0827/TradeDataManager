@@ -160,6 +160,26 @@ def legacy_indicator(db, spec, cutoff):
             return build_request("fina_indicator", spec, (day,), code, {"ts_code": code})
 
 
+def policy_retry_days(db, seen):
+    # A duplicate invalidates the entire response, not necessarily every
+    # publication date. Split only the affected span after its usual cooldown.
+    split = set()
+    for day, checked, params in db.execute(
+        "SELECT day,checked_at,params FROM events WHERE api='npr' AND state='duplicate' ORDER BY id"
+    ):
+        start = json.loads(params).get("start_date", "")[:10]
+        end = datetime.strptime(day, "%Y%m%d").date()
+        for i in range(31):
+            current = end - DAY * i
+            if not start or current.isoformat() < start:
+                break
+            key = ("npr", ymd(current), "")
+            split.add(key[1])
+            if key not in seen or seen[key][1] < checked:
+                seen[key] = ("duplicate", checked)
+    return split
+
+
 def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
     """Offer each API work in rotation. Never build the full code × date product."""
     waiting = {} if waiting is None else waiting
@@ -239,13 +259,14 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
                 if available:
                     break
             continue
+        split = policy_retry_days(db, seen) if name == "npr" else set()
         param, variants = VARIANTS.get(name, ("", [""]))
         for variant in variants:
             for i, day in enumerate(dates):
                 if not eligible(seen.get((name, day, variant)), day, spec.kind, clock):
                     continue
                 batch = [day]
-                if spec.kind == "date_range":
+                if spec.kind == "date_range" and day not in split:
                     for d in dates[i+1:i+31]:
                         if d[:4] != day[:4] or (name, d, variant) in seen:
                             break
