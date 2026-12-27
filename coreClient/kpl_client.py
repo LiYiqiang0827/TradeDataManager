@@ -16,7 +16,6 @@
 底层通用调用 .call(c, a, host=..., **params) 可访问任何 endpoint(参考 trading:kpl-api skill)。
 """
 import sys
-import os
 import time
 import json
 import requests
@@ -35,6 +34,7 @@ _PARENT = _HERE.parent
 if str(_PARENT) not in sys.path:
     sys.path.insert(0, str(_PARENT))
 
+from coreClient.direct_download import DirectSession
 from coreClient.kpl_config import (
     get_kpl_auth,
     KPL_BASE_URL,
@@ -218,11 +218,10 @@ class KPLClient:
         headers_with_host["Host"] = host
 
         # 关代理,直连 IP
-        session = requests.Session()
-        session.trust_env = False  # 不读 HTTP_PROXY/HTTPS_PROXY 环境变量
-        r = session.post(url_ip, data=payload, headers=headers_with_host, timeout=30, verify=False)
-        r.raise_for_status()
-        return r.json()
+        with DirectSession() as session:
+            r = session.post(url_ip, data=payload, headers=headers_with_host, timeout=30, verify=False)
+            r.raise_for_status()
+            return r.json()
 
     @with_retry
     def call(self, c: str, a: str, host: str = KPL_HOST_APPHWHQ, **params) -> Union[dict, list]:
@@ -267,17 +266,10 @@ class KPLClient:
             **params,         # 业务参数可覆盖公共参数(罕见用法)
         }
         try:
-            use_proxy = os.environ.get("KPL_REALTIME_USE_PROXY", "0").strip().lower() in {"1", "true", "yes", "on"}
-            if host == KPL_HOST_APPHWHQ and not use_proxy:
-                # Domestic real-time endpoint: keep TLS verification, avoid the proxy detour.
-                with requests.Session() as session:
-                    session.trust_env = False
-                    r = session.post(url, data=payload, headers=headers, timeout=30)
-                    r.raise_for_status()
-                    return r.json()
-            r = requests.post(url, data=payload, headers=headers, timeout=30)
-            r.raise_for_status()
-            return r.json()
+            with DirectSession() as session:
+                r = session.post(url, data=payload, headers=headers, timeout=30)
+                r.raise_for_status()
+                return r.json()
         except (requests.exceptions.SSLError, requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout) as e:
             # DNS/SSL 失败(国内常见 aphis 被屏蔽)→ 回退到 IP 直连

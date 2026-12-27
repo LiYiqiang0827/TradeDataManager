@@ -39,6 +39,7 @@ _PARENT = _HERE.parent
 if str(_PARENT) not in sys.path:
     sys.path.insert(0, str(_PARENT))
 
+from coreClient.direct_download import download_env
 from coreClient.ths_config import (
     THS_CLI_CMD,
     THS_CLI_DEFAULT_TIMEOUT,
@@ -82,7 +83,7 @@ def _run_cli(args: list, *, retries: int = THS_CLI_RETRY_MAX, timeout: int = THS
     last_err = None
     for attempt in range(retries):
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=download_env())
             if r.returncode != 0:
                 raise HithinkCLIError(f"CLI 失败(code={r.returncode}): {r.stderr[:500]}")
             return json.loads(r.stdout)

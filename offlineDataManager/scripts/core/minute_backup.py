@@ -6,7 +6,7 @@ from pathlib import Path
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
-import requests
+from coreClient.direct_download import DirectSession
 
 root = (
     Path(os.getenv("TRADING_DATABASE_ROOT", Path.home() / "TradingDatabase"))
@@ -18,8 +18,7 @@ local = threading.local()
 
 def session():
     if not hasattr(local, "http"):
-        local.http = requests.Session()
-        local.http.trust_env = False
+        local.http = DirectSession()
     return local.http
 
 

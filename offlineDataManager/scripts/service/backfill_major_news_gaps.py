@@ -69,6 +69,12 @@ def fetch_remote_day(day: date, host: str, *, page_size: int = 500, max_pages: i
     script = f"""
 import os
 import time
+
+# This isolated SSH worker only fetches Tushare data.
+for key in list(os.environ):
+    if key.lower() in ("http_proxy", "https_proxy", "all_proxy", "socks_proxy"):
+        os.environ.pop(key)
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
 import pandas as pd
 import tushare as ts
 

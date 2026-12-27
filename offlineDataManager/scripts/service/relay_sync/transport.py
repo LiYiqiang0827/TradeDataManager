@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from coreClient.direct_download import DirectRouteError, DirectSession
+
 
 # Keep old partitions readable. Weekly/monthly price bars are built from
 # daily OHLCV in TDM. Inventory reports and macro series are independent.
@@ -168,8 +170,7 @@ class Client:
             rpm, daily_cap = min(rpm, maximum), min(daily_cap, budget)
         self._url, self._token = url, token
         self._rpm, self._cap, self._timeout = rpm, daily_cap, timeout
-        self._session = requests.Session()
-        self._session.trust_env = False
+        self._session = DirectSession()
         self._db = Path(state_dir) / "relay_quota.sqlite3"
         with self._transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS calls (at REAL, api TEXT)")
@@ -430,6 +431,9 @@ class Client:
                 )
                 retry_after = getattr(response, "headers", {}).get("Retry-After", "")
                 result = _decode(response)
+            except DirectRouteError:
+                # Retain the cursor without recording an empty API response.
+                raise RelayError("deferred") from None
             except requests.Timeout as exc:
                 kind, timed_out = "transient", True
                 reason = ("connect_timeout" if isinstance(exc, requests.ConnectTimeout)

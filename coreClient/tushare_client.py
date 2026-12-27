@@ -10,6 +10,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pandas as pd
 from loguru import logger
@@ -22,6 +23,7 @@ _PARENT = _HERE.parent                    # ~/TradingAgent
 if str(_PARENT) not in sys.path:
     sys.path.insert(0, str(_PARENT))
 
+from coreClient.direct_download import check_route
 from coreClient.tushare_config import (
     TUSHARE_TOKEN,
     TUSHARE_RATE_LIMIT_PER_MIN,
@@ -81,8 +83,10 @@ class TushareClient:
         os.environ["TUSHARE_TOKEN"] = TUSHARE_TOKEN
         import tushare as ts
         from coreClient.tushare_network import direct_tushare
-        direct_tushare()
         self.pro = ts.pro_api()
+        endpoint = getattr(self.pro, "_DataApi__http_url", None)
+        self.host = urlsplit(endpoint).hostname if isinstance(endpoint, str) else "api.waditu.com"
+        direct_tushare(self.host)
         self.rate_limiter = RateLimiter(TUSHARE_RATE_LIMIT_PER_MIN)
         logger.info("TushareClient 初始化完成")
 
@@ -95,6 +99,7 @@ class TushareClient:
             → tushare.pro.stock_basic(list_status=..., exchange=...)
         """
         self.rate_limiter.acquire()
+        check_route(self.host)
         api_func = getattr(self.pro, api_func_name)
         df = api_func(**params)
         return df
