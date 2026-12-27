@@ -141,6 +141,25 @@ def next_theme(db, dates, seen, clock, waiting):
                 return i, day, code
 
 
+def legacy_indicator(db, spec, cutoff):
+    # Before the versioned projection was deployed, the default response
+    # omitted update_flag. Revisit one legacy partition per normal rotation.
+    # Only successful heads are eligible. A failed retry keeps the old head.
+    root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+    for day, code in db.execute(
+        """SELECT e.day,e.variant FROM heads h JOIN events e ON e.id=h.event_id
+           WHERE h.api='fina_indicator' AND e.checked_at<'2026-12-27T10:30:00+08:00'
+             AND h.day<=? AND h.variant<>'' AND e.id=(
+               SELECT max(id) FROM events WHERE api=h.api AND day=h.day AND variant=h.variant)
+           ORDER BY e.n DESC,e.id""", (ymd(cutoff),)
+    ):
+        if archive.historical(day):
+            continue
+        frame = read("fina_indicator", day, code, root=root)
+        if "update_flag" not in frame:
+            return build_request("fina_indicator", spec, (day,), code, {"ts_code": code})
+
+
 def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
     """Offer each API work in rotation. Never build the full code × date product."""
     waiting = {} if waiting is None else waiting
@@ -189,6 +208,11 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
                 req = build_request(name, spec, (day,), code, {"theme_code": code})
                 queue.append(((bool(last), i > 0, last, len(FIRST), name, code), req))
             continue
+        if name == "fina_indicator":
+            retry = legacy_indicator(db, spec, cutoff)
+            if retry:
+                queue.append(((bool(last), False, last, len(FIRST), name, retry.job.variant), retry))
+                continue
         if name in SOURCES:
             choices = scopes(name, db, sources, ymd(clock.date()))
             if not choices:
@@ -241,9 +265,9 @@ def collect(client, req, meta, max_pages=400):
     # Its documented 10k contract fits a complete exchange in a single call.
     size = 10000 if job.name == "fut_basic" else min(1000, meta["page"])
     fields = None
-    # The default best-quote projection can omit required identifiers.
+    # Default projections can omit quote identifiers or report versions.
     # Ask for the catalogued columns and verify the response on every page.
-    requested = ",".join(meta["columns"]) if job.name == "bc_bestotcqt" else job.fields
+    requested = ",".join(meta["columns"]) if job.name in ("bc_bestotcqt", "fina_indicator") else job.fields
     seen = set()
     buckets = defaultdict(list)
     more = False
@@ -321,7 +345,7 @@ def collect(client, req, meta, max_pages=400):
             break
     else:
         raise RelayError("page_limit")
-    if job.name in ("fut_inv_weekly", "balancesheet", "income", "cashflow") and buckets:
+    if job.name in ("fut_inv_weekly", "balancesheet", "income", "cashflow", "fina_indicator") and buckets:
         # Keep factory/warehouse totals and original/revised reports distinct.
         # Conflicts within one source version must still block publication.
         discriminator = "fut_name" if job.name == "fut_inv_weekly" else "update_flag"
@@ -366,6 +390,10 @@ def publish(store, req, fields, buckets, pages):
     jobs = [replace(req.job, day=d) for d in req.dates]
     for job in jobs:
         prior = store.published(job)
+        if prior and job.name == "fina_indicator":
+            previous = read(job.name, job.day, job.variant, root=store.root)
+            if not set(previous.columns).issubset(fields or ()):
+                raise RelayError("fields")
         if prior and len(buckets.get(job.day, ())) < prior[0] * 0.8:
             raise RelayError("shrink")
     for job in jobs:

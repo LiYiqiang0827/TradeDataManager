@@ -479,3 +479,30 @@ def test_statement_versions_keep_both_but_reject_conflicts(name):
     client.fetch.return_value = fields, [base + [None, 125]], False
     with pytest.raises(tr.RelayError, match="fields"):
         s.collect(client, req, meta)
+
+
+def test_indicator_projection_and_legacy_retry(tmp_path, monkeypatch):
+    name, code, day = "fina_indicator", "000017.SZ", "20251029"
+    monkeypatch.setattr(s.archive, "historical", lambda d: False)
+    spec = s.SPECS[name]
+    meta = s.catalog()[name]
+    job = s.build_request(name, spec, [day], code, {"ts_code": code}).job
+    fields = ["ts_code", "end_date", "ann_date", "eps"]
+    row = [code, "20250930", day, 1]
+    with closing(s.Store(tmp_path)) as store:
+        store.save(job, fields, [row], 1)
+        store.db.execute("UPDATE events SET checked_at=?", (CLOCK.isoformat(),))
+        store.db.commit()
+        req = s.legacy_indicator(store.db, spec, CLOCK.date())
+        assert req.job.id == job.id and req.dates == (day,)
+        client = Mock()
+        client.fetch.return_value = fields, [row], False
+        with pytest.raises(s.RelayError, match="fields"):
+            s.collect(client, req, meta)
+        assert "update_flag" in client.fetch.call_args.kwargs["fields"].split(",")
+        assert meta["key"] == ["ts_code", "end_date", "ann_date", "update_flag"]
+        client.fetch.return_value = fields + ["update_flag"], [row + ["0"], row + ["1"]], False
+        assert len(s.collect(client, req, meta)[1][day]) == 2
+        store.record(job, "fields")
+        assert s.legacy_indicator(store.db, spec, CLOCK.date()) is None
+        assert store.published(job)[0] == 1

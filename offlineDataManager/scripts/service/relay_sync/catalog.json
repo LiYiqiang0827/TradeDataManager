@@ -2692,7 +2692,8 @@
     "key": [
       "ts_code",
       "end_date",
-      "ann_date"
+      "ann_date",
+      "update_flag"
     ],
     "params": {
       "ts_code": "TS股票代码",
