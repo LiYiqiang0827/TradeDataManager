@@ -284,8 +284,8 @@ def test_relay_range_reports_available_no_event_and_failed_partitions(store):
 
 
 @pytest.mark.parametrize("elapsed,prior_calls,wait", [
-    (2100, 134, 0), (2100, 135, 59), (86399, 135, 59),
-    (86400, 135, 0), (86400, 140, 59), (172800, 140, 0),
+    (0, 129, 0), (0, 130, 59), (2100, 130, 59), (86399, 130, 59),
+    (86400, 130, 0), (86400, 135, 59), (172800, 135, 0),
 ])
 def test_shared_recovery_holds_a_day_across_pools(tmp_path, monkeypatch, elapsed, prior_calls, wait):
     t = [CLOCK.timestamp()]

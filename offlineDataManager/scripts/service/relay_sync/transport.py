@@ -257,11 +257,11 @@ class Client:
                 ).fetchone()
                 if last_gate:
                     # A recent shared rejection takes priority over pool targets.
-                    # Shared rejections recurred at 140 calls per rolling
+                    # Shared rejections recurred at 135 calls per rolling
                     # minute. Leave five slots of headroom until a full day
                     # without a new rejection, then raise by five per day.
                     periods = max(0, int((now - last_gate[0]) // 86400))
-                    shared = min(shared, 135 + periods * 5)
+                    shared = min(shared, 130 + periods * 5)
                 ceilings = [
                     ("1", (), shared),
                     ("pool=?", (self._pool,), self._rpm),
