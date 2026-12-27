@@ -452,8 +452,13 @@ def request_guard(bound, db, job, seconds):
     # query rate. 50 pages therefore represent the same minimum work.
     # Main business reports vary greatly by type. A large regional
     # response must not extend the deadline for the other report types.
+    minutes = 90
     if job.name == "fina_mainbz_vip" and job.variant in ("P", "D", "I", "S"):
         threshold = 100
+    elif not job.variant and job.name in ("tdx_member", "etf_sz_cons"):
+        # These lists typically need 85–98 pages at 10 rpm. Avoid losing
+        # the entire in-flight response near the end of the rotation.
+        threshold, minutes = 70, 20
     elif not job.variant:
         threshold = {"dc_concept_cons": 100, "ths_member": 100, "ccass_hold_detail": 50}.get(job.name)
     else:
@@ -466,7 +471,7 @@ def request_guard(bound, db, job, seconds):
     ).fetchone()
     if not large:
         return bound
-    extended = ProgressGuard(bound.client, bound.root, bound.control, time.monotonic() + 90 * 60)
+    extended = ProgressGuard(bound.client, bound.root, bound.control, max(bound.until, time.monotonic() + minutes * 60))
     extended.progress = bound.progress
     return extended
 

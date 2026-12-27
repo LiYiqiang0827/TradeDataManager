@@ -183,6 +183,7 @@ def test_long_report_retry_is_scoped_to_report_type(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name,threshold", [
     ("dc_concept_cons", 100), ("ths_member", 100), ("ccass_hold_detail", 50),
+    ("tdx_member", 70), ("etf_sz_cons", 70),
 ])
 def test_large_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypatch, name, threshold):
     with closing(s.Store(tmp_path)) as store:
@@ -198,7 +199,12 @@ def test_large_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypat
         assert s.request_guard(bound, store.db, other, None) is bound
         monkeypatch.setattr(s.time, "monotonic", lambda: 1000)
         guard = s.request_guard(bound, store.db, job, None)
-        assert guard.until == 6400 and bound.until == 1500
+        expected = 2200 if name in ("tdx_member", "etf_sz_cons") else 6400
+        assert guard.until == expected and bound.until == 1500
+        if expected == 2200:
+            fresh = s.ProgressGuard(bound.client, tmp_path, tmp_path, 2500)
+            fresh.progress = {}
+            assert s.request_guard(fresh, store.db, job, None).until == 2500
         assert guard.client is bound.client and guard.progress is bound.progress
         from offlineDataManager.scripts.service.relay_sync import auction
         with monkeypatch.context() as patch:
@@ -210,7 +216,7 @@ def test_large_retry_gets_a_local_deadline_only_in_auto_mode(tmp_path, monkeypat
         (tmp_path / "supplement.pause").touch()
         with pytest.raises(s.RelayError, match="deferred"):
             guard.page_checkpoint(101, 10100)
-        monkeypatch.setattr(s.time, "monotonic", lambda: 6401)
+        monkeypatch.setattr(s.time, "monotonic", lambda: expected + 1)
         with pytest.raises(s.RelayError, match="deferred"):
             guard.check()
         assert not store.published(job)
