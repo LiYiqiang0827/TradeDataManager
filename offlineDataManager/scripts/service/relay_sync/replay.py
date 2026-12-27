@@ -13,6 +13,9 @@ from .store import CST, Job, read
 from .transport import RelayError
 
 
+# Full stock bar projection observed in both relay samples.
+STOCK_BAR_COLUMNS = "ts_code amount change close high low open pct_chg pre_close vol"
+
 # Minimal required response fields. The store retains all source columns.
 RULES = {
     "shibor": ("上海银行间同业拆放利率", "date", "on 1w 2w 1m 3m 6m 9m 1y"),
@@ -30,8 +33,8 @@ RULES = {
     "cb_mins": ("可转债历史分钟", "trade_time", "ts_code open close"),
     "index_monthly": ("指数月线", "trade_date", "ts_code close"),
     "index_weekly": ("指数周线", "trade_date", "ts_code close"),
-    "weekly": ("股票周线", "trade_date", "ts_code close"),
-    "monthly": ("股票月线", "trade_date", "ts_code close"),
+    "weekly": ("股票周线", "trade_date", STOCK_BAR_COLUMNS),
+    "monthly": ("股票月线", "trade_date", STOCK_BAR_COLUMNS),
     "stk_week_month_adj": ("每日更新周月复权行情", "trade_date", "ts_code freq end_date close"),
     "stk_weekly_monthly": ("每日更新周月行情", "trade_date", "ts_code freq end_date close"),
     "bak_daily": ("备用行情", "trade_date", "ts_code close"),
@@ -303,6 +306,13 @@ def pick(db, root, name, dates, states, cache):
     return None
 
 
+def retry_bar_schema(name, previous, clock):
+    # Only legacy, unclassified failures. The pinned projection records a
+    # specific error on a second failure, so it cannot enter this path again.
+    return (name in {"monthly", "weekly"} and previous is not None
+            and previous[0] == "schema" and clock - datetime.fromisoformat(previous[1]) >= DAY)
+
+
 def retry_empty(day, previous, clock):
     # A late publication can replace a recent empty observation only once.
     if not previous or previous[0] != "no_event":
@@ -375,7 +385,8 @@ def candidates(db, root, clock):
         states = {k: (s, a) for k, (s, a) in states.items()
                   if s not in {"transient", "deferred", "rate", "budget", "state", "dependency"}
                   or clock - datetime.fromisoformat(a) < timedelta(minutes=30)}
-        states = {k: value for k, value in states.items() if not retry_empty(k[0], value, clock)}
+        states = {k: value for k, value in states.items() if not retry_empty(k[0], value, clock)
+                  and not retry_bar_schema(name, value, clock)}
         if name in LEGACY:
             dates = [d for d in repairs[name] if natural[-1] <= d <= natural[0]]
             if name == "margin":

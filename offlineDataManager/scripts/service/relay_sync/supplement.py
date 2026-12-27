@@ -348,7 +348,8 @@ def collect(client, req, meta, max_pages=400):
     # The wide factor endpoints have returned schema errors partway through
     # collection. Pin the requested fields and retain strict per-page checks.
     factors = {"fund_factor_pro", "stk_factor_pro"}
-    full_projection = {"bc_bestotcqt", "bc_otcqt", "fut_wsr"} | factors
+    pinned = factors | {"weekly", "monthly"}
+    full_projection = {"bc_bestotcqt", "bc_otcqt", "fut_wsr"} | pinned
     requested = ",".join(meta["columns"]) if job.name in full_projection else job.fields
     if job.name == "fina_indicator":
         # Request the version and other key fields first, retaining the full projection.
@@ -363,7 +364,7 @@ def collect(client, req, meta, max_pages=400):
         params = job.params if live else dict(job.params, limit=size, offset=len(seen))
         cols, rows, hint = client.fetch(job.name, params,
                                         rpm=min(10, meta["rpm"]), fields=requested)
-        if job.name in factors and isinstance(client, ProgressGuard):
+        if job.name in pinned and isinstance(client, ProgressGuard):
             # Before the HTTP call pages_seen counts completed pages only.
             # Include the received page if validation rejects its schema.
             client.progress["pages_seen"] = index + 1
@@ -374,7 +375,7 @@ def collect(client, req, meta, max_pages=400):
         if live and (hint or len(rows) >= size):
             raise RelayError("truncated")
         if not cols or len(set(cols)) != len(cols) or len(rows) > size:
-            if job.name in factors:
+            if job.name in pinned:
                 raise RelayError("schema_page_size" if len(rows) > size else "schema_columns")
             raise RelayError("schema")
         if job.name in full_projection and not set(meta["columns"]).issubset(cols):
@@ -386,13 +387,13 @@ def collect(client, req, meta, max_pages=400):
             if "ts_code" in meta["columns"] and "ts_code" not in cols:
                 raise RelayError("fields")
         if fields != cols:
-            if job.name in factors:
+            if job.name in pinned:
                 raise RelayError("schema_order" if set(fields) == set(cols) else "schema_change")
             raise RelayError("schema")
         pos = {k: i for i, k in enumerate(fields)}
         for row in rows:
             if len(row) != len(cols):
-                raise RelayError("schema_width" if job.name in factors else "schema")
+                raise RelayError("schema_width" if job.name in pinned else "schema")
             digest = hashlib.sha256(encode(row).encode()).digest()
             if digest in seen:
                 raise RelayError("duplicate" if index == 0 else "page_overlap")

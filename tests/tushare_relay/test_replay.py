@@ -88,6 +88,34 @@ def test_late_release_retry_after_three_days_only_once():
     assert set(get_relay_schema("idx_mins")["params"]) == {"ts_code","freq","start_date","end_date"}
 
 
+@pytest.mark.parametrize("name", ["weekly", "monthly"])
+def test_stock_bar_retry_pins_sample_and_preserves_schema_checks(tmp_path, name):
+    from datetime import datetime, timedelta
+    from offlineDataManager.scripts.service.relay_sync import history
+
+    day = "20261130"
+    fields = "ts_code trade_date amount change close high low open pct_chg pre_close vol".split()
+    a = ["A", day, *range(9)]
+    b = ["B", day, *range(9)]
+    with closing(Store(tmp_path)) as store:
+        req = r.pick(store.db, tmp_path, name, [day], {}, {})
+        store.record(req.job, "schema", pages=2)
+        at = datetime.fromisoformat(store.db.execute("SELECT checked_at FROM events").fetchone()[0])
+        assert not history.still_needed(store.db, req, clock=at+timedelta(hours=23))
+        assert history.still_needed(store.db, req, clock=at+timedelta(days=1))
+        client = Mock()
+        client.fetch.side_effect = [(fields, [a], True), (fields[::-1], [b[::-1]], False)]
+        with pytest.raises(RelayError, match="schema_order"):
+            r.execute(store, client, req)
+        assert not store.published(req.job)
+        assert all(set(c.kwargs["fields"].split(",")) == set(fields) for c in client.fetch.call_args_list)
+        store.record(req.job, "schema_order", pages=2)
+        assert not history.still_needed(store.db, req, clock=at+timedelta(days=3))
+        client.fetch.side_effect = [(fields, [a], True), (fields, [b], False)]
+        assert r.execute(store, client, req) == "ok"
+        assert store.published(req.job)[0] == 2
+
+
 def test_partial_margin_rechecks_once_without_dropping_venues(tmp_path):
     from datetime import datetime, timedelta
     from offlineDataManager.scripts.service.relay_sync import history
