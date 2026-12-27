@@ -223,3 +223,42 @@ def test_second_page_never_revives_expired_history(store, tmp_path):
         guard.fetch("concept_detail", {})
     assert guard.until == 0
     guard.client.fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("result", ["ok", "factor_conflict", "factor_coverage", "factor_schema"])
+def test_us_factor_review_preserves_prior_values(store, result):
+    day = "20150105"
+    name = "us_adjfactor"
+    factor = h.build_request(name, h.SPECS[name], (day,)).job
+    daily = h.build_request("us_daily", h.SPECS["us_daily"], (day,)).job
+    fields = ["ts_code", "trade_date", "cum_adjfactor"]
+    store.save(daily, fields[:2], [["A", day], ["B", day]], 1)
+    store.save(factor, fields, [["A", day, 1.0]], 1)
+    at = datetime.fromisoformat(store.db.execute(
+        "SELECT checked_at FROM published WHERE api=?", (name,)).fetchone()[0])
+    assert not h.factor_review(store.db, at)
+    clock = at + timedelta(minutes=31)
+    jobs, stats = h.backlog(store.db, store.root, clock, names={name})
+    req, = jobs
+    assert req.kind == "factor_review" and stats[name]["published"] == 1
+    assert h.still_needed(store.db, req, clock=clock)
+    assert not h.backlog(store.db, store.root, clock, names={name}, disabled={name})[0]
+    fake = Mock()
+    rows = [["B", day, 1.5], ["A", day, 1.0]]
+    if result == "factor_conflict":
+        rows[1][-1] = 9.0
+    if result == "factor_coverage":
+        rows[0][0] = "C"
+    if result == "factor_schema":
+        rows = []
+    fake.fetch.return_value = fields, rows, False
+    if result == "ok":
+        assert h.execute(store, fake, req, h.catalog()[name]) == "ok"
+    else:
+        with pytest.raises(h.RelayError, match=result):
+            h.execute(store, fake, req, h.catalog()[name])
+        store.record(factor, result)
+    assert fake.fetch.call_args.args[1]["limit"] <= 1000
+    assert not h.still_needed(store.db, req, clock=clock + timedelta(days=1))
+    frame = read(name, day, root=store.root)
+    assert frame.cum_adjfactor.to_list() == ([1.0, 1.5] if result == "ok" else [1.0])

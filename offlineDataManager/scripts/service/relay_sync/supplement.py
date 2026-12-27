@@ -341,7 +341,8 @@ def collect(client, req, meta, max_pages=400):
     # The CZCE multi-page endpoint can repeat rows between offsets.
     # Its documented 10k contract fits a complete exchange in a single call.
     size = 10000 if job.name == "fut_basic" else min(1000, meta["page"])
-    size = LARGE_PAGES.get(job.name, size)
+    if req.kind != "factor_review":
+        size = LARGE_PAGES.get(job.name, size)
     fields = None
     # Default projections can omit quote identifiers or report versions.
     # Ask for the catalogued columns and verify the response on every page.

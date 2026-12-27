@@ -104,6 +104,40 @@ def order(names, served):
             yield rest.pop(0)
 
 
+def factor_review(db, clock):
+    """A large disparity triggers one small-page check, never a completeness verdict."""
+    pairs = db.execute("""
+        SELECT h.day, f.checked_at FROM heads h
+        JOIN events f ON f.id=h.event_id
+        JOIN heads d ON d.api='us_daily' AND d.day=h.day AND d.variant=''
+        JOIN events bars ON bars.id=d.event_id
+        WHERE h.api='us_adjfactor' AND h.variant='' AND h.day BETWEEN '20150101' AND ?
+          AND f.n * 100 < bars.n * 95
+          AND NOT EXISTS (SELECT 1 FROM events e WHERE e.api=h.api AND e.day=h.day
+                          AND e.variant='' AND e.id>h.event_id)
+        ORDER BY h.day DESC""", (ymd(bounds(db)),))
+    for day, at in pairs:
+        if clock - datetime.fromisoformat(at) >= timedelta(minutes=30):
+            return day
+
+
+def validate_factor_review(store, job, fields, rows):
+    import pandas as pd
+
+    old = read(job.name, job.day, root=store.root)
+    daily = read("us_daily", job.day, root=store.root)
+    if not rows or set(fields) != set(old.columns):
+        raise RelayError("factor_schema")
+    new = pd.DataFrame(rows, columns=fields)[old.columns]
+    if (len(new) != len(daily) or set(new.ts_code) != set(daily.ts_code)
+            or new.isna().any().any() or len(new) <= len(old)):
+        raise RelayError("factor_coverage")
+    before = old.set_index("ts_code")
+    after = new.set_index("ts_code")
+    if not before.index.isin(after.index).all() or not before.equals(after.loc[before.index]):
+        raise RelayError("factor_conflict")
+
+
 def backlog(db, root, clock, *, names=None, disabled=()):
     """Count all main targets, returning only one ready request per API."""
     end = bounds(db)
@@ -151,6 +185,11 @@ def backlog(db, root, clock, *, names=None, disabled=()):
         )
         counts = Counter()
         chosen = None
+        if name == "us_adjfactor" and name not in disabled:
+            review = factor_review(db, clock)
+            if review:
+                req = build_request(name, SPECS[name], (review,))
+                chosen = Request(req.job, req.key, req.dates, "factor_review")
         for i, day in enumerate(dates):
             for variant in variants:
                 key = name, day, variant
@@ -259,12 +298,17 @@ def execute(store, guarded, req, meta):
         for rows in buckets.values():
             if len({row[idx] for row in rows}) != len(rows):
                 raise RelayError("duplicate")
+    if req.kind == "factor_review":
+        validate_factor_review(store, job, fields, buckets.get(job.day))
     guarded.check()
     return publish(store, req, fields, buckets, pages)
 
 
 def still_needed(db, req, *, clock=None):
     clock = clock or datetime.now(CST)
+    if req.kind == "factor_review":
+        return (req.job.name == "us_adjfactor" and not req.job.variant
+                and req.dates == (req.job.day,) and factor_review(db, clock) == req.job.day)
     for day in req.dates:
         key = (req.job.name, day, req.job.variant)
         if db.execute("SELECT 1 FROM heads WHERE api=? AND day=? AND variant=?", key).fetchone():
