@@ -21,9 +21,15 @@ def stamp(offline, filenames):
         for name in filenames:
             for suffix in ("", "-wal"):
                 path = folder / (name + suffix)
-                if path.is_file():
+                try:
                     stat = path.stat()
-                    signature.append((str(path), stat.st_mtime_ns, stat.st_size))
+                except FileNotFoundError:
+                    continue
+                # SQLite can create or touch an empty WAL even on a read.
+                # Real writes change the populated WAL or main file.
+                if suffix == "-wal" and stat.st_size == 0:
+                    continue
+                signature.append((str(path), stat.st_mtime_ns, stat.st_size))
     return tuple(signature)
 
 

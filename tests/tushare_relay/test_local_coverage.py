@@ -147,3 +147,19 @@ def test_dashboard_has_separate_active_lanes_and_presence(tmp_path, monkeypatch)
     assert {a for a,r in rows.items() if r["status"]=="下载中"} == {"st","bak_basic"}
     assert len(snap["lanes"]) == 2 and snap["preflight"]["external"] == 1
     assert rows["st"]["internal"] == 2 and rows["weekly"]["status"] == "日线合成"
+
+
+def test_empty_sqlite_wal_does_not_invalidate_audit(tmp_path):
+    name = "db_cn_basic.db"
+    base = tmp_path / name
+    wal = tmp_path / (name + "-wal")
+    base.write_bytes(b"database")
+    initial = lc.stamp(tmp_path, [name])
+    wal.touch()
+    assert lc.stamp(tmp_path, [name]) == initial
+    wal.write_bytes(b"commit")
+    assert lc.stamp(tmp_path, [name]) != initial
+    wal.unlink()
+    assert lc.stamp(tmp_path, [name]) == initial
+    base.write_bytes(b"database with checkpoint")
+    assert lc.stamp(tmp_path, [name]) != initial
