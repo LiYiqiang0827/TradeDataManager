@@ -177,3 +177,32 @@ def test_worker_resume_and_budget(store, tmp_path, monkeypatch):
     monkeypatch.setattr(h, "quota", lambda *a: {"supplement_remaining": 0, "gates": []})
     assert h.run(store, client, tmp_path, {}) == "budget"
     assert client.fetch.call_count == 2
+
+
+def test_multi_page_history_can_finish_at_rotation_but_not_ignore_pause(store, tmp_path, monkeypatch):
+    cold = tmp_path / "archive"
+    cold.touch()
+    monkeypatch.setattr(h.archive, "location", lambda _: cold)
+    monkeypatch.setattr(h.time, "monotonic", lambda: 1000)
+    monkeypatch.setattr(h.Guard, "check", lambda self: None)
+    guard = h.HistoryGuard(Mock(), store.root, tmp_path, 1010, {"pages": 0})
+    guard.fetch("concept_detail", {})
+    assert guard.until == 1010
+    guard.fetch("concept_detail", {})
+    assert guard.until == 2500
+    monkeypatch.setattr(h.time, "monotonic", lambda: 1100)
+    guard.fetch("concept_detail", {})
+    assert guard.until == 2500
+    (tmp_path / "history.pause").touch()
+    guard.report["pages"] = 1
+    with pytest.raises(h.RelayError, match="deferred"):
+        guard.fetch("concept_detail", {})
+    assert guard.until == 2500 and guard.client.fetch.call_count == 3
+
+
+def test_second_page_never_revives_expired_history(store, tmp_path):
+    guard = h.HistoryGuard(Mock(), store.root, tmp_path, 0, {"pages": 1})
+    with pytest.raises(h.RelayError, match="deferred"):
+        guard.fetch("concept_detail", {})
+    assert guard.until == 0
+    guard.client.fetch.assert_not_called()

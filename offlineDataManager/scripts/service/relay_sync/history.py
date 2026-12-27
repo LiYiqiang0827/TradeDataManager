@@ -215,6 +215,13 @@ class HistoryGuard(Guard):
                 self.check()
 
     def fetch(self, *args, **kwargs):
+        # A second page confirms a multi-page request. Near rotation the
+        # previous deadline could discard pages 1-24 before the long-job
+        # allowance kicked in. Extend this request once, never revive an
+        # expired guard. run() restores the rotation deadline in finally.
+        if self.report.get("pages") == 1:
+            self.check()
+            self.until = max(self.until, time.monotonic() + 25 * 60)
         result = super().fetch(*args, **kwargs)
         self.next_slot = time.monotonic() + 120 / SUPPLEMENT_RPM
         self.report["pages"] += 1
