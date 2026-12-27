@@ -61,6 +61,7 @@ DATABASE_ONLY_PROVIDERS = {
     "get_index_research": {"table", "ts_code", "trade_date", "start_date", "end_date"},
     "get_index_weights": {"index_code", "trade_date", "start_date", "end_date"},
     "get_index_constituents": {"index_code", "trade_date", "start_date", "end_date"},
+    "get_fut_period": {"start_date", "end_date", "freq", "ts_code", "as_of"},
     "get_relay_inventory": {"api"},
     "get_relay_partitions": {"api", "start_date", "end_date"},
     "get_relay_range": {"api", "start_date", "end_date", "variant", "as_of"},
@@ -163,7 +164,7 @@ def _run_remote_query(request: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
     contract = {"protocol": _PROTOCOL_VERSION, "provider": provider, "source": source,
                 "rows": rows, "empty": rows == 0,
                 "quality_summary": result.attrs.get("quality_summary")}
-    if provider in {"get_relay_range", "get_relay_minutes", "get_relay_partition"}:
+    if provider in {"get_relay_range", "get_relay_minutes", "get_relay_partition", "get_fut_period"}:
         contract["coverage"] = {
             key: result.attrs[key]
             for key in ("requested_range", "available_days", "no_event_days", "failed_days",

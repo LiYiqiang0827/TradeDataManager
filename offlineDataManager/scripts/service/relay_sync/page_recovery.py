@@ -37,6 +37,7 @@ def next_detail(db, root):
         done = {v for v, in db.execute(
             "SELECT variant FROM latest WHERE api=? AND day=? AND state NOT IN ('transient','deferred')", (API, day)
         )}
+        done.update(v for v, in db.execute("SELECT variant FROM heads WHERE api=? AND day=?", (API, day)))
         frame = read("ccass_hold", day, root=root)
         if frame.ts_code.duplicated().any():
             raise RelayError("duplicate_key")

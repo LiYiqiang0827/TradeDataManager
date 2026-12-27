@@ -15,6 +15,14 @@ from urllib.parse import urlsplit
 import requests
 
 
+# Keep old partitions readable. Weekly/monthly price bars are built from
+# daily OHLCV in TDM. Inventory reports and macro series are independent.
+LOCAL_BARS = frozenset({
+    "weekly", "monthly", "stk_week_month_adj", "stk_weekly_monthly",
+    "index_weekly", "index_monthly", "fut_weekly_monthly",
+})
+
+
 class RelayError(RuntimeError):
     """Safe to log. Never include exception text, server messages or input data."""
 
@@ -400,6 +408,8 @@ class Client:
             or not isinstance(fields, str)
         ):
             raise RelayError("invalid")
+        if name in LOCAL_BARS:
+            raise RelayError("local_aggregation")
         # Ten was the local default for generic relay requests. Retain explicit
         # lower endpoint limits, and never change the regular or live pools.
         if self.fast_history and rpm == 10:

@@ -1,11 +1,12 @@
-"""One active historical API at a time. The catalog is the durable cursor."""
+"""One active historical API per lane. The catalog is the durable cursor."""
 from datetime import timedelta
+from threading import Lock
 
 from . import replay, supplement
 from .auction import START
 from .history_lock import OVERSEAS_SHARED
 from .plan import calendar
-from .transport import RelayError
+from .transport import LOCAL_BARS, RelayError
 
 # Dependencies first within each category. Auction and minute workers are
 # independent, paused queues. Snapshots and live samples are not history.
@@ -70,10 +71,25 @@ def supplemental(name):
     return name in supplement.SPECS and name not in OVERSEAS_SHARED
 
 
+class Targets:
+    """Claim each source once per pass. Never hold the lock during planning or I/O."""
+    def __init__(self):
+        self._lock = Lock()
+        self._items = ((category, name) for category, names in GROUPS
+                       for name in names.split() if name not in LOCAL_BARS)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        with self._lock:
+            return next(self._items)
+
+
 class Queue:
-    def __init__(self, *, parallel=False):
+    def __init__(self, *, parallel=False, targets=None):
         self.parallel = parallel
-        self.targets = iter((category, name) for category, names in GROUPS for name in names.split())
+        self.targets = Targets() if targets is None else targets
         self.current = None
         self.width = 366
         self.opened = {}
@@ -107,7 +123,8 @@ class Queue:
                         raise RelayError("calendar_gap")
                     self.opened[cutoff] = sorted(sessions)
                 jobs = supplement.candidates(db, clock, self.opened[cutoff], cutoff,
-                                             specs={name: supplement.SPECS[name]}, waiting=waiting)
+                                             specs={name: supplement.SPECS[name]}, waiting=waiting,
+                                             history_only=True)
             else:
                 jobs, stats = backlog(db, root, clock, names={name}, batch_limit=self.width,
                                       session=self.sessions, parallel=self.parallel)

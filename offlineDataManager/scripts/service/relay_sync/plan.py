@@ -6,6 +6,7 @@ from contextlib import closing
 import json, sqlite3
 from pathlib import Path
 from .store import Job
+from .transport import LOCAL_BARS
 from . import expanded as ex
 
 CATALOG_FILE = Path(__file__).with_name("catalog.json")
@@ -150,6 +151,8 @@ def plan(meta, names, today, cutoff, start, calendar_path, tick_codes):
     horizon = today if cutoff >= today - timedelta(days=1) else cutoff
     jobs = []
     for n in names:
+        if n in LOCAL_BARS:
+            continue
         if n in SNAP:
             # Current lists have no historical as-of parameter.
             jobs.extend(dated_jobs(n, today, tick_codes))

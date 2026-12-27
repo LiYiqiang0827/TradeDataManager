@@ -10,7 +10,7 @@ from coreClient.history_reader import connect_readonly
 from .auction import START
 from .plan import ymd, calendar
 from .store import CST, Job, read
-from .transport import RelayError
+from .transport import LOCAL_BARS, RelayError
 
 
 # Full stock bar projection observed in both relay samples.
@@ -83,7 +83,10 @@ def gaps_from_audit(data):
         if name in {"margin", "news", "hsgt_top10"}:
             for group in entry.get("groups", {}).values():
                 holes.update(group.get("missing_dates", []))
-                review.update(group.get("review_dates", []))
+                # An auxiliary market cannot invalidate all complete historical
+                # SSE/SZSE dates before its own first reported observation.
+                first = group.get("first") if name == "margin" and group.get("policy") == "market_review" else None
+                review.update(d for d in group.get("review_dates", []) if not first or d >= first)
         counts = entry.get("day_counts", {})
         if name == "moneyflow":
             baseline = data.get("daily", {}).get("day_counts", {})
@@ -200,7 +203,9 @@ def instruments(db, root, name, cache):
 
 def scoped_request(db, root, name, days, states, cache):
     from .supplement import Request
+    from .local_coverage import index_coverage
     codes = instruments(db, root, name, cache)
+    existing = index_coverage(root, name)
     priority = ("000001.SH", "000300.SH", "000905.SH", "000852.SH", "399001.SZ", "399006.SZ")
     last = {}
     for (day, code), (state, at) in states.items():
@@ -220,8 +225,9 @@ def scoped_request(db, root, name, days, states, cache):
         window = []
         minutes = name in ("idx_mins", "cb_mins")
         size = 4 if minutes else (20 if name == "index_weight" else 180)
+        original = existing.get(code, ())
         for day in days:
-            if not start <= day <= end or (day, code) in states:
+            if not start <= day <= end or (day, code) in states or day in original:
                 if window:
                     break
                 continue
@@ -364,10 +370,11 @@ def candidates(db, root, clock, *, names=None):
     opened = sorted(sessions, reverse=True)
     natural = [ymd(cutoff - DAY*i) for i in range((cutoff-START).days+1)]
     periods = {m: period_ends(opened, cutoff, m) for m in (True, False)}
-    cache, jobs, statuses = {"audit": legacy_audit()}, [], {}
+    needs_legacy = names is None or not set(names).isdisjoint(LEGACY)
+    cache, jobs, statuses = {"audit": legacy_audit() if needs_legacy else {}}, [], {}
     repairs = gaps_from_audit(cache["audit"])
     for name, (_, key, _) in RULES.items():
-        if names is not None and name not in names:
+        if name in LOCAL_BARS or (names is not None and name not in names):
             continue
         states = {}
         for day, variant, state, at in db.execute(

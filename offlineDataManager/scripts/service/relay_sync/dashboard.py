@@ -18,7 +18,7 @@ from .monitor import read_db, quota, is_running
 from .ordered_history import GROUPS
 from .page_limits import PAGES, SOURCE_START
 from .store import CST
-from .transport import HISTORY_RPM
+from .transport import HISTORY_RPM, LOCAL_BARS
 
 PORT = 18763
 CONTROL = BASE / ".runtime/relay_control"
@@ -48,6 +48,8 @@ def targets(offline, cutoff):
     goals = {}
     periods, _ = h.plan(META, sorted(h.PERIODS), cutoff, cutoff, START, path, [])
     for name in NAMES:
+        if name in LOCAL_BARS:
+            continue
         variants = [""]
         unit = "交易日"
         if name in h.PERIODS:
@@ -58,9 +60,6 @@ def targets(offline, cutoff):
             variants = [j.variant for j in h.dated_jobs(name, cutoff, [])]
             if name in h.EVENTS:
                 unit = "自然日"
-        elif name in ("weekly", "monthly", "index_weekly", "index_monthly"):
-            ds = replay.period_ends(opened[::-1], cutoff, name.endswith("monthly"))
-            unit = "月" if name.endswith("monthly") else "周"
         elif (name in h.SPECS and name not in supplement.SOURCES and
               name not in {"dc_concept_cons", "ccass_hold_detail"} and
               h.SPECS[name].calendar in {"SSE", "natural"}):
@@ -90,7 +89,8 @@ def rows_for(db, goals, legacy):
         rows[name] = dict(api=name, title=meta["title"], index=index, goal=len(dates)*len(variants),
                           unit=unit, count=0, rows=0, empty=0, checked=0, hits=0, errors=0,
                           start="", end="", last="", error="", dates=[], page=page, doc=doc, calls=0,
-                          legacy=old.get("rows"), since=SOURCE_START.get(name,""))
+                          legacy=old.get("rows"), since=SOURCE_START.get(name,""),
+                          localBars=name in LOCAL_BARS, rateRows=0)
     # The last attempt may have failed with a good previous version still available.
     for name, day, var, state, at, n in db.execute("""
         SELECT l.api,l.day,l.variant,l.state,l.checked_at,p.n FROM latest l
@@ -135,6 +135,8 @@ def speeds(db, ledger, now, rows):
             if 0 <= i < 60:
                 series[i][0] += count
                 series[i][1] += 1
+                if i == 0:
+                    rows[name]["rateRows"] += count
     for name, stamp in ledger.execute(
             "SELECT api,at FROM calls WHERE pool='supplement' AND at>?", (now.timestamp()-3600,)):
         i = int((now.timestamp()-stamp)//60)
@@ -152,16 +154,20 @@ def snapshot(offline=OFFLINE, control=CONTROL):
     status = load(control/"history.json")
     q = quota(control, now)
     locked = is_running(control,"history.lock")
-    active = status.get("api")
-    if active not in NAMES:
-        active = None
+    parallel = status.get("parallel", 1)
+    lanes = [dict(api=r["api"], slot=r.get("slot",1), workers=r.get("workers",0))
+             for r in status.get("lanes", [status]) if locked and r.get("state") == "running"
+             and r.get("api") in NAMES and r["api"] not in LOCAL_BARS]
+    active = lanes[0]["api"] if lanes else None
     root = offline / "tushare_relay"
     legacy = load(control/"legacy_coverage.json").get("apis", {})
+    check = load(control/"history_presence.json")
+    prior = check.get("apis", {})
     with read_db(root/"catalog.sqlite3") as db, read_db(control/"relay_quota.sqlite3") as ledger:
         db.execute("BEGIN")
         rows = rows_for(db, goals, legacy)
         series = speeds(db, ledger, now, rows)
-    gates = [g for g in q["gates"] if not g[0] or g[0] == active]
+    gates = [g for g in q["gates"] if not g[0] or (parallel == 1 and g[0] == active)]
     paused = any((control/(k+".pause")).exists() for k in ("supplement","history"))
     try:
         cold = h.archive.location(root)
@@ -182,8 +188,15 @@ def snapshot(offline=OFFLINE, control=CONTROL):
         state = {"budget":"额度用尽","review":"等待核验","low_disk":"空间不足",
                  "deferred":"等待调度","rate":"等待调度","limited":"本轮结束"}.get(
                      status.get("state"),"等待调度" if not status else "检查任务")
+    live = {r["api"] for r in lanes} if state == "下载中" else set()
     for name, r in rows.items():
-        if name == active and locked and state == "下载中":
+        old = prior.get(name, {})
+        if check.get("at") and name not in LOCAL_BARS:
+            r.update(internal=old.get("internal", 0), external=old.get("external", 0),
+                     originalKeys=old.get("original_keys"))
+        if name in LOCAL_BARS:
+            label = "日线合成"
+        elif name in live:
             label = "下载中"
         elif r["errors"] or name in status.get("blocked", {}):
             label = "待复核"
@@ -196,7 +209,11 @@ def snapshot(offline=OFFLINE, control=CONTROL):
     groups = [dict(name=title, items=[rows[k] for k in names.split()]) for title,names in GROUPS]
     return dict(time=now.isoformat(), cutoff=h.ymd(cutoff), groups=groups, active=active, state=state,
                 series=series, running=locked, workers=status.get("workers",0) if locked else 0,
-                pace=(min(q["history_pace"][active]["rpm"], 5 if
+                parallel=parallel, lanes=lanes if live else [],
+                preflight=dict(at=check.get("at"), tables=check.get("original_tables"),
+                               internal=sum(v.get("internal", 0) for v in prior.values()),
+                               external=sum(v.get("external", 0) for v in prior.values())),
+                pace=HISTORY_RPM if parallel > 1 else (min(q["history_pace"][active]["rpm"], 5 if
                           META.get(active, {}).get("rpm",5) == 5 else HISTORY_RPM)
                       if active in q.get("history_pace",{}) else None),
                 cap=q.get("supplement_cap",0), used=q.get("supplement_calls",0),

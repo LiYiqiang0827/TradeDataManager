@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 
 from .plan import default_names
 from .store import encode
-from .transport import AUCTION_APIS, AUCTION_CAP, HISTORY_CAP, MINUTE_CAP, MINUTE_APIS, SUPPLEMENT_CAP
+from .transport import AUCTION_APIS, AUCTION_CAP, HISTORY_CAP, LOCAL_BARS, MINUTE_CAP, MINUTE_APIS, SUPPLEMENT_CAP
 from datetime import datetime
 
 DAILY_CAP = 1500
@@ -165,7 +165,8 @@ def inspect(root, control, meta, jobs, gaps, clock):
                 api,
                 entry["title"],
                 entry["tier"],
-                "是" if api in scheduled else "独立增量" if api in SPECS or api in MINUTE_APIS else "否",
+                "日线合成" if api in LOCAL_BARS else "是" if api in scheduled else
+                "独立增量" if api in SPECS or api in MINUTE_APIS else "否",
                 status,
                 n,
                 parts,

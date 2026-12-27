@@ -22,7 +22,7 @@ from .remaining_specs import SPECS, VARIANTS
 from .scope_sources import FINANCIAL, OVERSEAS, SOURCES, live_slot, scopes
 from .history_lock import OVERSEAS_SHARED, history_slot
 from .store import CST, Job, Store, encode, now, read
-from .transport import Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
+from .transport import LOCAL_BARS, Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
 
 BLOCK = {"manual_review"}
 STOP = {"rate", "budget", "state", "archive_offline", "low_disk", "deferred"}
@@ -118,7 +118,7 @@ def eligible(previous, day, kind, clock):
     return age <= 2 and elapsed >= 86400
 
 
-def next_theme(db, dates, seen, clock, waiting):
+def next_theme(db, dates, seen, clock, waiting, *, history_only=False):
     # The unfiltered response exceeds 400 pages. Never project today's
     # constituents or theme list onto another trading day.
     name = "dc_concept_cons"
@@ -131,6 +131,8 @@ def next_theme(db, dates, seen, clock, waiting):
         if day not in masters:
             continue
         previous = seen.get((name, day, ""))
+        if history_only and previous and previous[0] == "ok":
+            continue
         if previous and previous[0] != "page_limit" and not eligible(previous, day, "daily_date", clock):
             continue
         frame = read("dc_concept", day, root=root)
@@ -141,7 +143,10 @@ def next_theme(db, dates, seen, clock, waiting):
             return
         choices = sorted(set(frame.theme_code), key=lambda c: ((name, day, c) in seen, c))
         for code in choices:
-            if eligible(seen.get((name, day, code)), day, "daily_date", clock):
+            previous = seen.get((name, day, code))
+            if history_only and previous and previous[0] == "ok":
+                continue
+            if eligible(previous, day, "daily_date", clock):
                 return i, day, code
 
 
@@ -184,16 +189,16 @@ def policy_retry_days(db, seen):
     return split
 
 
-def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
+def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_only=False):
     """Offer each API work in rotation. Never build the full code × date product."""
     waiting = {} if waiting is None else waiting
     sources = {}
     specs = SPECS if specs is None else specs
     seen = latest(db, next(iter(specs))) if len(specs) == 1 else latest(db)
-    from .scope_progress import progress_by_scope
-    scope_progress = progress_by_scope(seen)
 
     def partition_eligible(previous, day, spec):
+        if history_only and previous and previous[0] == "ok":
+            return False
         if spec.kind == "snapshot" and previous:
             state, checked = previous
             elapsed = (clock - datetime.fromisoformat(checked)).total_seconds()
@@ -214,9 +219,20 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
             # Keep the rejected unfiltered snapshot separate from class-specific jobs.
             continue
         by_api[api].append((checked, state))
+    if history_only:
+        # Backoff is based on the last actual attempt above. Protect the
+        # published version even if the most recent revision had failed.
+        for name in specs:
+            for day, variant, at in db.execute(
+                    "SELECT day,variant,checked_at FROM published WHERE api=?", (name,)):
+                seen[name, day, variant] = ("ok", at)
+    from .scope_progress import progress_by_scope
+    scope_progress = progress_by_scope(seen)
     cache = {}
     queue = []
     for name, spec in specs.items():
+        if name in LOCAL_BARS:
+            continue
         if spec.kind in BLOCK:
             waiting[name] = spec.reason
             continue
@@ -249,7 +265,7 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None):
                 waiting[name] = "needs_ccass_hold"
             continue
         if name == "dc_concept_cons":
-            theme = next_theme(db, dates, seen, clock, waiting)
+            theme = next_theme(db, dates, seen, clock, waiting, history_only=history_only)
             if theme:
                 i, day, code = theme
                 req = build_request(name, spec, (day,), code, {"theme_code": code})

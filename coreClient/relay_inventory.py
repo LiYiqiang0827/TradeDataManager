@@ -10,7 +10,7 @@ import pandas as pd
 from coreClient._paths import offline_data_dir
 from offlineDataManager.scripts.service.relay_sync import replay
 from offlineDataManager.scripts.service.relay_sync.plan import catalog, default_names
-from offlineDataManager.scripts.service.relay_sync.transport import MINUTE_APIS
+from offlineDataManager.scripts.service.relay_sync.transport import LOCAL_BARS, MINUTE_APIS
 from offlineDataManager.scripts.service.relay_sync.remaining_specs import SPECS
 from offlineDataManager.scripts.service.relay_sync.scope_sources import SOURCES
 
@@ -120,6 +120,9 @@ def get_relay_inventory(api=None, *, root=None):
                 key = replay.RULES[name][1]
                 row.update(schedule=info["mode"], date_field=key, partition_scope=(
                     "index_code" if name == "index_weight" else "ts_code" if name in replay.SCOPED else "variant"))
+            if name in LOCAL_BARS:
+                row.update(schedule="local_daily_aggregation", default_daily=False,
+                           coverage_note="周月线由日线合成。此处仅统计原有的中转分区。")
             if name == "index_member":
                 row.update(partition_scope="<index_code>-Y/N",
                            coverage_note="按申万行业代码区分现有和历史成分，分区日期为采集日。")

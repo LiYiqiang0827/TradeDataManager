@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import time
 
-from . import archive, history_pool, ordered_history, replay, supplement
+from . import archive, history_lanes, history_pool, local_coverage, ordered_history, replay, supplement
 from .auction import BASE, START, Guard, credentials, save_json
 from .history_lock import OVERSEAS_SHARED, history_slot
 from .monitor import is_running, quota, read_db
@@ -313,7 +313,7 @@ class HistoryGuard(Guard):
         if self.report["pages"] == 25:
             self.until = max(self.until, time.monotonic() + 90 * 60)
         self.report["at"] = now()
-        save_json(self.control / "history.json", self.report)
+        history_lanes.checkpoint(self.control / "history.json", self.report)
         self.check()
         return result
 
@@ -341,6 +341,11 @@ def execute(store, guarded, req, meta):
 
 def still_needed(db, req, *, clock=None):
     clock = clock or datetime.now(CST)
+    if req.job.name in ("index_daily", "index_weight"):
+        root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+        local = local_coverage.index_coverage(root, req.job.name).get(req.job.variant, ())
+        if any(day in local for day in req.dates):
+            return False
     if req.kind == "factor_review":
         return (req.job.name == "us_adjfactor" and not req.job.variant
                 and req.dates == (req.job.day,) and factor_review(db, clock) == req.job.day)
@@ -378,9 +383,9 @@ def combined_plan(db, root, clock, *, disabled=(), include_replay=True):
     return merged + queue, stats, extended
 
 
-def run(store, client, control, report, limit=None, *, include_replay=False, ordered=False):
+def run(store, client, control, report, limit=None, *, include_replay=False, ordered=False, targets=None):
     fast = ordered and getattr(client, "fast_history", False) is True
-    sequence = ordered_history.Queue(parallel=fast) if ordered else None
+    sequence = ordered_history.Queue(parallel=fast, targets=targets) if ordered else None
     if ordered:
         report.update(mode="ordered", fast=fast, coverage={}, extended={})
     meta = catalog()
@@ -437,7 +442,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                     continue
                 report.update(at=now(), active=list(job.id), pages=0,
                               batch_start=req.dates[-1], batch_size=len(req.dates))
-                save_json(control / "history.json", report)
+                history_lanes.checkpoint(control / "history.json", report)
                 try:
                     # Give grouped constituent calls a full slot, including near rotation.
                     if job.name in MEMBERS:
@@ -471,7 +476,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                 count += 1
                 report["outcomes"][state] += 1
                 report.update(at=now(), active=None, last=[*job.id, state])
-                save_json(control / "history.json", report)
+                history_lanes.checkpoint(control / "history.json", report)
                 if limit and sum(report["outcomes"].values()) >= limit:
                     return "limited"
                 if report["outcomes"]["transient"] >= 3:
@@ -496,10 +501,14 @@ def main():
             if (control / "history.ordered").is_file():
                 from types import SimpleNamespace
                 report = dict(mode="ordered", coverage={}, extended={})
-                jobs = ordered_history.Queue(parallel=(control / "history.fast").is_file()).next(
+                fast = (control / "history.fast").is_file()
+                multi = fast and args.limit is None and (control / "history.parallel").is_file()
+                targets = ordered_history.Targets()
+                batches = [ordered_history.Queue(parallel=fast, targets=targets).next(
                     SimpleNamespace(db=db, root=root), datetime.now(CST), set(), report)
-                print(encode(dict(report, next=[r.job.id for r in jobs[:1]],
-                                  batch_size=sum(len(r.dates) for r in jobs))))
+                    for _ in range(history_lanes.LANES if multi else 1)]
+                print(encode(dict(report, next=[q[0].job.id for q in batches if q],
+                                  batch_size=sum(len(r.dates) for q in batches for r in q))))
                 return 0
             queue, stats, extended = combined_plan(db, root, datetime.now(CST))
             print(encode(dict(history_end=ymd(bounds(db)), coverage=stats, extended=extended,
@@ -512,8 +521,16 @@ def main():
             return 75
         ordered = (control / "history.ordered").is_file()
         fast = ordered and (control / "history.fast").is_file()
-        report = dict(started=now(), outcomes=Counter(), state="planning", active=None)
+        report = dict(started=now(), outcomes=Counter(), state="planning", active=None,
+                      fast=fast, mode="ordered" if ordered else "rotation")
         try:
+            if fast and args.limit is None and (control / "history.parallel").is_file():
+                report["parallel"] = history_lanes.LANES
+            HistoryGuard(None, root, control, time.monotonic() + 60, report).check()
+            save_json(control / "history.json", report)
+            local_coverage.preflight(root, control, datetime.now(CST))
+            if report.get("parallel"):
+                return history_lanes.run_parallel(root, control, run, history_pool.WORKERS)
             with closing(Store(root, require_archive=True)) as store, closing(Client(
                 credentials(control.parent / "relay.url"), credentials(control.parent / "relay.token"),
                 control, supplement=True, fast_history=fast,

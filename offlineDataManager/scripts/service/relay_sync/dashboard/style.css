@@ -10,3 +10,14 @@ dialog{width:min(470px,92%);border:0;border-radius:14px;color:var(--ink);padding
 @media(max-width:1120px){.workspace{grid-template-columns:228px minmax(0,1fr)}.summary>section{padding:16px}.frame{width:96%}.facts b{font-size:15px}.tools input{width:160px}td,th{padding:10px 8px}}
 @media(max-width:870px){.frame{width:94%}.crumb,#mode{display:none}.summary,.workspace{grid-template-columns:1fr}.summary .dark{gap:12px}.bar{gap:6px}.navTitle{display:none}aside{padding:7px}nav{display:flex;overflow-x:auto}nav button{white-space:nowrap;width:auto}.heading{margin:16px 0}.heading h1{font-size:21px}.sync{font-size:11px}.tools{width:100%}.tools input{flex:1;min-width:115px}.facts b{font-size:17px}.speeds b{font-size:22px}#resources{gap:6px 15px}}
 @media(max-width:560px){.brand{font-size:14px;gap:6px}.brand svg{width:24px}.bar{height:54px}.sync{gap:4px}#sync{max-width:114px;text-align:right}.heading h1{font-size:19px}#sub{font-size:11px}.heading{gap:4px}#jump{padding:7px;font-size:12px;white-space:nowrap}.speeds button{font-size:11px;padding:0}.speeds b{font-size:20px}.segment button{padding:4px 7px}.facts b{font-size:14px}.facts small{font-size:11px}.filters{padding:12px}.tools input,.tools button,.tools select{font-size:12px;padding:7px}.summary>section{padding:15px}#plot{height:116px}.name{font-size:20px}.percent{font-size:25px}.code{font-size:12px}.tablebox table{white-space:normal;table-layout:fixed}.tablebox td:nth-child(n+4),.tablebox th:nth-child(n+4){display:none}.tablebox td:first-child,.tablebox th:first-child{width:40%;padding-left:11px;min-width:0;word-break:break-word}.tablebox td:nth-child(2),.tablebox th:nth-child(2){width:22%;white-space:nowrap}.mini{min-width:0}.badge{padding:3px 5px}td small{font-size:11px}.tablebox td{padding:9px 5px}.namebtn{font-size:13px}.foot{padding:11px;font-size:11px}#resources{font-size:11px}}
+
+.summary .parallel{gap:9px;justify-content:flex-start}
+.dark .lane{text-align:left;background:transparent;border:0;color:white;padding:4px 0;display:block;width:100%}
+.dark .lane:hover{background:#ffffff0d}
+.lane strong{font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lane b{color:#77e6cd;white-space:nowrap;font-size:16px}
+.lane small{white-space:nowrap}
+.lane .code{font-size:12px}
+.lane .track{height:4px;margin:6px 0 0}
+
+#presence{font-size:12px;color:var(--gray);margin:-6px 0 14px;line-height:1.8}

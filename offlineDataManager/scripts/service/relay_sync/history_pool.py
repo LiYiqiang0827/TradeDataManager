@@ -6,7 +6,7 @@ from contextlib import ExitStack, closing
 from threading import Event
 
 from . import history_batch
-from .auction import save_json
+from .history_lanes import checkpoint
 from .store import fetch_partition, now
 from .transport import RelayError
 
@@ -102,11 +102,11 @@ def run(store, client, guard, jobs, meta, needed, report):
             or any(r.job.name != name or r.dates != (r.job.day,) for r in jobs)):
         raise RelayError("invalid_window")
     stop = Event()
-    width = min(WORKERS, len(jobs))
+    width = min(WORKERS, getattr(report, "capacity", WORKERS), len(jobs))
     report.update(workers=width, batch_start=jobs[-1].job.day, batch_size=len(jobs),
                   at=now(), active=list(jobs[0].job.id), pages=0, inflight=0)
     path = guard.control / "history.json"
-    save_json(path, report)
+    checkpoint(path, report)
     queue = iter(jobs)
     pending = {}
     failure = None
@@ -155,7 +155,7 @@ def run(store, client, guard, jobs, meta, needed, report):
                         stop.set()
                 report.update(inflight=len(pending),
                               active=list(next(iter(pending.values()))[0].job.id) if pending else None)
-                save_json(path, report)
+                checkpoint(path, report)
         finally:
             stop.set()
     report.update(active=None, inflight=0)

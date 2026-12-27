@@ -1209,7 +1209,7 @@ def get_week(
 ) -> pd.DataFrame:
     """周 K；qfq=True 读前复权表，False 读原始不复权表。
 
-    ⚠️ online 模式不支持(tushare.weekly 需高积分,本项目未启用)
+    ⚠️ online 模式不支持(周线由本地日线合成)
        - source='online' → 直接返回空 DataFrame
        - source='database' → 走 db
     """
@@ -1242,7 +1242,7 @@ def get_month(
 ) -> pd.DataFrame:
     """月 K；qfq=True 读前复权表，False 读原始不复权表。
 
-    ⚠️ online 模式不支持(tushare.monthly 需高积分,本项目未启用)
+    ⚠️ online 模式不支持(月线由本地日线合成)
        - source='online' → 直接返回空 DataFrame
        - source='database' → 走 db
     """
@@ -2795,6 +2795,49 @@ def get_theme_analyses(
 def get_theme_taxonomy(level1_name: Optional[str] = None) -> pd.DataFrame:
     """返回一级/二级题材映射；可按一级题材名称筛选。"""
     return _theme_store().query_theme_taxonomy(level1_name=level1_name)
+
+
+def get_fut_period(start_date: str, end_date: str, freq: str = "week",
+                   ts_code: Optional[str] = None, *, as_of=None) -> pd.DataFrame:
+    """按合约从 fut_daily 合成周/月线，按最后交易日筛选，截到 end_date。
+
+    周一或月初开始取数。跳过缺失日线分区的周期，详见 attrs["gaps"]。
+    交易日数只统计该合约实际出现的日期。as_of 是本机入库时间上限。
+    """
+    if freq not in ("week", "month"):
+        raise ValueError("freq must be week or month")
+    lo, hi = (_to_yyyymmdd(d) for d in (start_date, end_date))
+    start, end = (datetime.strptime(d, "%Y%m%d") for d in (lo, hi))
+    if start > end:
+        raise ValueError("start_date cannot be after end_date")
+    period = "W-SUN" if freq == "week" else "M"
+    first = pd.Timestamp(start).to_period(period).start_time
+    daily = get_relay_range("fut_daily", first.strftime("%Y%m%d"), hi, as_of=as_of)
+    # fut_daily is scheduled for every calendar date. Explicit no-event
+    # holidays are distinct from a missing or quarantined weekday partition.
+    covered = set(daily.attrs["available_days"]) | set(daily.attrs["no_event_days"])
+    gaps = sorted(set(pd.bdate_range(first, end).strftime("%Y%m%d")) - covered)
+    excluded = pd.to_datetime(gaps, format="%Y%m%d").to_period(period)
+    bars = daily if ts_code is None else daily.loc[daily.ts_code == ts_code]
+    bars = bars.sort_values(["ts_code", "trade_date"]).copy()
+    bars["period"] = pd.to_datetime(bars.trade_date, format="%Y%m%d").dt.to_period(period)
+    bars = bars.loc[~bars.period.isin(excluded)]
+    if bars.duplicated(["ts_code", "trade_date"]).any():
+        raise ValueError("duplicate futures daily bar")
+    group = bars.groupby(["ts_code", "period"], sort=False)
+    out = group.agg(trade_date=("trade_date", "last"), trading_days=("trade_date", "size"),
+                    open=("open", "first"), high=("high", "max"), low=("low", "min"),
+                    close=("close", "last"), pre_close=("pre_close", "first"),
+                    settle=("settle", "last"), pre_settle=("pre_settle", "first"), oi=("oi", "last"))
+    totals = ["vol", "amount", "oi_chg"]
+    out[totals] = group[totals].sum(min_count=1)
+    out["change1"] = out.close - out.pre_settle
+    out["change2"] = out.settle - out.pre_settle
+    out["freq"] = freq
+    out = out.reset_index().drop(columns="period")
+    out = out.loc[out.trade_date >= lo].sort_values(["trade_date", "ts_code"]).reset_index(drop=True)
+    out.attrs = dict(daily.attrs, source="fut_daily", requested_range=(lo, hi), gaps=gaps)
+    return out
 
 
 def get_relay_inventory(api=None) -> pd.DataFrame:
