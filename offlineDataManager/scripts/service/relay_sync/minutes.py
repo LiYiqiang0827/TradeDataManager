@@ -408,6 +408,43 @@ def migrate(db, root, control, dates):
     return len(existing)
 
 
+def exclude_prelisting_placeholders(root, code, rows, as_of):
+    """Suppress only all-blank pre-listing days with no daily price record."""
+    basic = root.parent / "db_cn_basic.db"
+    if not rows or not basic.is_file():
+        return rows, {}
+    blanks, active = {}, set()
+    for row in rows:
+        day = row[1][:10].replace("-", "")
+        if row[2] is None and all(row[i] is None for i in (3, 4, 5)) and row[6] == row[7] == 0:
+            blanks[day] = blanks.get(day, 0) + 1
+        else:
+            active.add(day)
+    candidates = blanks.keys() - active
+    if not candidates:
+        return rows, {}
+    with read_db(basic) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='tbl_cn_basic'").fetchone():
+            return rows, {}
+        listing = db.execute("SELECT list_date FROM tbl_cn_basic WHERE ts_code=?", (code,)).fetchall()
+        if len(listing) != 1 or not re.fullmatch(r"[0-9]{8}", str(listing[0][0])):
+            return rows, {}
+        listed = str(listing[0][0])
+        try:
+            listing_day = datetime.strptime(listed, "%Y%m%d").date()
+        except ValueError:
+            return rows, {}
+        cutoff = datetime.fromisoformat(as_of) if as_of else datetime.now(CST)
+        if listing_day > cutoff.date():
+            return rows, {}
+        excluded = {d: blanks[d] for d in sorted(candidates) if d < listed and not db.execute(
+            "SELECT 1 FROM tbl_cn_day WHERE ts_code=? AND trade_date=? LIMIT 1", (code, d)
+        ).fetchone()}
+    if not excluded:
+        return rows, {}
+    return [r for r in rows if r[1][:10].replace("-", "") not in excluded], excluded
+
+
 def read_minutes(code, start, end, api=STOCK, *, root=None, control=None, as_of=None):
     """Exact local 1min bars, incl. 09:30. Fail closed on missing media or inconsistent content."""
     import pandas as pd
@@ -468,11 +505,15 @@ def read_minutes(code, start, end, api=STOCK, *, root=None, control=None, as_of=
             "SELECT day,kind FROM gaps WHERE api=? AND code=? AND day BETWEEN ? AND ? ORDER BY day,kind",
             (api, code, start, end),
         ).fetchall()
+    excluded = {}
+    if api == STOCK:
+        result, excluded = exclude_prelisting_placeholders(root, code, result, as_of)
     if not result:
         raise KeyError((api, code, start, end))
     df = pd.DataFrame(result, columns=COLUMNS).sort_values("trade_time").reset_index(drop=True)
     df.attrs.update(source="tushare_relay", checked_at=max(checked), freq="1min", adjusted=False,
                     requested_range=(start, end), published_blocks=blocks, gaps=gaps,
+                    prelisting_placeholders=excluded,
                     after_1500_rows=sum(row[1][11:] > "15:00:00" for row in result))
     return df
 

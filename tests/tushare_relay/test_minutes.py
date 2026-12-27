@@ -75,6 +75,44 @@ def test_mix_and_offline_skip(tmp_path):
         assert [j[1] for j in m.upcoming(db, True, 0)[:5]] == [m.STOCK] * 4 + [m.ETF]
 
 
+def test_prelisting_placeholders_only_excluded_after_raw_verification(tmp_path, monkeypatch):
+    import sqlite3
+    from coreClient.tushare_relay import get_relay_range
+
+    monkeypatch.setattr(m, "GIB", 1)
+    root = tmp_path / "tushare_minutes"
+    code = "301677.SZ"
+    days = ["20260721", "20260724", "20260730"]
+    with closing(sqlite3.connect(tmp_path / "db_cn_basic.db")) as ref, ref:
+        ref.execute("CREATE TABLE tbl_cn_basic(ts_code,list_date)")
+        ref.execute("INSERT INTO tbl_cn_basic VALUES (?,?)", (code, days[-1]))
+        ref.execute("CREATE TABLE tbl_cn_day(ts_code,trade_date,vol)")
+        ref.execute("INSERT INTO tbl_cn_day VALUES (?,?,1)", (code, days[-1]))
+    rows = [[code, m.stamp(day)+" 09:30:00", None, None, None, None, 0, 0] for day in days]
+    rows.append([code, "2026-07-30 09:31:00", 1, 1, 1, 1, 100, 100])
+    with closing(m.catalog(root)) as db:
+        m.plan(db, days, {m.STOCK: {code: (days[-1], "99991231")}})
+        job = (1, m.STOCK, code, days[0], days[-1])
+        m.publish(db, root, tmp_path, job, (m.COLUMNS, rows, False), set(days))
+        result = get_relay_range(m.STOCK, days[0], days[-1], code, root=root)
+        assert len(result) == 2 and result.iloc[0].trade_time == "2026-07-30 09:30:00"
+        assert result.attrs["prelisting_placeholders"] == {"20260721": 1, "20260724": 1}
+        assert ("20260721", "short") in result.attrs["gaps"]
+        assert db.execute("SELECT n FROM published").fetchone()[0] == 4
+        with pytest.raises(KeyError):
+            m.read_minutes(code, days[0], days[1], root=root)
+        with closing(sqlite3.connect(tmp_path / "db_cn_basic.db")) as ref, ref:
+            ref.execute("INSERT INTO tbl_cn_day VALUES (?,?,1)", (code, days[0]))
+        assert len(m.read_minutes(code, days[0], days[-1], root=root)) == 3
+        assert m.exclude_prelisting_placeholders(
+            root, code, rows, "2026-07-25T12:00:00+08:00"
+        ) == (rows, {})
+        with closing(sqlite3.connect(root / "stk_mins-2026.sqlite3")) as dst, dst:
+            dst.execute("UPDATE bars SET vol=1 WHERE trade_time LIKE '2026-07-21%'")
+        with pytest.raises(ValueError, match="corrupt minute"):
+            m.read_minutes(code, days[0], days[-1], root=root)
+
+
 def test_short_and_missing_trade_days(tmp_path, monkeypatch):
     import sqlite3
 

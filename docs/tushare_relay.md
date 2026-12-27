@@ -100,6 +100,10 @@ SELECT api,max(day),count(*),sum(n) FROM published GROUP BY api;
 
 测试使用 `.venv/bin/python -m pytest tests/tushare_relay -q`。在无原始盘点 CSV 的独立仓库里，来源逐项比对会跳过，其余离线测试无需联网或凭证。
 
+### 上市前的分钟占位记录
+
+A 股分钟查询先校验原始窗口摘要，再检查整日 OHLC 都为空且成交量、成交额全为零的日期。仅当本地证券主档确认该日早于上市日期、查询时点已到上市日且当日日线无记录时，接口才从结果中排除该日。排除的日期及行数见返回表的 `attrs['prelisting_placeholders']`，仅请求占位日期时按无数据抛出 `KeyError`。原始数据库、入库行数及 `attrs['gaps']` 中的短日标记均保留。
+
 ## 直连与异常复查
 
 中转客户端通过独立 Session 禁用环境代理。原 Tushare SDK 客户端初始化时把 api.waditu.com 和 api.tushare.pro 追加到本进程的 NO_PROXY，不关闭系统代理，也不改变其他服务的路由。若 VPN 使用全局路由或透明隧道，应用内例外无法保证绕开网络层，应以系统实际出口为准。
