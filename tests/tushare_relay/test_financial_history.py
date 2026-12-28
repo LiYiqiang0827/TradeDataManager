@@ -262,3 +262,58 @@ def test_wide_express_batch_detects_silent_code_cutoff(tmp_path, monkeypatch):
             fh.execute(store, guard, req, CAT["express"], queue, {})
         assert not fh.has_windows(store.db)
         assert queue.split(req) and len(queue.next().spans) == 550
+
+
+@pytest.mark.parametrize("api", ["cashflow", "express"])
+def test_late_announcement_rechecks_full_history_before_clipping(tmp_path, monkeypatch, api):
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api)
+        req = queue.next()
+        fields = list(CAT[api]["columns"])
+
+        def row(code, day):
+            return [dict(ts_code=code, ann_date=day, f_ann_date=day, end_date="20250930",
+                         update_flag="1").get(f, 1) for f in fields]
+
+        guard = Mock(fast_history=True)
+        late = row(A, "20260109")
+        early = row(B, "20251230")
+        valid = [row(A, "20251230"), row(B, "20260104")]
+        guard.fetch.side_effect = [(fields, [late], False), (fields, [early, late] + valid, False)]
+        report = {}
+        assert fh.execute(store, guard, req, CAT[api], queue, report) == "ok"
+        first, second = [call.args[1] for call in guard.fetch.call_args_list]
+        assert first["end_date"] == "20260108"
+        assert second == dict(ts_code=A+","+B, offset=0, limit=5000)
+        assert report["announcement_rechecks"] == 1
+        assert set(store.db.execute("SELECT variant, day FROM heads")) == {(A, "20251230"), (B, "20260104")}
+        assert queue.next() is None
+
+
+@pytest.mark.parametrize("retry,reason", [
+    ([], "incomplete_range"),
+    ([[A, "20261301", "20251231"]], "scope_date"),
+    ([["OTHER", "20260103", "20251231"]], "scope_ts_code"),
+])
+def test_announcement_recheck_is_atomic(tmp_path, monkeypatch, retry, reason):
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, "express")
+        fields = ["ts_code", "ann_date", "end_date"]
+        guard = Mock(fast_history=True)
+        guard.fetch.side_effect = [(fields, [[A, "20260110", "20251231"]], False), (fields, retry, False)]
+        with pytest.raises(h.RelayError, match=reason):
+            fh.execute(store, guard, queue.next(), CAT["express"], queue, {})
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        assert not fh.has_windows(store.db)
+
+
+def test_only_outside_announcements_do_not_publish(tmp_path, monkeypatch):
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, "express", STOCKS[:1])
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = ["ts_code", "ann_date", "end_date"], [[A, "20260110", "20251231"]], False
+        assert fh.execute(store, guard, queue.next(), CAT["express"], queue, {}) == "no_event"
+        assert guard.fetch.call_count == 2
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        assert store.db.execute("SELECT variant,lo,hi FROM financial_windows").fetchall() == [
+            (A, "20251229", "20260108")]

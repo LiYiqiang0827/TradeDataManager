@@ -608,3 +608,64 @@ def test_theme_budget_includes_nontrading_dates(tmp_path, monkeypatch, target):
         req = make_req(store, "kpl_concept", target, date(2026, 6, 23), width=4)
         assert target in req.dates
         assert len(req.dates) == 2
+
+
+@pytest.mark.parametrize("name", ["ggt_top10", "moneyflow_hsgt"])
+def test_connect_ranges_resume_at_unconfirmed_sessions(tmp_path, monkeypatch, name):
+    days = ["20260105", "20260106", "20260107"]
+    monkeypatch.setattr(b, "calendar", lambda *_: (set(days), []))
+    fields = list(CAT[name]["columns"])
+
+    def rows(day):
+        markets = ["2", "4"] if name == "ggt_top10" else [""]
+        count = 10 if name == "ggt_top10" else 1
+        return [[dict(trade_date=day, ts_code=str(i), rank=i, market_type=m).get(f, 1) for f in fields]
+                for m in markets for i in range(1, count + 1)]
+
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, name, days[-1], date(2026, 1, 7))
+        assert req.job.params == dict(start_date=days[0], end_date=days[-1])
+        guard = Mock(fast_history=True)
+        data = rows(days[0]) + rows(days[2])
+        guard.fetch.return_value = fields, [], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            b.publish_pages(store, guard, req, CAT[name])
+        guard.fetch.return_value = fields, data + [rows("20260108")[0]], False
+        with pytest.raises(h.RelayError, match="scope_date"):
+            b.publish_pages(store, guard, req, CAT[name])
+        if name == "ggt_top10":
+            guard.fetch.return_value = fields, data[:-1], False
+            with pytest.raises(h.RelayError, match="incomplete_range"):
+                b.publish_pages(store, guard, req, CAT[name])
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        guard.fetch.side_effect = [(fields, data[:1], True), (fields, data[1:], False)]
+        assert b.publish_pages(store, guard, req, CAT[name]) == "ok"
+        assert guard.fetch.call_args.args[1]["limit"] == 1000
+        assert guard.fetch.call_args.args[1]["offset"] == 1
+        assert set(store.db.execute("SELECT day,n FROM events")) == {
+            (d, len(rows(d))) for d in (days[0], days[-1])}
+        assert make_req(store, name, days[1], date(2026, 1, 7)) is None
+
+
+@pytest.mark.parametrize("variant", ["HK_SZ", "HK_SH", "SZ_HK", "SH_HK"])
+def test_stock_connect_lists_require_same_channel_and_verified_blanks(tmp_path, monkeypatch, variant):
+    days = {"20260105", "20260106", "20260107", "20260108", "20260109"}
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    name = "stock_hsgt"
+    fields = ["ts_code", "trade_date", "type", "type_name"]
+    with closing(Store(tmp_path)) as store:
+        anchor = ["A", "20260112", variant, "channel"]
+        store.save(Job(name, anchor[1], {}, variant), fields, [anchor], 1)
+        first = Job(name, "20260105", {"trade_date": "20260105", "type": variant}, variant)
+        req = b.paged(store, h.Request(first, "", (first.day,), "main"), date(2026, 1, 12), 366, {})
+        assert req.job.params == dict(type=variant, start_date="20260105", end_date="20260109")
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, [["A", d, "OTHER", "channel"] for d in days], False
+        with pytest.raises(h.RelayError, match="scope_type"):
+            b.publish_pages(store, guard, req, CAT[name])
+        empty = [], [], False
+        guard.fetch.side_effect = [empty, (fields, [anchor], True), empty, empty, empty]
+        assert b.publish_pages(store, guard, req, CAT[name]) == "empty"
+        assert all(call.args[1]["type"] == variant for call in guard.fetch.call_args_list)
+        assert store.db.execute("SELECT count(*) FROM heads").fetchone() == (1,)
+        assert store.db.execute("SELECT count(*) FROM events WHERE state='empty'").fetchone() == (5,)

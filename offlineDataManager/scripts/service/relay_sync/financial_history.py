@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
 from . import history_write, supplement
@@ -223,8 +223,22 @@ def chunks(ready, dense):
 
 
 def execute(store, guard, req, meta, plan, report):
-    fields, buckets, pages = supplement.collect(guard, req, meta)
     name = req.job.name
+    try:
+        fields, buckets, pages = supplement.collect(guard, req, meta)
+    except RelayError as exc:
+        if (exc.kind != "scope_date" or name not in {"cashflow", "express"}
+                or req.key != "ann_date" or "start_date" not in req.job.params):
+            raise
+        # A report filed after delisting can leak through date filters.
+        # Discard the entire ranged response. Re-fetch full issuer histories
+        # and apply the original per-issuer announcement windows locally.
+        guard.check()
+        req = replace(req, job=replace(req.job, params={"ts_code": req.job.params["ts_code"]}))
+        fields, buckets, pages = supplement.collect(guard, req, meta)
+        if not buckets:
+            raise RelayError("incomplete_range")
+        report["announcement_rechecks"] = report.get("announcement_rechecks", 0) + 1
     by_code = defaultdict(lambda: defaultdict(list))
     if buckets:
         required = {"trade_date", "ts_code", "qty", "guar_ratio"} if name == "margin_coll" else {"ts_code", "end_date"}
@@ -271,7 +285,9 @@ def execute(store, guard, req, meta, plan, report):
     plan.accepted(unresolved, len(ready), sum(map(len, buckets.values())))
     report["accepted_rows"] = report.get("accepted_rows", 0) + total
     report["financial_windows"] = report.get("financial_windows", 0) + len(ready)
-    return "ok" if buckets else "no_event"
+    # Full-history replies can contain only out-of-window announcements.
+    # A missing issuer in a multi-stock query is still pending a single retry.
+    return "ok" if unresolved or any(item[3] for item in ready) else "no_event"
 
 
 def note_failure(store, req, state, report):

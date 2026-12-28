@@ -544,7 +544,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                         continue
                     if sequence and (paged or req.kind == "history_range") and state in {
                             "invalid", "incomplete_range", "scope_date", "scope_idx_type", "scope_limit_type",
-                            "scope_factor_name",
+                            "scope_factor_name", "scope_type",
                             "duplicate", "duplicate_key",
                             "page_overlap", "fields", "schema", "truncated", "oversize"}:
                         # Retry a smaller contiguous window, ultimately an exact date.
@@ -562,7 +562,8 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                 ceiling = history_batch.LONG_SPAN.get(
                     job.name, history_batch.SMALL_FEEDS.get(job.name, ("", 90))[1])
                 blank_review = paged and state == "empty" and job.name in history_batch.EMPTY_REVIEW
-                exact_blank = state == "no_event" and job.name in {"limit_list_ths", "limit_list", "kpl_concept"}
+                exact_blank = state == "no_event" and (
+                    job.name in history_batch.CONNECT or job.name in {"limit_list_ths", "limit_list", "kpl_concept"})
                 if (sequence and (state == "ok" or blank_review or exact_blank)
                         and job.name in history_batch.PAGED and sequence.width < ceiling):
                     # Retry a larger gap after the problematic dates have

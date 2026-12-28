@@ -516,7 +516,9 @@ def collect(client, req, meta, max_pages=400):
                     except ValueError:
                         raise RelayError("scope_date") from None
                     day = raw
-                elif financial and job.name in {"fina_indicator", "stk_rewards"}:
+                elif financial and (job.name in {"fina_indicator", "stk_rewards"} or (
+                        job.name in {"cashflow", "express"} and req.key == "ann_date"
+                        and set(job.params) == {"ts_code"})):
                     # Full issuer history is partitioned by announcement date
                     # for indicators, or report date for management compensation.
                     if not re.fullmatch(r"[0-9]{8}", raw):

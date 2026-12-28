@@ -81,7 +81,10 @@ MARKET = {"stk_premarket", "stk_nineturn", "bak_daily"}
 # confirm each empty interval before any no_event can be recorded.
 LENDING = {"slb_len": "20250725", "slb_len_mm": "20250725",
            "slb_sec": "20240930", "slb_sec_detail": "20240710"}
+# Mainland sessions without a Stock Connect trade require a separate check.
+CONNECT = {"ggt_top10": 150, "moneyflow_hsgt": 366}
 SESSIONS = {
+    **CONNECT, "stock_hsgt": 9,
     "margin_mkt_d": 366, "margin_secs": 8, "margin": 366,
     "idx_factor_pro": 7, "moneyflow_dc": 8, "index_dailybasic": 240,
     "sw_daily": 60, "sz_daily_info": 366, "moneyflow_cnt_ths": 60,
@@ -94,8 +97,8 @@ SESSIONS = {
     "ts_daily": 4, "ts_index": 4, "limit_list": 60, "factor_value": 2,
 }
 GROUP_FIELD = {"dc_index": "idx_type", "limit_list_ths": "limit_type",
-               "factor_value": "factor_name"}
-EMPTY_REVIEW = {"dc_index": 64, "moneyflow_ths": 16, "limit_list_ths": 64, "limit_list": 60}
+               "factor_value": "factor_name", "stock_hsgt": "type"}
+EMPTY_REVIEW = {"stock_hsgt": 64, "dc_index": 64, "moneyflow_ths": 16, "limit_list_ths": 64, "limit_list": 60}
 LONG_SPAN = {"margin_mkt_d": 4000, "moneyflow_mkt_dc": 3000, "slb_len": 5000}
 DISCLOSURES = {"repurchase": 180, "stk_holdernumber": 75, "stk_managers": 120}
 SMALL_FEEDS = {"daily_info": ("trade_date", 120), "idx_anns": ("ann_date", 180),
@@ -375,6 +378,10 @@ def publish_pages(store, guard, req, meta):
         buckets = {d: buckets[d] for d in req.dates if d in buckets}
         if not buckets:
             raise RelayError("incomplete_range")
+    if job.name in CONNECT:
+        # A mainland open day can be closed to Stock Connect. Only commit
+        # actual dates. A gap stays eligible for the original day request.
+        req = replace(req, dates=tuple(d for d in req.dates if d in buckets))
     strict = (req.kind == "market_pages" or job.name == "daily_info" or
               (job.name in SESSIONS and job.name not in LENDING) or
               (job.name == "slb_sec" and len(req.dates) > 12))
@@ -383,7 +390,7 @@ def publish_pages(store, guard, req, meta):
     if job.name in {"sw_daily", "index_dailybasic", "moneyflow_dc", "idx_factor_pro",
                     "margin_secs", "sz_daily_info", "moneyflow_ind_dc", "moneyflow_cnt_ths",
                     "dc_daily", "moneyflow_ths", "dc_index", "tdx_daily", "ci_daily", "ths_daily",
-                    "moneyflow_ind_ths", "ts_daily", "ts_index"}:
+                    "moneyflow_ind_ths", "ts_daily", "ts_index", "stock_hsgt"}:
         if "ts_code" not in pos:
             raise RelayError("fields")
         counts = list(map(len, buckets.values()))
@@ -403,7 +410,8 @@ def publish_pages(store, guard, req, meta):
         if group and any(row[pos[group]] != job.variant for row in rows):
             raise RelayError("scope_" + group)
         if job.name in SESSIONS or job.name == "vix_index":
-            keys = {"margin": ("exchange_id",), "moneyflow_ind_dc": ("ts_code", "content_type"),
+            keys = {"ggt_top10": KEYS["ggt_top10"], "moneyflow_hsgt": KEYS["moneyflow_hsgt"],
+                    "margin": ("exchange_id",), "moneyflow_ind_dc": ("ts_code", "content_type"),
                     "slb_sec_detail": ("ts_code", "tenor"),
                     "hm_detail": ("ts_code", "hm_name", "hm_orgs"),
                     "stk_shock": ("ts_code", "period", "reason")}.get(job.name)
@@ -417,6 +425,15 @@ def publish_pages(store, guard, req, meta):
             required = 1 if job.name == "stk_shock" else len(keys)
             if len(identities) != len(rows) or any(v in (None, "") for key in identities for v in key[:required]):
                 raise RelayError("duplicate_key")
+            if job.name == "ggt_top10":
+                # The same stock can rank in both markets. A page boundary
+                # may split a ranking, so verify it only after reassembly.
+                markets = {m for m, _ in identities}
+                if (len(markets) > 2 or len(rows) != 10 * len(markets)
+                        or any({str(rank) for m, rank in identities if m == market}
+                               != {str(i) for i in range(1, 11)} for market in markets)
+                        or len({(r[pos["market_type"]], r[pos["ts_code"]]) for r in rows}) != len(rows)):
+                    raise RelayError("incomplete_range")
             if job.name in {"sw_daily", "dc_daily", "tdx_daily", "ts_index"} and len(rows) < MIN_ROWS[job.name]:
                 raise RelayError("incomplete_range")
         if req.kind == "market_pages" or job.name in {"index_global", "daily_info"}:
