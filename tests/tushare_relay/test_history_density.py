@@ -563,3 +563,48 @@ def test_sparse_lending_expansion_does_not_infer_empty_days(tmp_path, monkeypatc
         with pytest.raises(h.RelayError, match="incomplete_range"):
             b.publish_pages(store, guard, req, h.replay.meta(name))
         assert store.db.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("failure", [None, "closed_duplicate", "outside", "missing", "calendar", "changed"])
+def test_theme_history_counts_closed_snapshots_only_for_pagination(tmp_path, monkeypatch, failure):
+    api = "kpl_concept"
+    days = {"20260618", "20260622"}
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, api, "20260622", date(2026, 6, 22))
+        assert req.dates == ("20260622", "20260618")
+        fields = ["trade_date", "ts_code", "name"]
+        first = [["20260622", "A", "甲"], ["20260620", "A", "甲"]]
+        last = [["20260619", "A", "甲"], ["20260618", "A", "甲"]]
+        if failure == "closed_duplicate":
+            last.append(["20260620", "A", "乙"])
+        elif failure == "outside":
+            last.append(["20260617", "A", "甲"])
+        elif failure == "missing":
+            last.pop()
+        elif failure == "calendar":
+            monkeypatch.setattr(b, "calendar", lambda *_: (days, ["20260619"]))
+        elif failure == "changed":
+            monkeypatch.setattr(b, "calendar", lambda *_: (days | {"20260619"}, []))
+        guard = Mock(fast_history=True)
+        guard.fetch.side_effect = [(fields, first, True), (fields, last, False)]
+        if failure:
+            expected = {"closed_duplicate": "duplicate_key", "outside": "scope_date",
+                        "calendar": "calendar_gap"}.get(failure, "incomplete_range")
+            with pytest.raises(h.RelayError, match=expected):
+                b.publish_pages(store, guard, req, CAT[api])
+            assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        else:
+            assert b.publish_pages(store, guard, req, CAT[api]) == "ok"
+            assert guard.fetch.call_args.args[1]["offset"] == 2
+            assert set(store.db.execute("SELECT day,n FROM events")) == {(d, 1) for d in days}
+
+
+@pytest.mark.parametrize("target", ["20260618", "20260623"])
+def test_theme_budget_includes_nontrading_dates(tmp_path, monkeypatch, target):
+    days = {"20260617", "20260618", "20260622", "20260623"}
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, "kpl_concept", target, date(2026, 6, 23), width=4)
+        assert target in req.dates
+        assert len(req.dates) == 2

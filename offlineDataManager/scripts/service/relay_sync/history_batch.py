@@ -227,6 +227,14 @@ def paged(store, req, end, width, bound):
         lo -= 1
     while hi + 1 < len(days) and hi - lo + 1 < cap and days[hi + 1] not in attempted:
         hi += 1
+    if name == "kpl_concept":
+        # Older replies can include a full snapshot on each closed day.
+        # Budget calendar days and keep the original target inside the gap.
+        while lo < hi and (date.fromisoformat(days[hi]) - date.fromisoformat(days[lo])).days >= cap:
+            if hi > i:
+                hi -= 1
+            else:
+                lo += 1
     if lo == hi:
         return None
     dates = tuple(reversed(days[lo:hi + 1]))
@@ -303,9 +311,31 @@ def confirm_blank_market(store, guard, req, meta):
             raise RelayError("incomplete_range")
 
 
+def collect_themes(store, guard, req, meta):
+    """Validate all calendar snapshots, publishing only requested SSE sessions."""
+    start = date.fromisoformat(req.dates[-1])
+    end = date.fromisoformat(req.dates[0])
+    if (req.job.params.get("start_date") != ymd(start) or req.job.params.get("end_date") != ymd(end)
+            or not 0 < (end - start).days < SESSIONS["kpl_concept"]):
+        raise RelayError("scope_date")
+    opened, gaps = calendar(store.root.parent / "db_cn_basic.db", start, end)
+    if gaps:
+        raise RelayError("calendar_gap")
+    if opened != set(req.dates):
+        raise RelayError("incomplete_range")
+    # Some periods have weekend and holiday snapshots, others omit them.
+    # Keep these rows in pagination, date bounds and per-day key validation.
+    days = tuple(ymd(end - timedelta(days=i)) for i in range((end - start).days + 1))
+    fields, buckets, pages = collect(guard, replace(req, dates=days), meta)
+    return fields, {d: rows for d, rows in buckets.items() if d in opened}, pages
+
+
 def publish_pages(store, guard, req, meta):
-    fields, buckets, pages = collect(guard, req, meta)
     job = req.job
+    if job.name == "kpl_concept":
+        fields, buckets, pages = collect_themes(store, guard, req, meta)
+    else:
+        fields, buckets, pages = collect(guard, req, meta)
     if not buckets:
         review = job.name in EMPTY_REVIEW
         if (not review and job.name not in LENDING) or len(req.dates) < 5:
