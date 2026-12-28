@@ -104,6 +104,36 @@ def test_resume_probe_after_rate_limit_and_reject_false_empty(tmp_path):
         assert not result["floor"]
 
 
+def test_boundary_checks_yield_at_rotation_and_resume_without_extending(tmp_path, monkeypatch):
+    name = "limit_step"
+    client = Mock(track_pages=True)
+    client.fetch = market(["20231113"])
+    with closing(Store(tmp_path)) as store:
+        g = h.HistoryGuard(client, store.root, tmp_path, 1010, {})
+        monkeypatch.setattr(h.time, "monotonic", lambda: 1000)
+        def check():
+            assert g.until == 1010
+            if g.report["pages"] == 26:
+                raise RelayError("deferred")
+        monkeypatch.setattr(g, "check", check)
+        with pytest.raises(RelayError, match="deferred"):
+            b.prepare(store, name, replay.meta(name), g, END)
+        saved = b.read_bounds(store.db, name)[name]
+        assert saved["state"] == "probing" and len(saved["checks"]) == 25
+        assert client.track_pages and "boundary_probe" not in g.report
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        first = client.fetch.call_args_list[0].args[1]
+        client.fetch.reset_mock()
+        monkeypatch.setattr(g, "check", lambda: None)
+        result = b.prepare(store, name, replay.meta(name), g, END)
+        assert result["candidate"] == "20231113" and not result["floor"]
+        assert first not in [call.args[1] for call in client.fetch.call_args_list]
+        assert client.track_pages and "boundary_probe" not in g.report
+        g.report["pages"] = 1
+        g.fetch(name, first)
+        assert g.until == 2500
+
+
 def test_late_listed_samples_dont_cut_off_market(tmp_path):
     def two_codes(api, p, **_):
         day = "20160809" if p["ts_code"] == "000001.SZ" else "20170915"

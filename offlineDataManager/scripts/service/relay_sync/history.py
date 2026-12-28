@@ -330,13 +330,16 @@ class HistoryGuard(Guard):
         # previous deadline could discard pages 1-24 before the long-job
         # allowance kicked in. Extend this request once, never revive an
         # expired guard. run() restores the rotation deadline in finally.
-        if self.report.get("pages") == 1:
+        # Each boundary check has its own durable cursor. Let these yield at
+        # rotation so a lone probe cannot keep all other API lanes waiting.
+        extend = not self.report.get("boundary_probe")
+        if extend and self.report.get("pages") == 1:
             self.check()
             self.until = max(self.until, time.monotonic() + 25 * 60)
         result = super().fetch(*args, **kwargs)
         self.next_slot = time.monotonic() + 120 / SUPPLEMENT_RPM
         self.report["pages"] += 1
-        if self.report["pages"] == 25:
+        if extend and self.report["pages"] == 25:
             self.until = max(self.until, time.monotonic() + 90 * 60)
         self.report["at"] = now()
         history_lanes.checkpoint(self.control / "history.json", self.report)

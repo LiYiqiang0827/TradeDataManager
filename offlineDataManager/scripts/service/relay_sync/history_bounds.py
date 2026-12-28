@@ -290,6 +290,7 @@ def prepare(store, name, meta, guard, end, *, pending=True):
         if not held:
             raise RelayError("deferred")
         guard.report.update(pages=0, state="running", active=None, workers=1, inflight=1,
+                            boundary_probe=True,
                             batch_size=0, batch_start=ymd(START))
         deadline = guard.until
         # Boundary probes intentionally request tiny samples, not download pages.
@@ -313,6 +314,7 @@ def prepare(store, name, meta, guard, end, *, pending=True):
             if tracking:
                 client.track_pages = True
             guard.until = deadline
+            guard.report.pop("boundary_probe", None)
             guard.report.update(inflight=0, pages=0)
     _save(db, name, record)
     return read_bounds(db, name)[name]
