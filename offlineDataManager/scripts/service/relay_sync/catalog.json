@@ -5949,7 +5949,9 @@
     "params": {
       "name": "题材名称",
       "ts_code": "题材代码（xxxxxx.KP格式）",
-      "trade_date": "交易日期（YYYYMMDD格式）"
+      "trade_date": "交易日期（YYYYMMDD格式）",
+      "start_date": "中转实测开始交易日（YYYYMMDD格式）",
+      "end_date": "中转实测结束交易日（YYYYMMDD格式）"
     },
     "columns": {
       "trade_date": "交易日期",

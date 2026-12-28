@@ -352,3 +352,88 @@ def test_board_pages_preserve_full_daily_sections(tmp_path, monkeypatch, api, li
         assert b.publish_pages(store, guard, req, CAT[api]) == "ok"
         assert guard.fetch.call_args.args[1]["offset"] == limit
         assert store.db.execute("SELECT count(*),sum(n) FROM published").fetchone() == (4,len(rows))
+
+
+@pytest.mark.parametrize("api,limit,key", [
+    ("kpl_concept", 5000, "ts_code"), ("dc_concept", 1000, "theme_code"),
+])
+def test_theme_requests_respect_relay_ranges_and_identity(tmp_path, monkeypatch, api, limit, key):
+    from offlineDataManager.scripts.service.relay_sync import history_bounds
+    days = ["20260105", "20260106", "20260107"]
+    monkeypatch.setattr(b, "calendar", lambda *_: (set(days), []))
+    guard = Mock(fast_history=True)
+    fields = ["trade_date", key, "name"]
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, api, days[-1], date(2026,1,7))
+        if api == "dc_concept":
+            assert req is None
+            assert history_bounds.strategy(api, CAT[api])[0] == "calendar"
+            req = h.supplement.build_request(api, h.supplement.SPECS[api], (days[-1],))
+        else:
+            assert history_bounds.strategy(api, CAT[api]) == ("range", "trade_date")
+            assert req.job.params == dict(start_date=days[0], end_date=days[-1])
+        good = [[d, "A", "甲"] for d in req.dates]
+        guard.fetch.return_value = fields, good + [[days[-1], "A", "乙"]], False
+        with pytest.raises(h.RelayError, match="duplicate_key"):
+            h.collect(guard, req, CAT[api])
+        assert guard.fetch.call_args.args[1]["limit"] == limit
+        guard.fetch.return_value = fields, good, False
+        if api == "kpl_concept":
+            assert b.publish_pages(store, guard, req, CAT[api]) == "ok"
+            assert store.db.execute("SELECT count(*) FROM heads").fetchone() == (3,)
+        else:
+            assert list(h.collect(guard, req, CAT[api])[1]) == [days[-1]]
+
+
+@pytest.mark.parametrize("variant", [v for v, _ in h.replay.variants("limit_list_ths")])
+def test_limit_list_ranges_validate_each_ranking(tmp_path, monkeypatch, variant):
+    days = set(fh.dates("20260105", "20260110"))
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    name = "limit_list_ths"
+    meta = h.replay.meta(name)
+    job = Job(name,"20260110",dict(limit_type=variant,trade_date="20260110"),variant)
+    guard = Mock(fast_history=True)
+    fields = ["trade_date", "ts_code", "limit_type"]
+    with closing(Store(tmp_path)) as store:
+        req = b.paged(store, h.Request(job,"trade_date",(job.day,),"daily_date"),date(2026,1,10),366,{})
+        assert req.job.params == dict(start_date="20260105", end_date="20260110", limit_type=variant)
+        rows = [[d, "A", variant] for d in req.dates]
+        guard.fetch.return_value = fields, rows[1:], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            b.publish_pages(store,guard,req,meta)
+        guard.fetch.return_value = fields, rows[1:] + [[job.day,"A","异类"]], False
+        with pytest.raises(h.RelayError, match="scope_limit_type"):
+            b.publish_pages(store,guard,req,meta)
+        assert not store.db.execute("SELECT 1 FROM heads").fetchone()
+        guard.fetch.return_value = fields, rows, False
+        assert b.publish_pages(store,guard,req,meta) == "ok"
+        assert store.db.execute("SELECT variant,count(*) FROM heads GROUP BY variant").fetchall() == [(variant,6)]
+
+
+def test_replay_blank_and_missing_ticker_do_not_block_unrelated_groups(tmp_path,monkeypatch):
+    from datetime import datetime
+    name = "limit_list_ths"
+    days = set(fh.dates("20260105","20260110"))
+    for module in (h.replay,b):
+        monkeypatch.setattr(module,"calendar",lambda *_:(days,[]))
+    with closing(Store(tmp_path)) as store:
+        job = Job(name,"20260110",dict(limit_type="涨停池",trade_date="20260110"),"涨停池")
+        req = b.paged(store,h.Request(job,"trade_date",(job.day,),"daily_date"),date(2026,1,10),366,{})
+        store.save(Job(name, "20260112", {}, job.variant), ["ts_code"], [["A"]], 1)
+        guard = Mock(fast_history=True)
+        empty = [],[],False
+        guard.fetch.side_effect = [empty, (["trade_date","limit_type"],[["20260112",job.variant]],True),
+                                   empty, empty, empty]
+        assert b.publish_pages(store,guard,req,h.replay.meta(name)) == "empty"
+        assert all(call.args[1]["limit_type"] == job.variant for call in guard.fetch.call_args_list)
+        failed = h.replay.variants("dc_hot")[0][0]
+        store.record(Job("dc_hot","20260101",{},failed),"missing_code")
+        clock = datetime.now(h.CST)
+        for bound in (None, {"method":"calendar"}):
+            jobs,status = h.replay.candidates(store.db,tmp_path,clock,names={name,"dc_hot"},bound=bound)
+            result = {r.job.name:r.job.variant for r in jobs}
+            assert result[name] != job.variant and status[name]["errors"] == 6
+            assert result["dc_hot"] != failed and status["dc_hot"]["held_variants"] == [failed]
+        store.record(Job("dc_hot","20260101",{},"another"),"permission")
+        jobs,status = h.replay.candidates(store.db,tmp_path,clock,names={"dc_hot"})
+        assert not jobs and status["dc_hot"]["blocked"] == "permission"

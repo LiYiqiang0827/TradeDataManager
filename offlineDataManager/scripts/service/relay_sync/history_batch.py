@@ -90,9 +90,10 @@ SESSIONS = {
     "limit_step": 180, "limit_cpt_list": 145, "stk_shock": 150,
     "dc_daily": 7, "moneyflow_ths": 8,
     "hm_detail": 25, "tdx_daily": 15, "dc_index": 96,
-    "ci_daily": 9, "ths_daily": 4,
+    "ci_daily": 9, "ths_daily": 4, "kpl_concept": 25, "limit_list_ths": 64,
 }
-EMPTY_REVIEW = {"dc_index", "moneyflow_ths"}
+GROUP_FIELD = {"dc_index": "idx_type", "limit_list_ths": "limit_type"}
+EMPTY_REVIEW = {"dc_index", "moneyflow_ths", "limit_list_ths"}
 LONG_SPAN = {"margin_mkt_d": 4000, "moneyflow_mkt_dc": 3000, "slb_len": 5000}
 DISCLOSURES = {"repurchase": 180, "stk_holdernumber": 75, "stk_managers": 120}
 SMALL_FEEDS = {"daily_info": ("trade_date", 120), "idx_anns": ("ann_date", 180),
@@ -131,10 +132,10 @@ def target_days(db, name, day, width, variant=""):
     if not samples:
         return min(cap, 9) if name == "sw_daily" else cap
     limit = page_limits.PAGES.get(name, (page_limits.TESTED_PAGES.get(name, 1000),))[0]
-    if name in {"tdx_daily", "hm_detail"}:
+    if name in {"tdx_daily", "hm_detail", "kpl_concept"}:
         # Unstable sorting across pages can duplicate rows or leak other
         # dates. Target one full page, retaining offset checks on overflow.
-        density = max(samples) if name == "hm_detail" else sum(samples) / len(samples)
+        density = sum(samples) / len(samples) if name == "tdx_daily" else max(samples)
         return min(cap, max(2, int(limit / density)))
     if name in {"dc_daily", "moneyflow_ths", "dc_index", "ci_daily", "ths_daily"} and cap >= 2:
         # Slight changes in market size can push the last few rows onto
@@ -151,8 +152,8 @@ def target_days(db, name, day, width, variant=""):
 def paged(store, req, end, width, bound):
     job = req.job
     name = job.name
-    if name == "dc_index":
-        if not job.variant or job.params.get("idx_type") != job.variant:
+    if name in GROUP_FIELD:
+        if not job.variant or job.params.get(GROUP_FIELD[name]) != job.variant:
             return None
     elif job.variant:
         return None
@@ -218,8 +219,8 @@ def paged(store, req, end, width, bound):
     open_tail = (name in MARKET and hi == len(days) - 1 and last == end and not store.db.execute(
         "SELECT 1 FROM heads WHERE api=? AND day>? LIMIT 1", (name, days[hi])).fetchone())
     params = {"start_date": days[lo]}
-    if name == "dc_index":
-        params["idx_type"] = job.variant
+    if name in GROUP_FIELD:
+        params[GROUP_FIELD[name]] = job.variant
     if not open_tail:
         params["end_date"] = days[hi]
     if name == "index_dailybasic":
@@ -267,15 +268,16 @@ def confirm_blank_market(store, guard, req, meta):
                               (name, variant)).fetchone()[0]
     if not anchor or anchor in req.dates:
         raise RelayError("incomplete_range")
+    field = GROUP_FIELD.get(name)
     def sample(**params):
-        if variant:
-            params["idx_type"] = variant
+        if field:
+            params[field] = variant
         return guard.fetch(name, dict(params, limit=1, offset=0), fields="", rpm=min(10, meta["rpm"]))
     # A valid positive control for this exact feed and variant is required.
     cols, rows, _ = sample(trade_date=anchor)
     if (len(rows) != 1 or len(cols) != len(rows[0]) or "trade_date" not in cols
             or str(rows[0][cols.index("trade_date")]) != anchor
-            or (variant and ("idx_type" not in cols or rows[0][cols.index("idx_type")] != variant))):
+            or (field and (field not in cols or rows[0][cols.index(field)] != variant))):
         raise RelayError("incomplete_range")
     mid = len(req.dates) // 2
     for query in (dict(start_date=req.dates[-1], end_date=req.dates[mid]),
@@ -341,7 +343,12 @@ def publish_pages(store, guard, req, meta):
         counts = list(map(len, buckets.values()))
         if min(counts) < max(counts) * 0.8:
             raise RelayError("incomplete_range")
+    group = GROUP_FIELD.get(job.name)
+    if group and (not job.variant or job.params.get(group) != job.variant or group not in pos):
+        raise RelayError("fields")
     for day, rows in buckets.items():
+        if group and any(row[pos[group]] != job.variant for row in rows):
+            raise RelayError("scope_" + group)
         if job.name in SESSIONS or job.name == "vix_index":
             keys = {"margin": ("exchange_id",), "moneyflow_ind_dc": ("ts_code", "content_type"),
                     "slb_sec_detail": ("ts_code", "tenor"),
@@ -369,10 +376,7 @@ def publish_pages(store, guard, req, meta):
             if len(rows) < 0.8 * max(map(len, buckets.values())):
                 raise RelayError("incomplete_range")
         if job.name not in {"stk_nineturn", "bak_daily"}:
-            params = {req.key: day}
-            if job.name == "dc_index":
-                params["idx_type"] = job.variant
-            exact = replace(job, day=day, params=params)
+            exact = replace(job, day=day, params={req.key: day})
             for row in rows:
                 check(exact, pos, row)
     # Check for pause/rotation between publication chunks of a long event

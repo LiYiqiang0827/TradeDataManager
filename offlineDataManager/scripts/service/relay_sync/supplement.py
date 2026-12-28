@@ -592,6 +592,15 @@ def collect(client, req, meta, max_pages=400):
             raise RelayError("duplicate_key")
     if job.name == "us_etf_daily" and any(len(rows) != 1 for rows in buckets.values()):
         raise RelayError("duplicate")
+    if job.name in {"kpl_concept", "dc_concept"} and buckets and getattr(client, "fast_history", False) is True:
+        key = "theme_code" if job.name == "dc_concept" else "ts_code"
+        if key not in fields or "name" not in fields:
+            raise RelayError("fields")
+        idx = fields.index(key)
+        for rows in buckets.values():
+            codes = {row[idx] for row in rows}
+            if len(codes) != len(rows) or any(not str(code or "").strip() for code in codes):
+                raise RelayError("duplicate_key")
     if job.name == "dc_concept_cons" and buckets:
         # Date and theme are fixed by the validated request. A second row
         # for one security violates the key even if its reason differs.

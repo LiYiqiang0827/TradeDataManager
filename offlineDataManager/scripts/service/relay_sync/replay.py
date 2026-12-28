@@ -294,6 +294,10 @@ def pick(db, root, name, dates, states, cache):
     groups = variants(name)
     if name == "index_member":
         groups = industry_groups(db, root, dates[0], states)
+    if name == "dc_hot":
+        groups = [(label, args) for label, args in groups if label not in cache.get("hot_hold", ())]
+        if not groups:
+            return None
     if name == "news":
         groups = [(v, dict(src=v)) for v in sorted(cache["audit"][name]["groups"])]
     if name in SEEDS and not cache.get("oldest"):
@@ -405,7 +409,16 @@ def candidates(db, root, clock, *, names=None, bound=None):
         old_overlap = name == "index_member" and state == "page_overlap" and any(
             label in {"Y", "N"} and record == (state, at) for (_, label), record in states.items()
         )
-        if at and not old_overlap and state not in {"ok", "no_event", "transient", "deferred"} and (
+        # A verified blank range remains pending review, without freezing
+        # the remaining dates. A missing ticker blocks only its ranking group.
+        isolated = name == "limit_list_ths" and state == "empty"
+        if name == "dc_hot":
+            cache["hot_hold"] = {label for (_, label), (s, stamp) in states.items()
+                                 if label and s == "missing_code" and clock - datetime.fromisoformat(stamp) < DAY}
+            if cache["hot_hold"]:
+                statuses[name]["held_variants"] = sorted(cache["hot_hold"])
+                isolated = state == "missing_code"
+        if at and not old_overlap and not isolated and state not in {"ok", "no_event", "transient", "deferred"} and (
                 clock-datetime.fromisoformat(at) < DAY):
             statuses[name]["blocked"] = state
             continue
