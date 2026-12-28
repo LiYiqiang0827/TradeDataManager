@@ -669,3 +669,45 @@ def test_stock_connect_lists_require_same_channel_and_verified_blanks(tmp_path, 
         assert all(call.args[1]["type"] == variant for call in guard.fetch.call_args_list)
         assert store.db.execute("SELECT count(*) FROM heads").fetchone() == (1,)
         assert store.db.execute("SELECT count(*) FROM events WHERE state='empty'").fetchone() == (5,)
+
+
+def test_northbound_rankings_only_span_audited_review_dates(tmp_path, monkeypatch):
+    name = "hsgt_top10"
+    days = ["20150105", "20150106", "20150107", "20150108"]
+    monkeypatch.setattr(b, "calendar", lambda *_: (set(days), []))
+    monkeypatch.setattr(b.replay, "legacy_audit", lambda: {name: {"review_dates": [*days[:2], days[-1]]}})
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, name, days[0], date(2026, 1, 7))
+        assert req.dates == (days[1], days[0])
+        assert make_req(store, name, days[2], date(2026, 1, 7)) is None
+        fields = ["ts_code", "market_type", "rank", "trade_date"]
+        rows = [[str(i), "1", i, d] for d in req.dates for i in range(1, 11)]
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, rows[:-1], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            b.publish_pages(store, guard, req, h.replay.meta(name))
+        guard.fetch.side_effect = [(fields, rows[:11], True), (fields, rows[11:], False)]
+        assert b.publish_pages(store, guard, req, h.replay.meta(name)) == "ok"
+        assert guard.fetch.call_args.args[1]["limit"] == 300
+        assert guard.fetch.call_args.args[1]["offset"] == 11
+        assert store.db.execute("SELECT sum(n) FROM events").fetchone() == (20,)
+
+
+@pytest.mark.parametrize("name,limit", [("hk_hold", 5000), ("stk_ah_comparison", 2000)])
+def test_connect_holdings_and_prices_require_unique_keys(tmp_path, monkeypatch, name, limit):
+    opened = {"20260109", "20260112"}
+    monkeypatch.setattr(b, "calendar", lambda *_: (opened, []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, name, "20260112", date(2026, 1, 12))
+        assert len(req.dates) == (4 if name == "hk_hold" else 2)
+        fields = ["trade_date", "ts_code", "hk_code", "exchange", "code", "name"]
+        rows = [[d, "A", "B", "SH", "C", "name"] for d in opened]
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, rows + [rows[-1][:-1]+["other"]], False
+        with pytest.raises(h.RelayError, match="duplicate_key"):
+            b.publish_pages(store, guard, req, CAT[name])
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        guard.fetch.return_value = fields, rows, False
+        assert b.publish_pages(store, guard, req, CAT[name]) == "ok"
+        assert guard.fetch.call_args.args[1]["limit"] == limit
+        assert {r[0] for r in store.db.execute("SELECT day FROM events")} == opened

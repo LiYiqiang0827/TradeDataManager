@@ -267,7 +267,10 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
         # A duplicate in one classification need not suppress other classes.
         # Keep the original API-wide backoff for access, schema and source errors.
         last, state = max(by_api[name], default=("", ""))
-        independent = name in VARIANTS and state in {"duplicate", "page_overlap"}
+        # A duplicated holding on one day must not stall every other date.
+        # Keep normal partition backoff and API-wide service gates intact.
+        independent = (name in VARIANTS or (history_only and name in {"hk_hold", "ccass_hold"}))
+        independent = independent and state in {"duplicate", "page_overlap"}
         if last and not independent and state not in ("ok", "no_event", "empty", "transient", *STOP):
             if (clock - datetime.fromisoformat(last)).total_seconds() < 86400:
                 waiting[name] = state
@@ -582,6 +585,15 @@ def collect(client, req, meta, max_pages=400):
                     identities = {(code, pid if pid not in ("", None) else ("unassigned",))
                                   for code, pid in identities}
             if any(None in key or "" in key for key in identities) or len(identities) != len(rows):
+                raise RelayError("duplicate_key")
+    if job.name in {"hk_hold", "stk_ah_comparison"} and buckets and getattr(client, "fast_history", False) is True:
+        keys = ("ts_code", "hk_code") if job.name == "stk_ah_comparison" else ("ts_code", "exchange", "code")
+        if not set(keys).issubset(fields):
+            raise RelayError("fields")
+        indices = [fields.index(k) for k in keys]
+        for rows in buckets.values():
+            identities = {tuple(row[i] for i in indices) for row in rows}
+            if len(identities) != len(rows) or any(v in (None, "") for key in identities for v in key):
                 raise RelayError("duplicate_key")
     if job.name in factors and buckets:
         code = fields.index("ts_code")

@@ -265,3 +265,27 @@ def test_us_factor_review_preserves_prior_values(store, result):
     assert not h.still_needed(store.db, req, clock=clock + timedelta(days=1))
     frame = read(name, day, root=store.root)
     assert frame.cum_adjfactor.to_list() == ([1.0, 1.5] if result == "ok" else [1.0])
+
+
+@pytest.mark.parametrize("name", ["hk_tradecal", "us_tradecal"])
+def test_ordered_calendar_packs_year_and_respects_checkpoint(store, monkeypatch, name):
+    monkeypatch.setattr(h, "bounds", lambda _: date(2016, 12, 31))
+    monkeypatch.setattr(h, "calendar", lambda *_: (set(), []))
+
+    def first(width, fast=True):
+        jobs, _ = h.backlog(store.db, store.root, CLOCK, names={name}, batch_limit=width,
+                            parallel=fast, bound={"method": "range"})
+        return jobs[0]
+
+    assert len(first(366, False).dates) == 31
+    assert len(first(7).dates) == 7
+    req = first(366)
+    assert len(req.dates) == 365
+    assert req.job.params == {"start_date": "20150101", "end_date": "20151231"}
+    store.save(Job(name, "20151001", {}), ["cal_date", "is_open"], [["20151001", 0]], 1)
+    assert first(366).dates[-1] == "20151002"
+    guard = Mock(fast_history=True)
+    guard.fetch.return_value = ["cal_date", "is_open"], [[d, 0] for d in req.dates[1:]], False
+    with pytest.raises(h.RelayError, match="calendar_gap"):
+        h.execute(store, guard, req, h.catalog()[name])
+    assert store.db.execute("SELECT count(*) FROM events").fetchone() == (1,)

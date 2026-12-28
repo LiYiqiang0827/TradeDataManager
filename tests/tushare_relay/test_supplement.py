@@ -631,3 +631,15 @@ def test_factor_pages_request_full_projection_and_diagnose_bad_page(name, tmp_pa
     client.fetch.side_effect = [(fields, [first], True), (fields, [second], False)]
     with pytest.raises(s.RelayError, match="duplicate_key"):
         s.collect(client, req, meta)
+
+
+@pytest.mark.parametrize("api,reason", [("hk_hold", "page_overlap"), ("ccass_hold", "duplicate")])
+def test_holding_failure_keeps_partition_cooldown_without_stopping_history(tmp_path, api, reason):
+    with closing(s.Store(tmp_path)) as store:
+        store.record(s.Job(api, "20260106", {}), reason)
+        specs = {api: s.SPECS[api]}
+        args = store.db, CLOCK, [], CLOCK.date(), specs
+        assert not s.candidates(*args)
+        assert s.candidates(*args, history_only=True)[0].job.day == "20260105"
+        store.record(s.Job(api, "20260105", {}), "permission")
+        assert not s.candidates(*args, history_only=True)

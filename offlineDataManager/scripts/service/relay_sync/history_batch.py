@@ -82,9 +82,12 @@ MARKET = {"stk_premarket", "stk_nineturn", "bak_daily"}
 LENDING = {"slb_len": "20250725", "slb_len_mm": "20250725",
            "slb_sec": "20240930", "slb_sec_detail": "20240710"}
 # Mainland sessions without a Stock Connect trade require a separate check.
-CONNECT = {"ggt_top10": 150, "moneyflow_hsgt": 366}
+CONNECT = {"ggt_top10": 150, "moneyflow_hsgt": 366, "hsgt_top10": 90}
+# Positions are dated by the source, including some weekends. An absent
+# date in a bulk response is not a negative checkpoint.
+POSITIVE_ONLY = set(CONNECT) | {"hk_hold", "stk_ah_comparison"}
 SESSIONS = {
-    **CONNECT, "stock_hsgt": 9,
+    **CONNECT, "stock_hsgt": 9, "stk_ah_comparison": 12,
     "margin_mkt_d": 366, "margin_secs": 8, "margin": 366,
     "idx_factor_pro": 7, "moneyflow_dc": 8, "index_dailybasic": 240,
     "sw_daily": 60, "sz_daily_info": 366, "moneyflow_cnt_ths": 60,
@@ -103,7 +106,7 @@ LONG_SPAN = {"margin_mkt_d": 4000, "moneyflow_mkt_dc": 3000, "slb_len": 5000}
 DISCLOSURES = {"repurchase": 180, "stk_holdernumber": 75, "stk_managers": 120}
 SMALL_FEEDS = {"daily_info": ("trade_date", 120), "idx_anns": ("ann_date", 180),
                "index_global": ("trade_date", 120), "stk_account": ("date", 366),
-               "vix_index": ("trade_date", 365),
+               "vix_index": ("trade_date", 365), "hk_hold": ("trade_date", 4),
                **{n: ("trade_date", cap) for n, cap in SESSIONS.items()},
                **{n: ("ann_date", cap) for n, cap in DISCLOSURES.items()}}
 PAGED = MARKET | VIP_ANNOUNCEMENTS | {"st"} | set(SMALL_FEEDS)
@@ -141,7 +144,7 @@ def target_days(db, name, day, width, variant=""):
         # Expand sparse lending sessions to about one page. Dense periods
         # retain the existing three-page budget and twelve-day ceiling.
         cap = min(cap, max(12, limit // max(samples)))
-    if name in {"tdx_daily", "hm_detail", "kpl_concept"}:
+    if name in {"tdx_daily", "hm_detail", "kpl_concept", "stk_ah_comparison"}:
         # Unstable sorting across pages can duplicate rows or leak other
         # dates. Target one full page, retaining offset checks on overflow.
         density = sum(samples) / len(samples) if name == "tdx_daily" else max(samples)
@@ -199,7 +202,7 @@ def paged(store, req, end, width, bound):
     else:
         days = [d for i in range((last - first).days + 1)
                 if (d := ymd(first + timedelta(days=i))) >= floor]
-    if name == "margin":
+    if name in {"margin", "hsgt_top10"}:
         # The original DB already has most of the history. Never step over
         # a locally present day when expanding a review date into a range.
         repairs = set(replay.gaps_from_audit(replay.legacy_audit()).get(name, ()))
@@ -378,9 +381,8 @@ def publish_pages(store, guard, req, meta):
         buckets = {d: buckets[d] for d in req.dates if d in buckets}
         if not buckets:
             raise RelayError("incomplete_range")
-    if job.name in CONNECT:
-        # A mainland open day can be closed to Stock Connect. Only commit
-        # actual dates. A gap stays eligible for the original day request.
+    if job.name in POSITIVE_ONLY:
+        # A gap stays eligible for the original day request.
         req = replace(req, dates=tuple(d for d in req.dates if d in buckets))
     strict = (req.kind == "market_pages" or job.name == "daily_info" or
               (job.name in SESSIONS and job.name not in LENDING) or
@@ -390,7 +392,7 @@ def publish_pages(store, guard, req, meta):
     if job.name in {"sw_daily", "index_dailybasic", "moneyflow_dc", "idx_factor_pro",
                     "margin_secs", "sz_daily_info", "moneyflow_ind_dc", "moneyflow_cnt_ths",
                     "dc_daily", "moneyflow_ths", "dc_index", "tdx_daily", "ci_daily", "ths_daily",
-                    "moneyflow_ind_ths", "ts_daily", "ts_index", "stock_hsgt"}:
+                    "moneyflow_ind_ths", "ts_daily", "ts_index", "stock_hsgt", "stk_ah_comparison"}:
         if "ts_code" not in pos:
             raise RelayError("fields")
         counts = list(map(len, buckets.values()))
@@ -411,6 +413,7 @@ def publish_pages(store, guard, req, meta):
             raise RelayError("scope_" + group)
         if job.name in SESSIONS or job.name == "vix_index":
             keys = {"ggt_top10": KEYS["ggt_top10"], "moneyflow_hsgt": KEYS["moneyflow_hsgt"],
+                    "hsgt_top10": ("market_type", "rank"), "stk_ah_comparison": ("ts_code", "hk_code"),
                     "margin": ("exchange_id",), "moneyflow_ind_dc": ("ts_code", "content_type"),
                     "slb_sec_detail": ("ts_code", "tenor"),
                     "hm_detail": ("ts_code", "hm_name", "hm_orgs"),
@@ -425,7 +428,7 @@ def publish_pages(store, guard, req, meta):
             required = 1 if job.name == "stk_shock" else len(keys)
             if len(identities) != len(rows) or any(v in (None, "") for key in identities for v in key[:required]):
                 raise RelayError("duplicate_key")
-            if job.name == "ggt_top10":
+            if job.name in {"ggt_top10", "hsgt_top10"}:
                 # The same stock can rank in both markets. A page boundary
                 # may split a ranking, so verify it only after reassembly.
                 markets = {m for m, _ in identities}

@@ -192,6 +192,9 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
     started = db.execute("SELECT value FROM settings WHERE name='history_started'").fetchone()
     served = {n: at for n, at in served.items() if started and at >= started[0]}
     session = {} if session is None else session
+    # Verified HK/US calendars fit a full year. Preserve the smaller request
+    # for normal rotation and halve on rejection in the ordered queue.
+    calendar_width = min(366, batch_limit or 366) if parallel and bound else 31
     for name in order(names, served):
         if name in PERIODS:
             dates = sorted(periods[name], reverse=True)
@@ -208,7 +211,7 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
             elif name in CALENDARS or name in ("new_share", "stock_st"):
                 floor = bound.get("floor", "")
                 dates = oldest_windows([d for d in dates if d >= floor],
-                                       31 if name in CALENDARS else 366)
+                                       calendar_width if name in CALENDARS else 366)
             else:
                 dates = prioritize(dates, bound)
         variants = ("",) if name in PERIODS or name in OVERSEAS_SHARED else tuple(
@@ -266,7 +269,7 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
                 if name in OVERSEAS_SHARED:
                     batch = [day]
                     if name in CALENDARS:
-                        for older in dates[i+1:i+31]:
+                        for older in dates[i+1:i+calendar_width]:
                             if (older >= batch[-1] or older[:4] != day[:4] or (name, older, "") in previous
                                     or (name, older, "") in accepted):
                                 break
@@ -542,6 +545,12 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                         if limit and sum(report["outcomes"].values()) >= limit:
                             return "limited"
                         continue
+                    if (sequence and fast and job.name in CALENDARS and len(req.dates) > 1
+                            and state in {"calendar_gap", "invalid", "scope_date", "truncated", "oversize"}):
+                        sequence.width = max(1, len(req.dates) // 2)
+                        report.update(range_retry=state, active=None)
+                        count += 1
+                        continue
                     if sequence and (paged or req.kind == "history_range") and state in {
                             "invalid", "incomplete_range", "scope_date", "scope_idx_type", "scope_limit_type",
                             "scope_factor_name", "scope_type",
@@ -559,11 +568,13 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                         store.record(job, state, pages=report["pages"])
                 finally:
                     guard.until = deadline
+                if sequence and fast and job.name in CALENDARS and state == "ok":
+                    sequence.width = min(366, 2 * sequence.width)
                 ceiling = history_batch.LONG_SPAN.get(
                     job.name, history_batch.SMALL_FEEDS.get(job.name, ("", 90))[1])
                 blank_review = paged and state == "empty" and job.name in history_batch.EMPTY_REVIEW
                 exact_blank = state == "no_event" and (
-                    job.name in history_batch.CONNECT or job.name in {"limit_list_ths", "limit_list", "kpl_concept"})
+                    job.name in history_batch.POSITIVE_ONLY or job.name in {"limit_list_ths", "limit_list", "kpl_concept"})
                 if (sequence and (state == "ok" or blank_review or exact_blank)
                         and job.name in history_batch.PAGED and sequence.width < ceiling):
                     # Retry a larger gap after the problematic dates have

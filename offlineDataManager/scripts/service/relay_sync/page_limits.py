@@ -150,7 +150,7 @@ PAGES = {
     "slb_sec": (5000, 332),
     "slb_sec_detail": (5000, 333),
     "st": (1000, 423),
-    "stk_ah_comparison": (1000, 399),
+    "stk_ah_comparison": (2000, 399),
     "stk_alert": (1000, 453),
     "stk_funding_kofia": (3000, 510),
     "stk_high_shock": (1000, 452),
@@ -214,7 +214,8 @@ VIP_ANNOUNCEMENTS = frozenset({
 # their actual length and are probed again, even if has_more is false.
 FINANCIAL_TARGET = 5000
 FINANCIAL_VIP = VIP_ANNOUNCEMENTS | {"fina_indicator_vip", "fina_mainbz_vip"}
-TESTED_PAGES = {"ggt_top10": 1000, "moneyflow_hsgt": 1000,
+TESTED_PAGES = {"hk_hold": 5000, "hsgt_top10": 300,
+                "ggt_top10": 1000, "moneyflow_hsgt": 1000,
                 "stk_factor": 6000, "stk_factor_pro": 6000, "repurchase": 5000, "stk_managers": 5000,
                 "kpl_concept": 5000, "dc_concept": 1000, "ths_member": 6000, "limit_list": 3500}
 
