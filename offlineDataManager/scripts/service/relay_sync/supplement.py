@@ -592,6 +592,16 @@ def collect(client, req, meta, max_pages=400):
             raise RelayError("duplicate_key")
     if job.name == "us_etf_daily" and any(len(rows) != 1 for rows in buckets.values()):
         raise RelayError("duplicate")
+    if job.name == "ths_member" and buckets and getattr(client, "fast_history", False) is True:
+        # The same security can be in multiple boards. A changed weight or
+        # name cannot legitimize a second copy of the same membership.
+        if not {"ts_code", "con_code"}.issubset(fields):
+            raise RelayError("fields")
+        board, member = fields.index("ts_code"), fields.index("con_code")
+        for rows in buckets.values():
+            keys = {(row[board], row[member]) for row in rows}
+            if len(keys) != len(rows) or any(not str(v or "").strip() for key in keys for v in key):
+                raise RelayError("duplicate_key")
     if job.name in {"kpl_concept", "dc_concept"} and buckets and getattr(client, "fast_history", False) is True:
         key = "theme_code" if job.name == "dc_concept" else "ts_code"
         if key not in fields or "name" not in fields:

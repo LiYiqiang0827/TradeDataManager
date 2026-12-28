@@ -235,6 +235,7 @@ def test_event_sessions_validate_full_range_before_publish(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("name,count,width", [
     ("tdx_daily", 616, 4), ("hm_detail", 250, 8),
+    ("ts_index", 1356, 4), ("ts_daily", 1356, 4), ("limit_list", 119, 60),
     ("ci_daily", 442, 9), ("ths_daily", 1872, 3),
     ("dc_daily", 1102, 7), ("moneyflow_ths", 5216, 8), ("moneyflow_ths", 4900, 6),
 ])
@@ -437,3 +438,69 @@ def test_replay_blank_and_missing_ticker_do_not_block_unrelated_groups(tmp_path,
         store.record(Job("dc_hot","20260101",{},"another"),"permission")
         jobs,status = h.replay.candidates(store.db,tmp_path,clock,names={"dc_hot"})
         assert not jobs and status["dc_hot"]["blocked"] == "permission"
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "missing", None])
+def test_ths_members_large_pages_check_board_and_constituent_together(fault):
+    api, day = "ths_member", "20261224"
+    req = h.supplement.build_request(api, h.supplement.SPECS[api], (day,))
+    fields = ["trade_date", "ts_code", "con_code", "name"]
+    first = [[day, "B1", str(i), "名"] for i in range(6000)]
+    tail = [[day, "B1" if fault == "duplicate" else "B2", None if fault == "missing" else "0", "新名"]]
+    guard = Mock(fast_history=True)
+    guard.fetch.side_effect = [(fields, first, True), (fields, tail, False)]
+    if fault:
+        with pytest.raises(h.RelayError, match="duplicate_key"):
+            h.collect(guard, req, CAT[api])
+    else:
+        _, parts, pages = h.collect(guard, req, CAT[api])
+        assert len(parts[day]) == 6001 and pages == 2
+    assert [(c.args[1]["limit"], c.args[1]["offset"]) for c in guard.fetch.call_args_list] == [
+        (6000, 0), (6000, 6000)]
+    assert b.page_limits.page_size(Mock(fast_history=False), api, 1000) == 1000
+
+
+@pytest.mark.parametrize("name", ["ts_daily", "ts_index"])
+def test_ts_board_ranges_require_the_daily_contract(tmp_path, monkeypatch, name):
+    days = ["20260105", "20260106", "20260107", "20260108"]
+    monkeypatch.setattr(b, "calendar", lambda *_: (set(days), []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, name, days[-1], date(2026,1,8))
+        assert req.job.params == dict(start_date=days[0], end_date=days[-1])
+        cols = ["ts_code", "trade_date", "name", "count", "open", "high", "low", "close"]
+        rows = [[str(i), d, "板块", 2, 1, 3, 1, 2] for d in days for i in range(1356)]
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = cols, rows[:1356], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            b.publish_pages(store, guard, req, CAT[name])
+        if name == "ts_index":
+            guard.fetch.return_value = cols, [r for r in rows if int(r[0]) < 99], False
+            with pytest.raises(h.RelayError, match="incomplete_range"):
+                b.publish_pages(store, guard, req, CAT[name])
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        guard.fetch.side_effect = [(cols,rows[:3000],True), (cols,rows[3000:],False)]
+        assert b.publish_pages(store,guard,req,CAT[name]) == "ok"
+        assert guard.fetch.call_args.args[1]["offset"] == 3000
+        assert store.db.execute("SELECT count(*),sum(n) FROM published").fetchone() == (4,5424)
+
+
+def test_legacy_limits_are_paged_and_blanks_stay_unpublished(tmp_path, monkeypatch):
+    from offlineDataManager.scripts.service.relay_sync import history_bounds
+    from datetime import datetime
+    name = "limit_list"
+    days = sorted(fh.dates("20260105","20260110"))
+    for module in (b, h.replay):
+        monkeypatch.setattr(module, "calendar", lambda *_: (set(days), []))
+    meta = h.replay.meta(name)
+    assert history_bounds.strategy(name, meta) == ("range", "trade_date")
+    with closing(Store(tmp_path)) as store:
+        store.save(Job(name,"20260112",{}),["ts_code"],[["A"]],1)
+        req = make_req(store,name,days[-1],date(2026,1,10),width=5)
+        guard = Mock(fast_history=True)
+        empty = [], [], False
+        guard.fetch.side_effect = [empty, (["trade_date"], [["20260112"]], True), empty, empty, empty]
+        assert b.publish_pages(store,guard,req,meta) == "empty"
+        assert guard.fetch.call_args_list[0].args[1]["limit"] == 3500
+        assert store.db.execute("SELECT count(*) FROM heads").fetchone() == (1,)
+        jobs, stats = h.replay.candidates(store.db,tmp_path,datetime.now(h.CST),names={name})
+        assert jobs[0].job.day == days[0] and stats[name]["errors"] == 5

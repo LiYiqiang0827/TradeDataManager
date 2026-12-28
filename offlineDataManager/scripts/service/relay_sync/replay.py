@@ -71,11 +71,11 @@ LEGACY = {
     "cctv_news": ("新闻联播", "date", "title content"),
 }
 RULES.update(LEGACY)
-# Additional range parameters verified in the public source contracts.
-# Replay publication keeps using the original exact-day jobs.
+# Additional range parameters from source contracts or verified relay
+# queries. Publications retain their original day keys.
 RANGE_FEEDS = frozenset("""
     suspend_d cyq_perf bak_daily stk_account index_dailybasic margin margin_detail moneyflow
-    slb_len_mm slb_sec slb_sec_detail kpl_list limit_list_d limit_step hsgt_top10 fund_share
+    slb_len_mm slb_sec slb_sec_detail kpl_list limit_list_d limit_list limit_step hsgt_top10 fund_share
     fund_nav
 """.split())
 
@@ -411,7 +411,7 @@ def candidates(db, root, clock, *, names=None, bound=None):
         )
         # A verified blank range remains pending review, without freezing
         # the remaining dates. A missing ticker blocks only its ranking group.
-        isolated = name == "limit_list_ths" and state == "empty"
+        isolated = name in {"limit_list_ths", "limit_list"} and state == "empty"
         if name == "dc_hot":
             cache["hot_hold"] = {label for (_, label), (s, stamp) in states.items()
                                  if label and s == "missing_code" and clock - datetime.fromisoformat(stamp) < DAY}

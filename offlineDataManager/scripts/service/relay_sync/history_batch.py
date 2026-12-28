@@ -91,9 +91,10 @@ SESSIONS = {
     "dc_daily": 7, "moneyflow_ths": 8,
     "hm_detail": 25, "tdx_daily": 15, "dc_index": 96,
     "ci_daily": 9, "ths_daily": 4, "kpl_concept": 25, "limit_list_ths": 64,
+    "ts_daily": 4, "ts_index": 4, "limit_list": 60,
 }
 GROUP_FIELD = {"dc_index": "idx_type", "limit_list_ths": "limit_type"}
-EMPTY_REVIEW = {"dc_index", "moneyflow_ths", "limit_list_ths"}
+EMPTY_REVIEW = {"dc_index": 64, "moneyflow_ths": 16, "limit_list_ths": 64, "limit_list": 60}
 LONG_SPAN = {"margin_mkt_d": 4000, "moneyflow_mkt_dc": 3000, "slb_len": 5000}
 DISCLOSURES = {"repurchase": 180, "stk_holdernumber": 75, "stk_managers": 120}
 SMALL_FEEDS = {"daily_info": ("trade_date", 120), "idx_anns": ("ann_date", 180),
@@ -118,7 +119,7 @@ def target_days(db, name, day, width, variant=""):
             AND state='empty' AND day BETWEEN ? AND ?""",
             (name, variant, ymd(when - timedelta(days=14)), ymd(when + timedelta(days=14)))).fetchone()[0]
         if nearby >= 3:
-            return min(width, 16 if name == "moneyflow_ths" else 64)
+            return min(width, EMPTY_REVIEW[name])
     if name == "moneyflow_dc":
         # The daily market is slightly larger than 6,000. Share a single
         # short tail across the entire batch, even for a large cross-section.
@@ -137,7 +138,8 @@ def target_days(db, name, day, width, variant=""):
         # dates. Target one full page, retaining offset checks on overflow.
         density = sum(samples) / len(samples) if name == "tdx_daily" else max(samples)
         return min(cap, max(2, int(limit / density)))
-    if name in {"dc_daily", "moneyflow_ths", "dc_index", "ci_daily", "ths_daily"} and cap >= 2:
+    if name in {"dc_daily", "moneyflow_ths", "dc_index", "ci_daily", "ths_daily",
+                "ts_daily", "ts_index"} and cap >= 2:
         # Slight changes in market size can push the last few rows onto
         # another page. Choose the most sessions per estimated request.
         pages_per_day = 1.004 * sum(samples) / (len(samples) * limit)
@@ -337,7 +339,7 @@ def publish_pages(store, guard, req, meta):
     if job.name in {"sw_daily", "index_dailybasic", "moneyflow_dc", "idx_factor_pro",
                     "margin_secs", "sz_daily_info", "moneyflow_ind_dc", "moneyflow_cnt_ths",
                     "dc_daily", "moneyflow_ths", "dc_index", "tdx_daily", "ci_daily", "ths_daily",
-                    "moneyflow_ind_ths"}:
+                    "moneyflow_ind_ths", "ts_daily", "ts_index"}:
         if "ts_code" not in pos:
             raise RelayError("fields")
         counts = list(map(len, buckets.values()))
@@ -364,7 +366,7 @@ def publish_pages(store, guard, req, meta):
             required = 1 if job.name == "stk_shock" else len(keys)
             if len(identities) != len(rows) or any(v in (None, "") for key in identities for v in key[:required]):
                 raise RelayError("duplicate_key")
-            if job.name in {"sw_daily", "dc_daily", "tdx_daily"} and len(rows) < MIN_ROWS[job.name]:
+            if job.name in {"sw_daily", "dc_daily", "tdx_daily", "ts_index"} and len(rows) < MIN_ROWS[job.name]:
                 raise RelayError("incomplete_range")
         if req.kind == "market_pages" or job.name in {"index_global", "daily_info"}:
             if "ts_code" not in pos:
