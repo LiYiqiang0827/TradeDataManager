@@ -474,6 +474,10 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
             report["pace"] = budget.get("history_pace", {}).get(name)
             with history_lanes.worker_budget(report, len(queue)):
                 state = history_pool.run(store, client, guard, queue, meta[name], still_needed, report)
+            if not state and sequence and name in history_batch.PAGED and sequence.width == 1:
+                # Exact-day fallback was consumed. Re-evaluate the next gap
+                # in the range planner, even if this day had no source rows.
+                sequence.width = 12
             if state in STOP or (state == "transient" and
                                  (targets is None or report["outcomes"]["transient"] >= 3)):
                 return state

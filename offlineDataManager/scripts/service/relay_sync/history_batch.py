@@ -114,8 +114,12 @@ def target_days(db, name, day, width):
             WHERE h.api=? AND h.variant='' AND h.day {op} ? AND e.n>0
             ORDER BY h.day {direction} LIMIT 6""", (name, day)))
     if not samples:
-        return cap
+        return min(cap, 9) if name == "sw_daily" else cap
     limit = page_limits.PAGES.get(name, (page_limits.TESTED_PAGES.get(name, 1000),))[0]
+    if name == "sw_daily":
+        # Multi-page replies have changed schema across offsets. Aim for a
+        # nearly full 4k page and keep validating any unexpected overflow.
+        return min(cap, max(2, limit * len(samples) // sum(samples)))
     return min(cap, max(2, round(2.90 * limit * len(samples) / sum(samples))))
 
 

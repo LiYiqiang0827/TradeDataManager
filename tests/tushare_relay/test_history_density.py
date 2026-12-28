@@ -31,11 +31,13 @@ def test_multi_year_dates_stop_at_cold_boundary_and_existing_day(tmp_path, monke
 
 def test_density_targets_three_pages_and_keeps_existing_dates(tmp_path, monkeypatch):
     with closing(Store(tmp_path)) as store:
-        name = "sw_daily"
+        name = "moneyflow_cnt_ths"
         for d in ("20251201", "20251202"):
             store.save(Job(name, d, {}), ["ts_code"], [[str(i)] for i in range(440)], 1)
-        assert b.target_days(store.db,name,"20251203",366) == 26
+        assert b.target_days(store.db,name,"20251203",366) == 33
         assert b.target_days(store.db,name,"20251203",10) == 10
+        store.save(Job("sw_daily", "20251202", {}), ["ts_code"], [[str(i)] for i in range(439)], 1)
+        assert b.target_days(store.db, "sw_daily", "20251203", 60) == 9
         assert b.target_days(store.db,"moneyflow_dc","20251203",366) == 8
 
 
@@ -168,3 +170,36 @@ def test_rewards_use_raw_density_and_preserve_individual_rechecks(tmp_path, monk
         assert tail[-1].spans == missing
         assert [s[0] for q in [first, second, third, *tail[:-1]]
                 for s in q.spans] == [s[0] for s in stocks]
+
+
+def test_single_gap_does_not_force_all_following_dates_through_day_pool(tmp_path, monkeypatch):
+    from collections import Counter
+    from datetime import datetime
+    from types import SimpleNamespace
+    name = "moneyflow_cnt_ths"
+    days = ["20260109", "20260107", "20260106"]
+    jobs = [h.Request(Job(name, d, {"trade_date": d}), "", (d,), "main") for d in days]
+    monkeypatch.setattr(h, "backlog", lambda *a, **kw: (jobs, {name: {}}))
+    monkeypatch.setattr(h, "bounds", lambda db: date(2026, 1, 9))
+    monkeypatch.setattr(b, "calendar", lambda *a: (set(days + ["20260108"]), []))
+    with closing(Store(tmp_path)) as store:
+        store.record(Job(name, "20260108", {}), "no_event")
+        queue = h.ordered_history.Queue(parallel=True, targets=iter(()))
+        queue.current, queue.bound = ("A", name), {"floor": "20150101"}
+        def next_request():
+            return queue.next(store, datetime.now(h.CST), set(), {"coverage": {}})
+        assert next_request() == jobs[:1]
+        jobs.pop(0)
+        assert next_request()[0].dates == ("20260107", "20260106")
+        queue.width = 1
+        monkeypatch.setattr(h.ordered_history, "Queue", lambda **kwargs: queue)
+        monkeypatch.setattr(h.HistoryGuard, "check", lambda _: None)
+        monkeypatch.setattr(h, "quota", lambda *a: dict(supplement_remaining=100, gates=[]))
+        monkeypatch.setattr(h, "is_running", lambda *a: False)
+        def observed(*a):
+            a[-1]["outcomes"]["empty"] += 1
+        monkeypatch.setattr(h.history_pool, "run", observed)
+        report = dict(outcomes=Counter())
+        h.run(store, SimpleNamespace(fast_history=True), tmp_path, report,
+              limit=1, ordered=True, targets=iter(()))
+        assert queue.width > 1
