@@ -146,3 +146,25 @@ def test_margin_only_uses_consecutive_legacy_holes(tmp_path, monkeypatch):
         req = make_req(store, "margin", "20260108", date(2026,1,8))
         assert req.dates == ("20260108", "20260107")
         assert make_req(store,"margin","20260106",date(2026,1,8)) is None
+
+
+def test_rewards_use_raw_density_and_preserve_individual_rechecks(tmp_path, monkeypatch):
+    stocks = [(f"{i:06}.SZ", "20250101", "99991231") for i in range(210)]
+    monkeypatch.setattr(h.supplement, "scopes", lambda *a: stocks)
+    with closing(Store(tmp_path)) as store:
+        queue = fh.Plan(store.db, "stk_rewards", date(2026, 1, 8))
+        first = queue.next()
+        assert len(first.spans) == 6
+        missing = first.spans[-1:]
+        queue.accepted(missing, 5, 800)
+        second = queue.next()
+        assert len(second.spans) == 12
+        queue.accepted([], 12, 2400)
+        third = queue.next()
+        assert len(third.spans) == 19
+        queue.accepted([], 19, 9500)
+        assert queue.width == 8
+        tail = list(iter(queue.next, None))
+        assert tail[-1].spans == missing
+        assert [s[0] for q in [first, second, third, *tail[:-1]]
+                for s in q.spans] == [s[0] for s in stocks]

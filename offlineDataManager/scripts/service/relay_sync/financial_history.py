@@ -13,7 +13,7 @@ from .transport import RelayError
 
 # Leave room for amendments. Dense series keep smaller issuer groups.
 WIDTH = dict(income=100, balancesheet=100, cashflow=100, fina_audit=400,
-             forecast=300, express=1100, fina_indicator=60, fina_mainbz=30, stk_rewards=6, margin_coll=32)
+             forecast=300, express=1100, fina_indicator=60, fina_mainbz=30, stk_rewards=96, margin_coll=32)
 CHUNK = 12
 DAY = timedelta(days=1)
 
@@ -115,7 +115,7 @@ class Plan:
         self.name = name
         self.todo = deque()
         self.retry = deque()
-        self.width = WIDTH[name]
+        self.width = 6 if name == "stk_rewards" else WIDTH[name]
         self.good = 0
         self.errors = 0
         self.cooling = 0
@@ -145,7 +145,7 @@ class Plan:
             # packing only. All responses still use the full offset loop.
             weight = (((parse(span[2]) - parse(span[1])).days + 1) * 244 / 365
                       if name == "margin_coll" else 0)
-            if (len(group) == self.width or span[0] in members
+            if (len(group) == WIDTH[name] or span[0] in members
                     or (len(group) >= 2 and estimated + weight > 6000)):
                 self.todo.append(tuple(group))
                 group, members, estimated = [], set(), 0
@@ -186,11 +186,20 @@ class Plan:
         self.good = 0
         return True
 
-    def accepted(self, unresolved):
+    def accepted(self, unresolved, issuers, rows):
         # Sparse event APIs often omit securities without announcements.
         # Recheck those individually after the high-throughput work.
         self.retry.extend((span,) for span in unresolved)
         self.errors = 0
+        if self.name == "stk_rewards":
+            # This relay has returned 4,000 with a 5,000 request. Count even
+            # pre-2015 rows: a rewards request always returns the full history.
+            # Exclude missing issuers and single-name retries from sizing.
+            if issuers >= 2 and rows:
+                estimate = max(1, round(3800 * issuers / rows))
+                self.width = min(WIDTH[self.name], self.width * 2, estimate)
+                self.good = 0
+                return
         self.good += 1
         if self.good >= 3:
             self.width = min(WIDTH[self.name], self.width*2)
@@ -259,7 +268,7 @@ def execute(store, guard, req, meta, plan, report):
                 objects.append(history_write.pack(day, code, fields, rows))
                 total += len(rows)
         history_write.commit(store, guard, req.job, objects, pages, windows=pending_windows)
-    plan.accepted(unresolved)
+    plan.accepted(unresolved, len(ready), sum(map(len, buckets.values())))
     report["accepted_rows"] = report.get("accepted_rows", 0) + total
     report["financial_windows"] = report.get("financial_windows", 0) + len(ready)
     return "ok" if buckets else "no_event"
