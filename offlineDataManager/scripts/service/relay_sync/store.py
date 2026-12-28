@@ -4,7 +4,7 @@ from __future__ import annotations
 import json, hashlib, sqlite3, zlib
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from .transport import RelayError
@@ -557,6 +557,65 @@ def fetch_partition(store, client, job, meta, *, max_pages=400, review_empty=Fal
     return store.save(job, columns, rows, i + 1)
 
 
+def balanced_members(weights, target):
+    """Spread large boards across pages while respecting the 70-code ceiling."""
+    count = max((len(weights) + 69) // 70, (sum(weights.values()) + target - 1) // target)
+    count = min(count, len(weights))
+    groups = [[] for _ in range(count)]
+    loads = [0] * count
+    for code in sorted(weights, key=lambda k: (-weights[k], k)):
+        size = weights[code]
+        slot = min((i for i, load in enumerate(loads)
+                    if len(groups[i]) < 70 and load + size <= target),
+                   key=loads.__getitem__, default=None)
+        if slot is None:
+            # A single very large board still uses the offset loop.
+            groups.append([code])
+            loads.append(size)
+        else:
+            groups[slot].append(code)
+            loads[slot] += size
+    return [sorted(group) for group in groups if group]
+
+
+def member_chunks(store, job, expected, fast):
+    if fast and job.name == "ts_member":
+        # The request accepts 6,000, but the observed response caps at 5,000.
+        return balanced_members(expected, 5000)
+    if fast and job.name == "dc_member":
+        # Use the nearest verified snapshot only to estimate row counts.
+        # Only the target date's board list and member rows can be published.
+        near = []
+        for op, order in (("<", "DESC"), (">", "ASC")):
+            near.extend(d for d, in store.db.execute(
+                f"SELECT day FROM heads WHERE api='dc_member' AND variant='' AND day {op} ? "
+                f"ORDER BY day {order} LIMIT 1", (job.day,)))
+        day = date.fromisoformat(job.day)
+        def distance(value):
+            return abs((date.fromisoformat(value) - day).days)
+
+        anchor = min(near, key=distance, default=None)
+        if anchor and distance(anchor) <= 31:
+            frame = read("dc_member", anchor, root=store.root)
+            sizes = frame.ts_code.value_counts().to_dict()
+            average = max(1, round(len(frame) / max(1, len(sizes))))
+            return balanced_members({k: sizes.get(k, average) for k in expected}, 7600)
+    # Preserve the normal daily planner and the cold-start fallback.
+    chunks = []
+    group = []
+    weight = 0
+    for code in sorted(expected):
+        if group and (len(group) >= 70 or weight + expected[code] > 5800):
+            chunks.append(group)
+            group = []
+            weight = 0
+        group.append(code)
+        weight += expected[code]
+    if group:
+        chunks.append(group)
+    return chunks
+
+
 def members(store, client, job, meta):
     """Use short code lists so large snapshots do not run into the relay's offset ceiling."""
     from collections import Counter
@@ -576,18 +635,7 @@ def members(store, client, job, meta):
         repaired = repair_missing(store, client, job, meta, expected)
         if repaired is not None:
             return repaired
-    chunks = []
-    group = []
-    weight = 0
-    for code in sorted(expected):
-        if group and (len(group) >= 70 or weight + expected[code] > 5800):
-            chunks.append(group)
-            group = []
-            weight = 0
-        group.append(code)
-        weight += expected[code]
-    if group:
-        chunks.append(group)
+    chunks = member_chunks(store, job, expected, getattr(client, "fast_history", False) is True)
     rows = []
     keys = set()
     schema = None

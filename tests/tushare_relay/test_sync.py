@@ -253,3 +253,47 @@ def test_incremental_recheck(store):
     store.record(event, "no_event")
     store.db.execute("update events set checked_at='2026-12-26T09:50:00.000000+08:00'")
     assert list(due(store, [st_job, etf, event], day)) == [etf, event]
+
+
+def test_member_balancing_limits_codes_and_isolates_oversize_boards():
+    weights = {f"B{i:03d}": 50 for i in range(150)}
+    weights.update(large=5100, medium=2400)
+    groups = st.balanced_members(weights, 5000)
+    assert sorted(code for group in groups for code in group) == sorted(weights)
+    assert all(0 < len(group) <= 70 for group in groups)
+    assert all(sum(weights[c] for c in group) <= 5000 or group == ["large"] for group in groups)
+    assert st.balanced_members(dict(reversed(list(weights.items()))), 5000) == groups
+
+
+def test_fast_ts_members_avoid_small_tail_without_changing_daily(store):
+    expected = {"A": 3000, "B": 2700, "C": 2000, "D": 2300}
+    j = Job("ts_member", "20261225", {"trade_date": "20261225"})
+    assert st.member_chunks(store, j, expected, True) == [["A", "C"], ["B", "D"]]
+    assert st.member_chunks(store, j, expected, False) == [["A", "B"], ["C", "D"]]
+    store.save(Job("ts_index", j.day, {}), ["ts_code", "count"], list(map(list, expected.items())), 1)
+    cols = ["ts_code", "con_code", "name", "trade_date"]
+    rows = {c: [[c, str(i), "x", j.day] for i in range(n)] for c, n in expected.items()}
+    client = Fake((cols, rows["A"], True), (cols, rows["C"], False),
+                  (cols, rows["B"] + rows["D"], False))
+    client.fast_history = True
+    assert fetch_partition(store, client, j, META) == "ok"
+    assert [p["offset"] for p in client.calls] == [0, 3000, 0]
+    assert store.published(j)[0] == 10000
+
+
+def test_fast_dc_members_use_nearby_counts_but_only_target_boards(store):
+    j = Job("dc_member", "20261221", {"trade_date": "20261221"})
+    expected = {"A": 1, "B": 1, "new": 1}
+    store.save(Job("dc_daily", j.day, {}), ["ts_code"], [[c] for c in expected], 1)
+    for day in ("20261101", "20261222"):
+        store.save(Job("dc_member", day, {}), ["ts_code", "con_code"],
+                   [[c, str(i)] for c in ("A", "B") for i in range(4000)] + [["retired", "old"]], 1)
+        groups = st.member_chunks(store, j, expected, True)
+        assert len(groups) == (1 if day == "20261101" else 2)
+        assert sorted(c for g in groups for c in g) == sorted(expected)
+    fields = ["ts_code", "con_code", "name", "trade_date"]
+    client = Fake(*[(fields, [[c, str(i), "x", j.day] for c in g if c != "new" for i in range(600)], False)
+                    for g in groups])
+    client.fast_history = True
+    assert fetch_partition(store, client, j, META) == "quarantine_boards"
+    assert not store.published(j)

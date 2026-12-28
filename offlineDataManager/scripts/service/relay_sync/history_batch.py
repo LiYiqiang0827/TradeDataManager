@@ -96,7 +96,7 @@ SESSIONS = {
     "limit_step": 180, "limit_cpt_list": 145, "stk_shock": 150,
     "dc_daily": 7, "moneyflow_ths": 8,
     "hm_detail": 25, "tdx_daily": 15, "dc_index": 96,
-    "ci_daily": 9, "ths_daily": 4, "kpl_concept": 25, "limit_list_ths": 64,
+    "ci_daily": 9, "ths_daily": 8, "kpl_concept": 25, "limit_list_ths": 64,
     "ts_daily": 4, "ts_index": 4, "limit_list": 60, "factor_value": 2,
 }
 GROUP_FIELD = {"dc_index": "idx_type", "limit_list_ths": "limit_type",
@@ -138,8 +138,12 @@ def target_days(db, name, day, width, variant=""):
             WHERE h.api=? AND h.variant=? AND h.day {op} ? AND e.n>0
             ORDER BY h.day {direction} LIMIT 6""", (name, variant, day)))
     if not samples:
-        return min(cap, {"sw_daily": 9, "slb_sec": 12}.get(name, cap))
+        return min(cap, {"sw_daily": 9, "slb_sec": 12, "ths_daily": 4}.get(name, cap))
     limit = page_limits.PAGES.get(name, (page_limits.TESTED_PAGES.get(name, 1000),))[0]
+    if name == "ths_daily":
+        # Early sessions have around 1,050 rows. Eight fit in three
+        # 3,000-row requests. Avoid larger windows for dense recent dates.
+        cap = min(cap, max(4, int(2.95 * limit * len(samples) / sum(samples))))
     if name == "slb_sec":
         # Expand sparse lending sessions to about one page. Dense periods
         # retain the existing three-page budget and twelve-day ceiling.

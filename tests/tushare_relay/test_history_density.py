@@ -236,7 +236,7 @@ def test_event_sessions_validate_full_range_before_publish(tmp_path, monkeypatch
 @pytest.mark.parametrize("name,count,width", [
     ("tdx_daily", 616, 4), ("hm_detail", 250, 8),
     ("ts_index", 1356, 4), ("ts_daily", 1356, 4), ("limit_list", 119, 60),
-    ("ci_daily", 442, 9), ("ths_daily", 1872, 3),
+    ("ci_daily", 442, 9), ("ths_daily", 1872, 3), ("ths_daily", 1053, 8),
     ("dc_daily", 1102, 7), ("moneyflow_ths", 5216, 8), ("moneyflow_ths", 4900, 6),
 ])
 def test_dense_market_range_estimates_pages_per_session(tmp_path, name, count, width):
