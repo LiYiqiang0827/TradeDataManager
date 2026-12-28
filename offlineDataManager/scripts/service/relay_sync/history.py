@@ -544,6 +544,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                         continue
                     if sequence and (paged or req.kind == "history_range") and state in {
                             "invalid", "incomplete_range", "scope_date", "scope_idx_type", "scope_limit_type",
+                            "scope_factor_name",
                             "duplicate", "duplicate_key",
                             "page_overlap", "fields", "schema", "truncated", "oversize"}:
                         # Retry a smaller contiguous window, ultimately an exact date.

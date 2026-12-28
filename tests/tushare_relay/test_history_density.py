@@ -504,3 +504,62 @@ def test_legacy_limits_are_paged_and_blanks_stay_unpublished(tmp_path, monkeypat
         assert store.db.execute("SELECT count(*) FROM heads").fetchone() == (1,)
         jobs, stats = h.replay.candidates(store.db,tmp_path,datetime.now(h.CST),names={name})
         assert jobs[0].job.day == days[0] and stats[name]["errors"] == 5
+
+
+@pytest.mark.parametrize("failure", ["missing", "wrong_factor", "imbalanced", "large", "duplicate", None])
+def test_factor_pair_requires_complete_same_factor_sessions(tmp_path, monkeypatch, failure):
+    name = "factor_value"
+    days = ["20150105", "20150106", "20150107"]
+    monkeypatch.setattr(b, "calendar", lambda *_: (set(days), []))
+    monkeypatch.setattr(b, "scopes", lambda *_: [("de", days[1], "99991231")])
+
+    def pair(day):
+        req = h.supplement.build_request(name, h.supplement.SPECS[name], (day,), "de", {"factor_name": "de"})
+        return b.paged(store, req, date(2026, 1, 12), 366, {})
+
+    with closing(Store(tmp_path)) as store:
+        store.record(Job(name, days[2], {}, "dea"), "no_event")
+        assert pair("20160105") is None
+        assert pair(days[0]) is None
+        req = pair(days[1])
+        assert req.job.params == dict(factor_name="de", start_date=days[1], end_date=days[2])
+        fields = ["ts_code", "trade_date", "factor_name", "factor_value"]
+        size = 2951 if failure == "large" else 4
+        rows = [[str(i), day, "de", i] for day in days[1:] for i in range(size)]
+        if failure == "missing":
+            rows = rows[:size]
+        elif failure == "wrong_factor":
+            rows[-1][2] = "dea"
+        elif failure == "imbalanced":
+            rows.pop()
+        elif failure == "duplicate":
+            rows[-1][0] = "0"
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, rows, False
+        if failure:
+            with pytest.raises(h.RelayError, match="incomplete_range|scope_factor_name|duplicate_key"):
+                b.publish_pages(store, guard, req, CAT[name])
+            assert not store.db.execute("SELECT 1 FROM events WHERE variant='de'").fetchone()
+        else:
+            assert b.publish_pages(store, guard, req, CAT[name]) == "ok"
+            assert list(store.db.execute("SELECT day,variant FROM heads ORDER BY day")) == [
+                (day, "de") for day in days[1:]]
+            assert pair(days[1]) is None
+
+
+def test_sparse_lending_expansion_does_not_infer_empty_days(tmp_path, monkeypatch):
+    name = "slb_sec"
+    days = set(fh.dates("20150106", "20150501"))
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    with closing(Store(tmp_path)) as store:
+        assert b.target_days(store.db, name, "20150106", 366) == 12
+        store.save(Job(name, "20150105", {}), ["ts_code"], [[str(i)] for i in range(65)], 1)
+        req = make_req(store, name, "20150106", date(2026, 1, 12))
+        assert len(req.dates) == 76
+        guard = Mock(fast_history=True)
+        fields = list(h.replay.meta(name)["columns"])
+        guard.fetch.return_value = fields, [
+            [dict(ts_code="A", trade_date=d).get(k, 1) for k in fields] for d in req.dates[1:]], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            b.publish_pages(store, guard, req, h.replay.meta(name))
+        assert store.db.execute("SELECT count(*) FROM events").fetchone()[0] == 1

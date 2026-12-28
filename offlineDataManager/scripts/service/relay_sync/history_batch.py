@@ -10,7 +10,7 @@ from .page_limits import VIP_ANNOUNCEMENTS
 from .plan import calendar, ymd
 
 from .store import KEYS, MIN_ROWS, check, encode, validate_fields
-from .supplement import Request, collect, publish
+from .supplement import Request, collect, publish, scopes
 from .transport import RelayError
 
 # (returned date, single-date parameter, range suffix, maximum target count)
@@ -86,14 +86,15 @@ SESSIONS = {
     "idx_factor_pro": 7, "moneyflow_dc": 8, "index_dailybasic": 240,
     "sw_daily": 60, "sz_daily_info": 366, "moneyflow_cnt_ths": 60,
     "moneyflow_ind_dc": 18, "moneyflow_ind_ths": 270, "moneyflow_mkt_dc": 366,
-    "slb_len": 366, "slb_len_mm": 100, "slb_sec": 12, "slb_sec_detail": 10,
+    "slb_len": 366, "slb_len_mm": 100, "slb_sec": 77, "slb_sec_detail": 10,
     "limit_step": 180, "limit_cpt_list": 145, "stk_shock": 150,
     "dc_daily": 7, "moneyflow_ths": 8,
     "hm_detail": 25, "tdx_daily": 15, "dc_index": 96,
     "ci_daily": 9, "ths_daily": 4, "kpl_concept": 25, "limit_list_ths": 64,
-    "ts_daily": 4, "ts_index": 4, "limit_list": 60,
+    "ts_daily": 4, "ts_index": 4, "limit_list": 60, "factor_value": 2,
 }
-GROUP_FIELD = {"dc_index": "idx_type", "limit_list_ths": "limit_type"}
+GROUP_FIELD = {"dc_index": "idx_type", "limit_list_ths": "limit_type",
+               "factor_value": "factor_name"}
 EMPTY_REVIEW = {"dc_index": 64, "moneyflow_ths": 16, "limit_list_ths": 64, "limit_list": 60}
 LONG_SPAN = {"margin_mkt_d": 4000, "moneyflow_mkt_dc": 3000, "slb_len": 5000}
 DISCLOSURES = {"repurchase": 180, "stk_holdernumber": 75, "stk_managers": 120}
@@ -109,7 +110,7 @@ PAGE_KINDS = {"market_pages", "event_pages", "st_pages"}
 def target_days(db, name, day, width, variant=""):
     """Budget three pages from nearby completed sessions, exempt empty days."""
     cap = min(width, SMALL_FEEDS[name][1] if name in SMALL_FEEDS else 12 if name in MARKET else 90)
-    if name not in SESSIONS and name not in DISCLOSURES:
+    if name == "factor_value" or (name not in SESSIONS and name not in DISCLOSURES):
         return cap
     if name in EMPTY_REVIEW:
         # Probe a larger gap only close to a confirmed run of blank days.
@@ -131,8 +132,12 @@ def target_days(db, name, day, width, variant=""):
             WHERE h.api=? AND h.variant=? AND h.day {op} ? AND e.n>0
             ORDER BY h.day {direction} LIMIT 6""", (name, variant, day)))
     if not samples:
-        return min(cap, 9) if name == "sw_daily" else cap
+        return min(cap, {"sw_daily": 9, "slb_sec": 12}.get(name, cap))
     limit = page_limits.PAGES.get(name, (page_limits.TESTED_PAGES.get(name, 1000),))[0]
+    if name == "slb_sec":
+        # Expand sparse lending sessions to about one page. Dense periods
+        # retain the existing three-page budget and twelve-day ceiling.
+        cap = min(cap, max(12, limit // max(samples)))
     if name in {"tdx_daily", "hm_detail", "kpl_concept"}:
         # Unstable sorting across pages can duplicate rows or leak other
         # dates. Target one full page, retaining offset checks on overflow.
@@ -164,6 +169,8 @@ def paged(store, req, end, width, bound):
             or bound.get("state") == "awaiting_publication"):
         return None
     year = int(job.day[:4])
+    if name == "factor_value" and (year != 2015 or "ts_code" in job.params):
+        return None
     first = START if name == "st" else date(year, 1, 1)
     last = end if name == "st" else min(date(year, 12, 31), end)
     if name in LONG_SPAN:
@@ -180,6 +187,12 @@ def paged(store, req, end, width, bound):
         if gaps:
             raise RelayError("calendar_gap")
         days = sorted(d for d in opened if d >= floor)
+        if name == "factor_value":
+            span = next(((a, z) for code, a, z in scopes(name, store.db, {}, ymd(end))
+                         if code == job.variant), None)
+            if not span:
+                return None
+            days = [d for d in days if span[0] <= d <= span[1]]
     else:
         days = [d for i in range((last - first).days + 1)
                 if (d := ymd(first + timedelta(days=i))) >= floor]
@@ -333,7 +346,8 @@ def publish_pages(store, guard, req, meta):
         if not buckets:
             raise RelayError("incomplete_range")
     strict = (req.kind == "market_pages" or job.name == "daily_info" or
-              job.name in SESSIONS and job.name not in LENDING)
+              (job.name in SESSIONS and job.name not in LENDING) or
+              (job.name == "slb_sec" and len(req.dates) > 12))
     if strict and set(buckets) != set(req.dates):
         raise RelayError("incomplete_range")
     if job.name in {"sw_daily", "index_dailybasic", "moneyflow_dc", "idx_factor_pro",
@@ -344,6 +358,13 @@ def publish_pages(store, guard, req, meta):
             raise RelayError("fields")
         counts = list(map(len, buckets.values()))
         if min(counts) < max(counts) * 0.8:
+            raise RelayError("incomplete_range")
+    if job.name == "factor_value":
+        # The relay silently clipped longer ranges below 6,000 rows even
+        # with has_more=false. Only accept balanced, single-page pairs.
+        counts = list(map(len, buckets.values()))
+        if ("factor_value" not in pos or "ts_code" not in pos or len(counts) != 2
+                or pages != 1 or sum(counts) >= 5900 or min(counts) < 0.95 * max(counts)):
             raise RelayError("incomplete_range")
     group = GROUP_FIELD.get(job.name)
     if group and (not job.variant or job.params.get(group) != job.variant or group not in pos):
