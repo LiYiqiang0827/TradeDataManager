@@ -232,11 +232,7 @@ class EventIndex:
     def apply_statements(self, db, rows, cutoff):
         """Count a company only after its full listed interval has been checked."""
         end = h.ymd(cutoff)
-        stocks = supplement.scopes("income", db, {}, end)
-        if not stocks:
-            return
-        goal = {code: _span_bits(max(lo, h.ymd(START)), min(hi, end))
-                for code, lo, hi in stocks if max(lo, h.ymd(START)) <= min(hi, end)}
+        sources, goals = {}, {}
         spans = self.statements.copy()
         if h.financial_history.has_windows(db):
             for name, code, lo, hi, stamp in db.execute(
@@ -247,6 +243,16 @@ class EventIndex:
                     rows[name]["last"] = max(rows[name]["last"], stamp)
         for name in h.financial_history.WIDTH:
             if name not in rows:
+                continue
+            # The adjustment-event denominator is the corresponding published
+            # security master, never the mainland statement universe.
+            source = supplement.SOURCES[name][0]
+            if source not in goals:
+                stocks = supplement.scopes(name, db, sources, end)
+                goals[source] = {code: _span_bits(max(lo, h.ymd(START)), min(hi, end))
+                                 for code, lo, hi in stocks if max(lo, h.ymd(START)) <= min(hi, end)}
+            goal = goals[source]
+            if not goal:
                 continue
             completed = [(name, code) for code, mask in goal.items()
                          if spans.get((name, code), 0) & mask == mask]

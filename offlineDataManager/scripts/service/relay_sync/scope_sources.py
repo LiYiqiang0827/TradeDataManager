@@ -17,6 +17,8 @@ ADJUSTED_OVERSEAS = {
     for series in ("adjfactor", "daily_adj")
     for direction in ("forward", "backward")
 }
+# These are sparse ex-date events, unlike the adjusted daily price series.
+ADJUSTMENT_EVENTS = frozenset(n for n in ADJUSTED_OVERSEAS if "_adjfactor_" in n)
 # Official index list https://tushare.pro/document/2?doc_id=468
 NANHUA = """NHAI.NH NHCI.NH NHECI.NH NHFI.NH NHII.NH NHMI.NH NHNFI.NH NHPMI.NH A.NH AG.NH
 AL.NH AP.NH AU.NH BB.NH BU.NH C.NH CF.NH CS.NH CU.NH CY.NH

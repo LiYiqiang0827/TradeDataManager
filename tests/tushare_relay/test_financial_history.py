@@ -317,3 +317,83 @@ def test_only_outside_announcements_do_not_publish(tmp_path, monkeypatch):
         assert not store.db.execute("SELECT 1 FROM events").fetchone()
         assert store.db.execute("SELECT variant,lo,hi FROM financial_windows").fetchall() == [
             (A, "20251229", "20260108")]
+
+
+@pytest.mark.parametrize("api", sorted(fh.ADJUSTMENT_EVENTS))
+def test_overseas_ex_dates_use_single_code_windows_and_resume(tmp_path, monkeypatch, api):
+    code = "00002.HK" if api.startswith("hk_") else "ABEV"
+    stocks = [(code, "20140101", "99991231"), ("OTHER", "20251201", "99991231")]
+    with closing(Store(tmp_path)) as store:
+        store.record(Job(api, "20150101", {}, code), "no_event")
+        queue = plan(store, monkeypatch, api, stocks)
+        req = queue.next()
+        assert req.job.params == dict(ts_code=code, start_date="20150102", end_date="20260108")
+        guard = Mock(fast_history=True)
+        fields = ["ts_code", "trade_date", "adj_factorA", "adj_factorB"]
+        guard.fetch.side_effect = [(fields, [[code, "20251201", 1, 2]], True),
+                                   (fields, [[code, "20260106", 3, 4]], False)]
+        assert fh.execute(store, guard, req, CAT[api], queue, {}) == "ok"
+        assert [a.args[1]["offset"] for a in guard.fetch.call_args_list] == [0, 1]
+        assert guard.fetch.call_args.args[1]["limit"] == 5000
+        assert store.db.execute("SELECT count(*) FROM events").fetchone()[0] == 3
+        assert store.db.execute("SELECT count(*) FROM financial_windows").fetchone()[0] == 1
+        frame = read_range(api, "20251201", "20260108", code, root=store.root)
+        assert frame.trade_date.tolist() == ["20251201", "20260106"]
+        assert len(frame.attrs["no_event_days"]) == 37
+        assert fh.pending(store.db, api, END) == [("OTHER", "20251201", "20260108")]
+
+
+def test_blank_adjustment_span_requires_annual_checks(tmp_path, monkeypatch):
+    api = "hk_adjfactor_backward"
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, [("00002.HK", "20241112", "20260105")])
+        req = queue.next()
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = [], [], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            fh.execute(store, guard, req, CAT[api], queue, {})
+        assert not fh.has_windows(store.db)
+        assert queue.split(req)
+        first = queue.next()
+        assert first.spans == (("00002.HK", "20241112", "20241231"),)
+        assert fh.execute(store, guard, first, CAT[api], queue, {}) == "no_event"
+        assert queue.next().spans == (("00002.HK", "20250101", "20251231"),)
+        assert queue.next().spans == (("00002.HK", "20260101", "20260105"),)
+        assert fh.pending(store.db, api, END) == [("00002.HK", "20250101", "20260105")]
+        assert not store.db.execute("SELECT 1 FROM heads").fetchone()
+
+
+@pytest.mark.parametrize("failure", ["duplicate_key", "scope_ts_code", "fields", "scope_date"])
+def test_adjustment_windows_reject_bad_rows(tmp_path, monkeypatch, failure):
+    api = "us_adjfactor_forward"
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, [("ABEV", "20250101", "99991231")])
+        fields = ["ts_code", "trade_date", "adj_factorA", "adj_factorB"]
+        rows = [["ABEV", "20251202", 1, 2]]
+        if failure == "duplicate_key":
+            rows.append(["ABEV", "20251202", 2, 1])
+        elif failure == "scope_ts_code":
+            rows[0][0] = "OTHER"
+        elif failure == "scope_date":
+            rows[0][1] = "20240101"
+        else:
+            fields.pop()
+            rows[0].pop()
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, rows, False
+        with pytest.raises(h.RelayError, match=failure):
+            fh.execute(store, guard, queue.next(), CAT[api], queue, {})
+        assert not fh.has_windows(store.db)
+        assert not store.db.execute("SELECT 1 FROM heads").fetchone()
+
+
+def test_incremental_adjustments_do_not_cross_history_window(tmp_path, monkeypatch):
+    api = "us_adjfactor_forward"
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, [("ABEV", "20260101", "99991231")])
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = [], [], False
+        assert fh.execute(store, guard, queue.next(), CAT[api], queue, {}) == "no_event"
+        clock = h.datetime(2026, 1, 10, 22, tzinfo=h.CST)
+        jobs = h.supplement.candidates(store.db, clock, [], clock.date(), {api: h.supplement.SPECS[api]})
+        assert jobs[0].dates == ("20260110", "20260109")

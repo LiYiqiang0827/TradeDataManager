@@ -8,12 +8,16 @@ from datetime import date, datetime, timedelta
 from . import history_write, supplement
 from .auction import START
 from .plan import ymd
+from .scope_sources import ADJUSTMENT_EVENTS
 from .store import CST, Job, now
 from .transport import RelayError
 
 # Leave room for amendments. Dense series keep smaller issuer groups.
 WIDTH = dict(income=100, balancesheet=100, cashflow=100, fina_audit=400,
              forecast=300, express=1100, fina_indicator=60, fina_mainbz=30, stk_rewards=96, margin_coll=32)
+# The relay rejects comma-separated symbols for HK/US adjustment events.
+# Fetch one security's complete contiguous gap, up to the listed interval.
+WIDTH.update(dict.fromkeys(ADJUSTMENT_EVENTS, 1))
 CHUNK = 12
 DAY = timedelta(days=1)
 
@@ -178,6 +182,15 @@ class Plan:
         return request(self.name, spans)
 
     def split(self, req):
+        if self.name in ADJUSTMENT_EVENTS:
+            (code, lo, hi), = req.spans
+            if lo[:4] == hi[:4]:
+                return False
+            # A blank or rejected long request cannot certify a decade.
+            # Each bounded calendar year gets a separate checkpoint.
+            for year in range(int(hi[:4]), int(lo[:4]) - 1, -1):
+                self.todo.appendleft(((code, max(lo, f"{year}0101"), min(hi, f"{year}1231")),))
+            return True
         if len(req.spans) < 2:
             return False
         mid = len(req.spans)//2
@@ -239,9 +252,17 @@ def execute(store, guard, req, meta, plan, report):
         if not buckets:
             raise RelayError("incomplete_range")
         report["announcement_rechecks"] = report.get("announcement_rechecks", 0) + 1
+    adjustment = name in ADJUSTMENT_EVENTS
+    if adjustment and not buckets and req.dates[-1][:4] != req.dates[0][:4]:
+        raise RelayError("incomplete_range")
     by_code = defaultdict(lambda: defaultdict(list))
     if buckets:
-        required = {"trade_date", "ts_code", "qty", "guar_ratio"} if name == "margin_coll" else {"ts_code", "end_date"}
+        if adjustment:
+            required = {"trade_date", "ts_code", "adj_factorA", "adj_factorB"}
+        elif name == "margin_coll":
+            required = {"trade_date", "ts_code", "qty", "guar_ratio"}
+        else:
+            required = {"ts_code", "end_date"}
         if not required.issubset(fields):
             raise RelayError("fields")
         pos = fields.index("ts_code")
@@ -252,7 +273,7 @@ def execute(store, guard, req, meta, plan, report):
                 raise RelayError("scope_date") from None
             for row in rows:
                 items = by_code[row[pos]][day]
-                if name == "margin_coll" and items:
+                if (adjustment or name == "margin_coll") and items:
                     raise RelayError("duplicate_key")
                 items.append(row)
     if len(req.spans) > 500 and by_code and all(

@@ -19,7 +19,7 @@ from . import archive, page_limits
 from .auction import BASE, START, Guard, credentials, save_json, sessions
 from .plan import catalog, default_names, ymd
 from .remaining_specs import SPECS, VARIANTS
-from .scope_sources import FINANCIAL, OVERSEAS, SOURCES, live_slot, scopes
+from .scope_sources import ADJUSTMENT_EVENTS, FINANCIAL, OVERSEAS, SOURCES, live_slot, scopes
 from .history_lock import OVERSEAS_SHARED, history_slot
 from .store import CST, Job, Store, encode, now, read
 from .transport import LOCAL_BARS, Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
@@ -224,7 +224,7 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
         return eligible(previous, day, spec.kind, clock)
 
     spans = defaultdict(list)
-    if (set(specs) & (FINANCIAL | {"stk_rewards", "margin_coll"}) and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+    if (set(specs) & (FINANCIAL | ADJUSTMENT_EVENTS | {"stk_rewards", "margin_coll"}) and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                              "AND name='financial_windows'").fetchone()):
         for name, code, lo, hi, checked in db.execute(
                 "SELECT api,variant,lo,hi,checked_at FROM financial_windows"):
@@ -360,9 +360,20 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
                     recent_count=recent_span,
                 )
                 if older:
-                    chosen = older
+                    old_code, old_batch, _ = older
+                    if name not in ADJUSTMENT_EVENTS or not any(
+                            lo <= old_batch[0] <= hi for lo, hi, _ in spans.get((name, old_code), ())):
+                        chosen = older
             if chosen:
                 variant, batch, _ = chosen
+                if name in ADJUSTMENT_EVENTS:
+                    # Keep an eligible recent revision, but never expand a
+                    # routine update into a previously verified ex-date range.
+                    windows = spans.get((name, variant), ())
+                    for i, day in enumerate(batch):
+                        if any(lo <= day <= hi for lo, hi, _ in windows):
+                            batch = batch[:max(i, 1)]
+                            break
                 if history_only and bound:
                     batch = tuple(sorted(batch, reverse=True))
                 req = build_request(name, spec, batch, variant, {SOURCES[name][1]: variant})

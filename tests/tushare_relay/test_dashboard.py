@@ -381,3 +381,18 @@ def test_dashboard_head_index_uses_committed_versions_and_expires_speed(tmp_path
         store.db.execute("DELETE FROM heads WHERE day='20260105'")
         row, speed = compare(clock)
         assert row["rows"] == row["checked"] == 1 and speed == [2, 2, 0]
+
+
+def test_adjustment_coverage_uses_corresponding_market_master(tmp_path, monkeypatch):
+    masters = {"local_stock": ["A", "B"], "hk_basic": ["00002.HK"], "us_basic": ["X", "Y", "Z"]}
+    monkeypatch.setattr(d.supplement, "scopes", lambda api, *_: [
+        (c, "20260101", "99991231") for c in masters[d.supplement.SOURCES[api][0]]])
+    with closing(Store(tmp_path)) as store:
+        store.db.execute("CREATE TABLE financial_windows(api,variant,lo,hi,checked_at,pages)")
+        store.db.execute("INSERT INTO financial_windows VALUES ('hk_adjfactor_forward','00002.HK',"
+                         "'20260101','20260105','2026-01-06',1)")
+        rows = {name: {"last": ""} for name in ("income", "hk_adjfactor_forward", "us_adjfactor_backward")}
+        d.EventIndex().apply_statements(store.db, rows, datetime(2026, 1, 5).date())
+        assert [row["goal"] for row in rows.values()] == [2, 1, 3]
+        assert rows["hk_adjfactor_forward"]["checked"] == 1
+        assert rows["hk_adjfactor_forward"]["hits"] == 0
