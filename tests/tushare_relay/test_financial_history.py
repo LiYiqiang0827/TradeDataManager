@@ -387,13 +387,63 @@ def test_adjustment_windows_reject_bad_rows(tmp_path, monkeypatch, failure):
         assert not store.db.execute("SELECT 1 FROM heads").fetchone()
 
 
-def test_incremental_adjustments_do_not_cross_history_window(tmp_path, monkeypatch):
-    api = "us_adjfactor_forward"
+@pytest.mark.parametrize("api", ["us_adjfactor_forward", "hk_income", "us_fina_indicator"])
+def test_incremental_overseas_requests_do_not_cross_history_window(tmp_path, monkeypatch, api):
     with closing(Store(tmp_path)) as store:
-        queue = plan(store, monkeypatch, api, [("ABEV", "20260101", "99991231")])
+        code = "00005.HK" if api.startswith("hk_") else "ABEV"
+        queue = plan(store, monkeypatch, api, [(code, "20260101", "99991231")])
         guard = Mock(fast_history=True)
         guard.fetch.return_value = [], [], False
         assert fh.execute(store, guard, queue.next(), CAT[api], queue, {}) == "no_event"
         clock = h.datetime(2026, 1, 10, 22, tzinfo=h.CST)
         jobs = h.supplement.candidates(store.db, clock, [], clock.date(), {api: h.supplement.SPECS[api]})
         assert jobs[0].dates == ("20260110", "20260109")
+
+
+@pytest.mark.parametrize("api", sorted(fh.OVERSEAS))
+def test_overseas_reports_batch_by_period_keep_line_items_and_retry_absent_code(tmp_path, monkeypatch, api):
+    codes = ["00005.HK", "00018.HK", "00002.HK"] if api.startswith("hk_") else ["ABEV", "AAPL", "MSFT"]
+    stocks = [(code, "20250101", "99991231") for code in codes]
+    fields = ["ts_code", "end_date", "ind_name", "ind_value"]
+    a, b, absent = codes
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, stocks)
+        req = queue.next()
+        assert req.key == "end_date"
+        assert req.job.params == dict(ts_code=",".join(sorted(codes)), start_date="20250101", end_date="20260108")
+        guard = Mock(fast_history=True)
+        guard.fetch.side_effect = [(fields, [[a, "20250630", "x", 1], [a, "20250630", "y", 2]], True),
+                                   (fields, [[b, "20251231", "x", 3]], False)]
+        assert fh.execute(store, guard, req, CAT[api], queue, {}) == "ok"
+        limit = 5000 if api.endswith("_fina_indicator") else 10000
+        assert [(m.args[1]["limit"], m.args[1]["offset"]) for m in guard.fetch.call_args_list] == [
+            (limit, 0), (limit, 2)]
+        assert store.db.execute("SELECT COUNT(*) FROM events").fetchone() == (2,)
+        assert fh.pending(store.db, api, END) == [(absent, "20250101", "20260108")]
+        assert sorted(read_range(api, "20250630", "20260108", a, root=store.root).ind_value) == [1, 2]
+        retry = queue.next()
+        assert retry.job.params["ts_code"] == absent
+        guard.fetch.side_effect = None
+        guard.fetch.return_value = [], [], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            fh.execute(store, guard, retry, CAT[api], queue, {})
+        assert queue.split(retry)
+        assert queue.next().spans == ((absent, "20250101", "20251231"),)
+        assert queue.next().spans == ((absent, "20260101", "20260108"),)
+        assert fh.pending(store.db, api, END) == [(absent, "20250101", "20260108")]
+
+
+def test_overseas_report_rejections_split_companies_first(tmp_path, monkeypatch):
+    api = "hk_income"
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, [("00005.HK", "20150101", "99991231"),
+                                                ("00018.HK", "20150101", "99991231")])
+        req = queue.next()
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = ["ts_code", "end_date"], [["00005.HK", "20250630"]], False
+        with pytest.raises(h.RelayError, match="fields"):
+            fh.execute(store, guard, req, CAT[api], queue, {})
+        assert not fh.has_windows(store.db)
+        assert queue.split(req)
+        assert queue.next().spans == req.spans[:1]
+        assert queue.next().spans == req.spans[1:]

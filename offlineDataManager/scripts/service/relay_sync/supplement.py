@@ -24,6 +24,8 @@ from .history_lock import OVERSEAS_SHARED, history_slot
 from .store import CST, Job, Store, encode, now, read
 from .transport import LOCAL_BARS, Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
 
+# Both families use compact, per-security coverage in ordered history.
+OVERSEAS_WINDOWS = ADJUSTMENT_EVENTS | OVERSEAS
 BLOCK = {"manual_review"}
 STOP = {"rate", "budget", "state", "archive_offline", "low_disk", "deferred"}
 # Avoid letting one large cross section occupy the first pass.
@@ -224,7 +226,7 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
         return eligible(previous, day, spec.kind, clock)
 
     spans = defaultdict(list)
-    if (set(specs) & (FINANCIAL | ADJUSTMENT_EVENTS | {"stk_rewards", "margin_coll"}) and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+    if (set(specs) & (FINANCIAL | OVERSEAS_WINDOWS | {"stk_rewards", "margin_coll"}) and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                              "AND name='financial_windows'").fetchone()):
         for name, code, lo, hi, checked in db.execute(
                 "SELECT api,variant,lo,hi,checked_at FROM financial_windows"):
@@ -361,14 +363,14 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
                 )
                 if older:
                     old_code, old_batch, _ = older
-                    if name not in ADJUSTMENT_EVENTS or not any(
+                    if name not in OVERSEAS_WINDOWS or not any(
                             lo <= old_batch[0] <= hi for lo, hi, _ in spans.get((name, old_code), ())):
                         chosen = older
             if chosen:
                 variant, batch, _ = chosen
-                if name in ADJUSTMENT_EVENTS:
+                if name in OVERSEAS_WINDOWS:
                     # Keep an eligible recent revision, but never expand a
-                    # routine update into a previously verified ex-date range.
+                    # routine update into a previously verified history range.
                     windows = spans.get((name, variant), ())
                     for i, day in enumerate(batch):
                         if any(lo <= day <= hi for lo, hi, _ in windows):
@@ -423,7 +425,10 @@ def collect(client, req, meta, max_pages=400):
         size = page_limits.page_size(client, job.name, size)
     financial = req.kind == "financial_batch"
     if financial and job.name != "margin_coll":
-        size = page_limits.FINANCIAL_TARGET
+        # Overseas line items support 10k pages. For indicators use the
+        # financial target and keep checking for a shorter source cap.
+        size = (max(size, page_limits.FINANCIAL_TARGET) if job.name in OVERSEAS
+                else page_limits.FINANCIAL_TARGET)
     requested_codes = {code for code, _, _ in req.spans} if financial else set()
     fields = None
     # Default projections can omit quote identifiers or report versions.

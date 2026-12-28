@@ -1,4 +1,4 @@
-"""Batched domestic statements and collateral data. The public partition is still (API, date, security)."""
+"""Batched statements and collateral data. The public partition is still (API, date, security)."""
 from __future__ import annotations
 
 from collections import defaultdict, deque
@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from . import history_write, supplement
 from .auction import START
 from .plan import ymd
-from .scope_sources import ADJUSTMENT_EVENTS
+from .scope_sources import ADJUSTMENT_EVENTS, OVERSEAS
 from .store import CST, Job, now
 from .transport import RelayError
 
@@ -18,6 +18,10 @@ WIDTH = dict(income=100, balancesheet=100, cashflow=100, fina_audit=400,
 # The relay rejects comma-separated symbols for HK/US adjustment events.
 # Fetch one security's complete contiguous gap, up to the listed interval.
 WIDTH.update(dict.fromkeys(ADJUSTMENT_EVENTS, 1))
+# HK/US statements return one row per line item, indicators per report.
+# Size the groups separately. Pagination still follows actual row counts.
+WIDTH.update({name: 10 if name.startswith("hk_") else 5 for name in OVERSEAS})
+WIDTH.update(hk_fina_indicator=48, us_fina_indicator=24)
 CHUNK = 12
 DAY = timedelta(days=1)
 
@@ -182,7 +186,7 @@ class Plan:
         return request(self.name, spans)
 
     def split(self, req):
-        if self.name in ADJUSTMENT_EVENTS:
+        if len(req.spans) == 1 and self.name in ADJUSTMENT_EVENTS | OVERSEAS:
             (code, lo, hi), = req.spans
             if lo[:4] == hi[:4]:
                 return False
@@ -253,12 +257,15 @@ def execute(store, guard, req, meta, plan, report):
             raise RelayError("incomplete_range")
         report["announcement_rechecks"] = report.get("announcement_rechecks", 0) + 1
     adjustment = name in ADJUSTMENT_EVENTS
-    if adjustment and not buckets and req.dates[-1][:4] != req.dates[0][:4]:
+    if (not buckets and len(req.spans) == 1 and (adjustment or name in OVERSEAS)
+            and req.dates[-1][:4] != req.dates[0][:4]):
         raise RelayError("incomplete_range")
     by_code = defaultdict(lambda: defaultdict(list))
     if buckets:
         if adjustment:
             required = {"trade_date", "ts_code", "adj_factorA", "adj_factorB"}
+        elif name in OVERSEAS and not name.endswith("_fina_indicator"):
+            required = {"ts_code", "end_date", "ind_name", "ind_value"}
         elif name == "margin_coll":
             required = {"trade_date", "ts_code", "qty", "guar_ratio"}
         else:
