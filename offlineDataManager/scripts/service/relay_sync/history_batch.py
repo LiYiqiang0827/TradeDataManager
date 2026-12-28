@@ -90,6 +90,7 @@ SESSIONS = {
     "limit_step": 180, "limit_cpt_list": 145, "stk_shock": 150,
     "dc_daily": 7, "moneyflow_ths": 8,
     "hm_detail": 25, "tdx_daily": 15, "dc_index": 96,
+    "ci_daily": 9, "ths_daily": 4,
 }
 EMPTY_REVIEW = {"dc_index", "moneyflow_ths"}
 LONG_SPAN = {"margin_mkt_d": 4000, "moneyflow_mkt_dc": 3000, "slb_len": 5000}
@@ -130,7 +131,12 @@ def target_days(db, name, day, width, variant=""):
     if not samples:
         return min(cap, 9) if name == "sw_daily" else cap
     limit = page_limits.PAGES.get(name, (page_limits.TESTED_PAGES.get(name, 1000),))[0]
-    if name in {"dc_daily", "moneyflow_ths", "tdx_daily", "dc_index"} and cap >= 2:
+    if name in {"tdx_daily", "hm_detail"}:
+        # Unstable sorting across pages can duplicate rows or leak other
+        # dates. Target one full page, retaining offset checks on overflow.
+        density = max(samples) if name == "hm_detail" else sum(samples) / len(samples)
+        return min(cap, max(2, int(limit / density)))
+    if name in {"dc_daily", "moneyflow_ths", "dc_index", "ci_daily", "ths_daily"} and cap >= 2:
         # Slight changes in market size can push the last few rows onto
         # another page. Choose the most sessions per estimated request.
         pages_per_day = 1.004 * sum(samples) / (len(samples) * limit)
@@ -328,7 +334,7 @@ def publish_pages(store, guard, req, meta):
         raise RelayError("incomplete_range")
     if job.name in {"sw_daily", "index_dailybasic", "moneyflow_dc", "idx_factor_pro",
                     "margin_secs", "sz_daily_info", "moneyflow_ind_dc", "moneyflow_cnt_ths",
-                    "dc_daily", "moneyflow_ths", "dc_index", "tdx_daily",
+                    "dc_daily", "moneyflow_ths", "dc_index", "tdx_daily", "ci_daily", "ths_daily",
                     "moneyflow_ind_ths"}:
         if "ts_code" not in pos:
             raise RelayError("fields")

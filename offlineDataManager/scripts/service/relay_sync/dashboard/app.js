@@ -135,7 +135,13 @@ function showDetail(){
 async function refresh(){
  if(busy)return; busy=true;
  try{
-  const res=await fetch("/api/status",{cache:"no-store",signal:AbortSignal.timeout(12000)});
+  const status=()=>fetch("/api/status",{cache:"no-store",signal:AbortSignal.timeout(12000)});
+  let res=await status();
+  // A warm refresh may finish just after the two-second HTTP wait.
+  if(res.status===202){
+   await new Promise(resolve=>setTimeout(resolve,500));
+   res=await status();
+  }
   if(res.status===202){
    $("sync").textContent="正在汇总 · 5 秒刷新";
    $("warning").hidden=false;

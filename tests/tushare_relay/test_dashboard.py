@@ -345,3 +345,39 @@ def test_stock_progress_counts_full_listing_windows_only(tmp_path, monkeypatch):
         bit.refresh(db)
         bit.apply_statements(db, rows, datetime(2026, 1, 5).date())
         assert rows["income"]["checked"] == 2 and rows["income"]["hits"] == 1
+
+
+def test_dashboard_head_index_uses_committed_versions_and_expires_speed(tmp_path):
+    cache = d.EventIndex()
+    goal = {"stock_st": ({"20260105", "20260106"}, {"a"}, "交易日")}
+    with closing(Store(tmp_path)) as store, closing(sqlite3.connect(":memory:")) as ledger:
+        ledger.execute("CREATE TABLE calls (api, at, pool)")
+        job = Job("stock_st", "20260105", {}, "a")
+        store.save(job, ["x"], [[1]], 1)
+        store.save(Job("stock_st", "20260106", {}, "a"), ["x"], [[1]], 1)
+        stamp = datetime.now(d.CST)
+        store.db.execute("UPDATE events SET checked_at=?", (stamp.isoformat(),))
+        def compare(clock):
+            cache.refresh(store.db, "db", now=clock)
+            rows = d.rows_for(store.db, goal, {}, cache)
+            series = d.speeds(store.db, ledger, clock, rows, published=cache.published)
+            assert series == d.speeds(store.db, ledger, clock, d.rows_for(store.db, goal, {}))
+            return rows["stock_st"], series[-1]
+        row, speed = compare(stamp)
+        assert row["checked"] == 2 and speed == [2, 2, 0]
+        store.save(job, ["x"], [[1], [2]], 1)
+        store.record(job, "empty")
+        store.save(Job("stock_st", "20260106", {}, "manual-a"), ["x"], [[3]], 1)
+        clock = datetime.now(d.CST)
+        row, speed = compare(clock)
+        assert (row["rows"], row["count"], row["errors"]) == (3, 2, 1)
+        assert speed == [4, 3, 0]
+        trace = []
+        store.db.set_trace_callback(trace.append)
+        cache.refresh(store.db, "db", now=clock + timedelta(minutes=61))
+        assert not cache.published.recent
+        assert any("WHERE h.rowid>4" in q for q in trace)
+        assert compare(clock)[1] == [4, 3, 0]
+        store.db.execute("DELETE FROM heads WHERE day='20260105'")
+        row, speed = compare(clock)
+        assert row["rows"] == row["checked"] == 1 and speed == [2, 2, 0]

@@ -103,13 +103,87 @@ def _span_bits(lo, hi):
     return (_day_bit(hi) << 1) - _day_bit(lo)
 
 
-class EventIndex:
-    """One writer per monitor. Only attempts are cached, never published versions.
+class Publications:
+    """Summarize current heads inside the same read transaction as the event index."""
 
-    Events are append-only. A bit per observed day for each api/variant avoids
-    retaining millions of Python objects for empty financial partitions.
-    """
     def __init__(self):
+        self.cursor = 0
+        self.count = 0
+        self.totals = {}
+        self.days = {}
+        self.positive = {}
+        self.recent = {}
+        self.since = ""
+
+    def refresh(self, db, bits, now):
+        # Store.record replaces a head by INSERT OR REPLACE. A replacement
+        # allocates a new rowid but doesn't increase the number of partitions.
+        # Any non-append change invalidates all cached publication totals.
+        since = (now - timedelta(hours=1)).isoformat()
+        count = db.execute("SELECT count(*) FROM heads").fetchone()[0]
+        if self.cursor and (since < self.since or count < self.count or
+                db.execute("SELECT count(*) FROM heads WHERE rowid>?", (self.cursor,)).fetchone()[0]
+                != count - self.count):
+            self.__init__()
+        self.since = since
+        self.recent = {k: v for k, v in self.recent.items() if k[1] >= since}
+        for cursor, name, day, var, n, stamp in db.execute("""
+                SELECT h.rowid,e.api,e.day,e.variant,e.n,e.checked_at FROM heads h
+                JOIN events e ON e.id=h.event_id WHERE h.rowid>? ORDER BY h.rowid""", (self.cursor,)):
+            self.cursor = cursor
+            if name not in META and name not in replay.RULES:
+                continue
+            if stamp >= since:
+                speed = self.recent.setdefault((name, stamp), [0, 0])
+                speed[0] += n
+                speed[1] += 1
+            if day < "2015" or var.lower().startswith(("manual-", "extra-")):
+                continue
+            total = self.totals.setdefault(name, [0, 0, "", ""])
+            total[0] += n
+            total[1] += 1
+            if day not in bits:
+                bits[day] = 1 << len(bits)
+            key = name, var
+            self.days[key] = self.days.get(key, 0) | bits[day]
+            if n:
+                self.positive[key] = self.positive.get(key, 0) | bits[day]
+                if not total[2] or day < total[2]:
+                    total[2] = day
+                if day > total[3]:
+                    total[3] = day
+        self.count = count
+
+    def apply(self, index, rows, goals):
+        for name, (n, count, first, last) in self.totals.items():
+            if name not in rows:
+                continue
+            r = rows[name]
+            r.update(rows=n, count=count)
+            if first and not r["snapshot"]:
+                r["start"] = min(r["start"] or first, first)
+                r["end"] = max(r["end"], last)
+        masks = {}
+        for key, mask in self.days.items():
+            name, var = key
+            r = rows.get(name)
+            if not r:
+                continue
+            overlap = mask & index.no_event.get(key, 0)
+            r["empty"] -= overlap.bit_count()
+            if r["goal"] and var in goals[name][1]:
+                if name not in masks:
+                    masks[name] = sum(index.bits.get(d, 0) for d in goals[name][0])
+                hits = masks[name] & self.positive.get(key, 0)
+                r["hits"] += hits.bit_count()
+                r["checked"] += (hits & ~overlap).bit_count()
+
+
+class EventIndex:
+    """One writer per monitor. Bitsets keep per-partition storage bounded."""
+
+    def __init__(self):
+        self.published = Publications()
         self.tail = None
         self.identity = None
         self.bits = {}
@@ -119,7 +193,7 @@ class EventIndex:
         self.errors = {}
         self.last = {}
 
-    def refresh(self, db, identity=None):
+    def refresh(self, db, identity=None, *, now=None):
         columns = "id,api,day,variant,state,checked_at"
         if self.tail and (identity != self.identity or tuple(db.execute(
                 f"SELECT {columns} FROM events WHERE id=?", (self.tail[0],)).fetchone() or ()) != self.tail):
@@ -150,6 +224,7 @@ class EventIndex:
                     self.errors.pop(key, None)
                 else:
                     self.errors[key] = state, at
+            self.published.refresh(db, self.bits, now or datetime.now(CST))
         except Exception:
             self.__init__()
             raise
@@ -231,34 +306,13 @@ def rows_for(db, goals, legacy, events=None):
     # Use the heads in this read transaction. An error or no_event after
     # publication never removes a valid version or counts that partition twice.
     events.apply_empty(goals, rows)
-    failed_heads = set()
-    for name, day, var, n in db.execute("""
-        SELECT api,day,variant,n FROM published
-        WHERE day>='2015' AND variant NOT LIKE 'manual-%' AND variant NOT LIKE 'extra-%'"""):
-        r = rows.get(name)
-        if not r:
-            continue
-        r["rows"] += n
-        r["count"] += 1
-        if n > 0 and not r["snapshot"]:
-            r["start"] = min(r["start"] or day, day)
-            r["end"] = max(r["end"], day)
-        overlap = bool(events.no_event.get((name, var), 0) & events.bits.get(day, 0))
-        if overlap:
-            r["empty"] -= 1
-        if (name, day, var) in events.errors:
-            failed_heads.add((name, day, var))
-        if r["goal"]:
-            dates, variants, _ = goals[name]
-            if day in dates and var in variants:
-                r["hits"] += int(bool(n))
-                r["checked"] += int(bool(n) and not overlap)
+    events.published.apply(events, rows, goals)
     for key, (state, at) in sorted(events.errors.items()):
         name, day, var = key
         r = rows.get(name)
         if not r:
             continue
-        if state == "empty" and key not in failed_heads:
+        if state == "empty" and not (events.published.days.get((name, var), 0) & events.bits.get(day, 0)):
             if _before(day, r["since"]):
                 continue
             if name == "bak_basic" and not var and day in reviewed and day in goals.get(name, ((),))[0]:
@@ -272,18 +326,21 @@ def rows_for(db, goals, legacy, events=None):
     return rows
 
 
-def speeds(db, ledger, now, rows):
+def speeds(db, ledger, now, rows, *, published=None):
     # One-minute rolling buckets anchored at the snapshot time. Rows are
     # current accepted partitions only. Retried HTTP attempts count separately.
     series = [[0,0,0] for _ in range(60)]
-    for name, checked, count in db.execute(
-            "SELECT api,checked_at,n FROM published WHERE checked_at>=?",
-            ((now - timedelta(hours=1)).isoformat(),)):
+    if published is None:
+        samples = db.execute("SELECT api,checked_at,n,1 FROM published WHERE checked_at>=?",
+                             ((now - timedelta(hours=1)).isoformat(),))
+    else:
+        samples = ((name, stamp, n, parts) for (name, stamp), (n, parts) in published.recent.items())
+    for name, checked, count, parts in samples:
         if name in rows:
             i = int((now - datetime.fromisoformat(checked)).total_seconds() // 60)
             if 0 <= i < 60:
                 series[i][0] += count
-                series[i][1] += 1
+                series[i][1] += parts
                 if i == 0:
                     rows[name]["rateRows"] += count
     for name, stamp in ledger.execute(
@@ -352,7 +409,7 @@ def snapshot(offline=OFFLINE, control=CONTROL, *, events=None):
         if events is None:
             events = EventIndex()
         info = (root / "catalog.sqlite3").stat()
-        events.refresh(db, (info.st_dev, info.st_ino))
+        events.refresh(db, (info.st_dev, info.st_ino), now=now)
         rows = rows_for(db, goals, legacy, events)
         events.apply_statements(db, rows, cutoff)
         if locked:
@@ -360,7 +417,7 @@ def snapshot(offline=OFFLINE, control=CONTROL, *, events=None):
                 name = lane.get("api")
                 if name in h.financial_history.WIDTH and lane.get("active") and lane.get("batch_codes"):
                     rows[name]["batchCodes"] = lane["batch_codes"]
-        series = speeds(db, ledger, now, rows)
+        series = speeds(db, ledger, now, rows, published=events.published)
         paging = paging_15m(ledger, now, rows)
     gates = [g for g in q["gates"] if not g[0] or (parallel == 1 and g[0] == active)]
     paused = any((control/(k+".pause")).exists() for k in ("supplement","history"))

@@ -234,6 +234,8 @@ def test_event_sessions_validate_full_range_before_publish(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("name,count,width", [
+    ("tdx_daily", 616, 4), ("hm_detail", 250, 8),
+    ("ci_daily", 442, 9), ("ths_daily", 1872, 3),
     ("dc_daily", 1102, 7), ("moneyflow_ths", 5216, 8), ("moneyflow_ths", 4900, 6),
 ])
 def test_dense_market_range_estimates_pages_per_session(tmp_path, name, count, width):
@@ -331,3 +333,22 @@ def test_hm_detail_requires_distinct_institutions_or_traders(tmp_path, monkeypat
         guard.fetch.return_value = cols, rows, False
         assert b.publish_pages(store, guard, req, CAT["hm_detail"]) == "ok"
         assert store.db.execute("SELECT sum(n) FROM events").fetchone() == (4,)
+
+
+@pytest.mark.parametrize("api,limit", [("ci_daily",4000), ("ths_daily",3000)])
+def test_board_pages_preserve_full_daily_sections(tmp_path, monkeypatch, api, limit):
+    days = ["20260105","20260106","20260107","20260108"]
+    monkeypatch.setattr(b, "calendar", lambda *_: (set(days), []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, api, days[-1], date(2026,1,8))
+        fields = ["ts_code","trade_date","open","high","low","close"]
+        rows = [[str(i), d, 2, 3, 1, 2] for d in days for i in range(limit//3 + 1)]
+        guard = Mock(fast_history=True)
+        guard.fetch.side_effect = [(fields, rows[:limit], True), (fields, rows[limit:limit+8], False)]
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            b.publish_pages(store, guard, req, CAT[api])
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        guard.fetch.side_effect = [(fields, rows[:limit], True), (fields, rows[limit:], False)]
+        assert b.publish_pages(store, guard, req, CAT[api]) == "ok"
+        assert guard.fetch.call_args.args[1]["offset"] == limit
+        assert store.db.execute("SELECT count(*),sum(n) FROM published").fetchone() == (4,len(rows))
