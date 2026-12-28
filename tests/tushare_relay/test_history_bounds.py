@@ -252,3 +252,28 @@ def test_validated_early_trade_date_can_get_one_empty_review(tmp_path):
         assert h.still_needed(store.db,req)
         store.record(job,"empty")
         assert not h.still_needed(store.db,req)
+
+
+def test_archive_before_relay_requires_both_published_days_and_all_checks(tmp_path, monkeypatch):
+    name = "limit_list_d"
+    first, hit = "20191128", "20200102"
+    counts = {first: 40, hit: 107}
+    original = dict(first=first, day_counts=counts, review_dates=["20150105", "20191127"])
+    monkeypatch.setattr(replay, "legacy_audit", lambda: {name: original})
+    with closing(Store(tmp_path)) as store:
+        result = b.prepare(store, name, replay.meta(name), guard(tmp_path, market([hit])), END)
+        assert result["floor"] == first and result["candidate"] == hit
+        assert result["state"] == "verified"
+        assert not store.db.execute("select 1 from events").fetchone()
+        counts.pop(hit)
+        assert not b.read_bounds(store.db, name)[name]["floor"]
+        counts[hit] = 107
+        saved = b.read_bounds(store.db, name)[name]
+        saved["state"] = "awaiting_publication"
+        saved["checks"].pop("20150101-20150401-8")
+        b._save(store.db, name, saved)
+        assert not b.read_bounds(store.db, name)[name]["floor"]
+        saved["checks"]["20150101-20150401-8"] = ""
+        b._save(store.db, name, saved)
+        store.record(Job(name, "20150105", {}), "transient")
+        assert not b.read_bounds(store.db, name)[name]["floor"]

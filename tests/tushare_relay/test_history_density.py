@@ -231,3 +231,25 @@ def test_event_sessions_validate_full_range_before_publish(tmp_path, monkeypatch
             guard.fetch.return_value = cols, rows, False
         assert b.publish_pages(store, guard, req, meta) == "ok"
         assert store.db.execute("SELECT count(*),sum(n) FROM events").fetchone() == (3, 4 if name == "stk_shock" else 3)
+
+
+@pytest.mark.parametrize("name,count,width", [
+    ("dc_daily", 1102, 7), ("moneyflow_ths", 5216, 8), ("moneyflow_ths", 4900, 6),
+])
+def test_dense_market_range_estimates_pages_per_session(tmp_path, name, count, width):
+    with closing(Store(tmp_path)) as store:
+        store.save(Job(name, "20261201", {}), ["ts_code"], [[str(i)] for i in range(count)], 1)
+        assert b.target_days(store.db, name, "20261202", 366) == width
+        assert b.target_days(store.db, name, "20261202", 1) == 1
+
+
+def test_dc_daily_ranges_keep_single_day_minimum(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "calendar", lambda *_: ({"20260105", "20260106"}, []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, "dc_daily", "20260106", date(2026,1,6))
+        cols = ["trade_date", "ts_code", "open", "high", "low", "close"]
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = cols, [[d, str(i), 1, 2, 1, 2] for d in req.dates for i in range(99)], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            b.publish_pages(store, guard, req, CAT["dc_daily"])
+        assert not store.db.execute("select 1 from events").fetchone()

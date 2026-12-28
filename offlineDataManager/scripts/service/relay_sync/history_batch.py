@@ -2,13 +2,14 @@
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 import hashlib
+from math import ceil
 
 from . import history_write, page_limits, replay
 from .auction import START
 from .page_limits import VIP_ANNOUNCEMENTS
 from .plan import calendar, ymd
 
-from .store import KEYS, check, encode, validate_fields
+from .store import KEYS, MIN_ROWS, check, encode, validate_fields
 from .supplement import Request, collect, publish
 from .transport import RelayError
 
@@ -87,6 +88,7 @@ SESSIONS = {
     "moneyflow_ind_dc": 18, "moneyflow_ind_ths": 270, "moneyflow_mkt_dc": 366,
     "slb_len": 366, "slb_len_mm": 100, "slb_sec": 12, "slb_sec_detail": 10,
     "limit_step": 180, "limit_cpt_list": 145, "stk_shock": 150,
+    "dc_daily": 7, "moneyflow_ths": 8,
 }
 LONG_SPAN = {"margin_mkt_d": 4000, "moneyflow_mkt_dc": 3000, "slb_len": 5000}
 DISCLOSURES = {"repurchase": 180, "stk_holdernumber": 75, "stk_managers": 120}
@@ -117,6 +119,11 @@ def target_days(db, name, day, width):
     if not samples:
         return min(cap, 9) if name == "sw_daily" else cap
     limit = page_limits.PAGES.get(name, (page_limits.TESTED_PAGES.get(name, 1000),))[0]
+    if name in {"dc_daily", "moneyflow_ths"} and cap >= 2:
+        # Slight changes in market size can push the last few rows onto
+        # another page. Choose the most sessions per estimated request.
+        pages_per_day = 1.004 * sum(samples) / (len(samples) * limit)
+        return max(range(2, cap + 1), key=lambda n: (n / ceil(n * pages_per_day), n))
     if name == "sw_daily":
         # Multi-page replies have changed schema across offsets. Aim for a
         # nearly full 4k page and keep validating any unexpected overflow.
@@ -272,6 +279,7 @@ def publish_pages(store, guard, req, meta):
         raise RelayError("incomplete_range")
     if job.name in {"sw_daily", "index_dailybasic", "moneyflow_dc", "idx_factor_pro",
                     "margin_secs", "sz_daily_info", "moneyflow_ind_dc", "moneyflow_cnt_ths",
+                    "dc_daily", "moneyflow_ths",
                     "moneyflow_ind_ths"}:
         if "ts_code" not in pos:
             raise RelayError("fields")
@@ -293,7 +301,7 @@ def publish_pages(store, guard, req, meta):
             required = 1 if job.name == "stk_shock" else len(keys)
             if len(identities) != len(rows) or any(v in (None, "") for key in identities for v in key[:required]):
                 raise RelayError("duplicate_key")
-            if job.name == "sw_daily" and len(rows) < 30:
+            if job.name in {"sw_daily", "dc_daily"} and len(rows) < MIN_ROWS[job.name]:
                 raise RelayError("incomplete_range")
         if req.kind == "market_pages" or job.name in {"index_global", "daily_info"}:
             if "ts_code" not in pos:

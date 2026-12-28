@@ -100,6 +100,27 @@ def _valid(db, name, floor):
         LIMIT 1""", (name, ymd(START), floor)).fetchone()
 
 
+def _earlier_archive_start(db, name, record):
+    """Accept an earlier audited first day only after a complete range probe."""
+    if (name not in replay.LEGACY or record.get("method") != "range"
+            or record["state"] != "awaiting_publication"):
+        return ""
+    hit = record.get("candidate", "")
+    original = replay.legacy_audit().get(name, {})
+    first = original.get("first")
+    counts = original.get("day_counts", {})
+    if not first or not first < hit or not counts.get(first) or not counts.get(hit):
+        return ""
+    # Never skip a gap on an unconfirmed candidate or an interrupted scan.
+    checks = record.get("checks", {})
+    if checks.get(f"{hit}-{hit}-8") != hit:
+        return ""
+    for lo, hi in _ranges(START, _date(hit) - DAY, 91):
+        if checks.get(f"{ymd(lo)}-{ymd(hi)}-8") != "":
+            return ""
+    return first if _valid(db, name, first) else ""
+
+
 def read_bounds(db, name=None):
     sql = "SELECT name,value FROM settings WHERE name "
     query = db.execute(sql + "= ?", (PREFIX + name,)) if name else db.execute(sql + "GLOB ?", (PREFIX+"*",))
@@ -115,6 +136,9 @@ def read_bounds(db, name=None):
                 record["state"] = "verified"
             elif record["state"] == "verified":
                 record["state"] = "conflict"
+            elif (earlier := _earlier_archive_start(db, api, record)):
+                floor = earlier
+                record.update(state="verified", evidence="earlier_archive")
         result[api] = dict(record, floor=floor)
     return result
 
