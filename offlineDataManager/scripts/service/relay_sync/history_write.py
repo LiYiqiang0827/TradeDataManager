@@ -50,11 +50,12 @@ def _windows(db, job, windows, stamp, pages):
                    [(job.name, *span, stamp, pages) for span in windows])
 
 
-def commit(store, guard, job, objects, pages, *, windows=()):
+def commit(store, guard, job, objects, pages, *, windows=(), review_empty=False):
     """Validate cold objects before committing the catalog. Pause only between chunks."""
     from .history_lanes import _WRITE
 
     db, name = store.db, job.name
+    blank = "empty" if review_empty else "no_event"
     params = {c: encode(dict(ts_code=c, start_date=lo, end_date=hi)) for c, lo, hi in windows}
     if not windows:
         params[job.variant] = encode(job.params)
@@ -75,6 +76,6 @@ def commit(store, guard, job, objects, pages, *, windows=()):
                     db.execute("INSERT OR IGNORE INTO objects VALUES (?,?,?)", (name, digest, data))
                 cursor = db.execute("""INSERT INTO events(api,day,variant,checked_at,state,n,pages,params,digest)
                     VALUES (?,?,?,?,?,?,?,?,?)""",
-                    (*key, stamp, "ok" if digest else "no_event", n, pages, params[code], digest))
+                    (*key, stamp, "ok" if digest else blank, n, pages, params[code], digest))
                 if digest:
                     db.execute("INSERT INTO heads VALUES (?,?,?,?)", (*key, cursor.lastrowid))

@@ -243,13 +243,91 @@ def test_dense_market_range_estimates_pages_per_session(tmp_path, name, count, w
         assert b.target_days(store.db, name, "20261202", 1) == 1
 
 
-def test_dc_daily_ranges_keep_single_day_minimum(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name,n", [("dc_daily", 99), ("tdx_daily", 299)])
+def test_sector_ranges_keep_single_day_minimum(tmp_path, monkeypatch, name, n):
     monkeypatch.setattr(b, "calendar", lambda *_: ({"20260105", "20260106"}, []))
     with closing(Store(tmp_path)) as store:
-        req = make_req(store, "dc_daily", "20260106", date(2026,1,6))
+        req = make_req(store, name, "20260106", date(2026,1,6))
         cols = ["trade_date", "ts_code", "open", "high", "low", "close"]
         guard = Mock(fast_history=True)
-        guard.fetch.return_value = cols, [[d, str(i), 1, 2, 1, 2] for d in req.dates for i in range(99)], False
+        guard.fetch.return_value = cols, [[d, str(i), 1, 2, 1, 2] for d in req.dates for i in range(n)], False
         with pytest.raises(h.RelayError, match="incomplete_range"):
-            b.publish_pages(store, guard, req, CAT["dc_daily"])
+            b.publish_pages(store, guard, req, CAT[name])
         assert not store.db.execute("select 1 from events").fetchone()
+
+
+def test_sector_batches_only_share_dates_within_one_variant(tmp_path, monkeypatch):
+    days = set(fh.dates("20260105", "20260110"))
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    name, variant = "dc_index", "地域板块"
+    with closing(Store(tmp_path)) as store:
+        store.record(Job(name, "20260106", {}, variant), "empty")
+        store.record(Job(name, "20260108", {}, "行业板块"), "empty")
+        job = Job(name, "20260110", dict(idx_type=variant, trade_date="20260110"), variant)
+        req = b.paged(store, h.Request(job, "", (job.day,), "main"), date(2026,1,10), 366, {})
+        assert req.job.params == dict(idx_type=variant, start_date="20260107", end_date="20260110")
+        guard = Mock(fast_history=True)
+        fields = ["trade_date", "ts_code", "name", "idx_type"]
+        for idx in ("行业板块", variant):
+            guard.fetch.return_value = fields, [[d, "A", "上海", idx] for d in req.dates], False
+            if idx != variant:
+                with pytest.raises(h.RelayError, match="scope_idx_type"):
+                    b.publish_pages(store, guard, req, CAT[name])
+                assert not store.db.execute("SELECT 1 FROM heads").fetchone()
+            else:
+                assert b.publish_pages(store, guard, req, CAT[name]) == "ok"
+                assert store.db.execute("SELECT DISTINCT variant FROM heads").fetchall() == [(variant,)]
+
+
+@pytest.mark.parametrize("name,variant", [("dc_index","地域板块"), ("moneyflow_ths","")])
+@pytest.mark.parametrize("failure", ["missing_control", "wrong_control", "midpoint", None])
+def test_market_blanks_are_only_review_records(tmp_path, monkeypatch, name, variant, failure):
+    days = set(fh.dates("20260105", "20260110"))
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    with closing(Store(tmp_path)) as store:
+        store.save(Job(name, "20260112", {}, variant), ["ts_code"], [["A"]], 1)
+        params = {"trade_date": "20260110"}
+        if variant:
+            params["idx_type"] = variant
+        job = Job(name, "20260110", params, variant)
+        req = b.paged(store, h.Request(job, "", (job.day,), "main"), date(2026,1,10), 366, {})
+        empty = [], [], False
+        anchor = ["trade_date", "idx_type"], [["20260112", variant]], True
+        replies = [empty, anchor, empty, empty, empty]
+        if failure == "missing_control":
+            replies[1] = empty
+        if failure == "wrong_control":
+            replies[1] = anchor[0], [["20260112" if variant else "20260113", "概念板块"]], True
+        if failure == "midpoint":
+            replies[4] = anchor
+        guard = Mock(fast_history=True)
+        guard.client.track_pages = True
+        guard.fetch.side_effect = replies
+        if failure:
+            with pytest.raises(h.RelayError, match="incomplete_range"):
+                b.publish_pages(store, guard, req, CAT[name])
+            assert not store.db.execute("SELECT 1 FROM events WHERE state='empty'").fetchone()
+        else:
+            assert b.publish_pages(store, guard, req, CAT[name]) == "empty"
+            assert guard.fetch.call_count == 5
+            assert all(call.args[1].get("idx_type", "") == variant for call in guard.fetch.call_args_list)
+            assert store.db.execute("SELECT count(*) FROM events WHERE state='empty' AND pages=5").fetchone() == (6,)
+            assert b.target_days(store.db, name, "20260104", 366, variant) == (64 if variant else 16)
+        assert store.db.execute("SELECT day FROM heads").fetchall() == [("20260112",)]
+        assert guard.client.track_pages is True
+
+
+def test_hm_detail_requires_distinct_institutions_or_traders(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "calendar", lambda *_: ({"20260105", "20260106"}, []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, "hm_detail", "20260106", date(2026,1,6))
+        cols = ["trade_date", "ts_code", "hm_name", "hm_orgs", "buy_amount", "sell_amount"]
+        rows = [[d, "A", "甲", org, 1, 2] for d in req.dates for org in ("北京", "上海")]
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = cols, rows + [[*rows[0][:-1], 3]], False
+        with pytest.raises(h.RelayError, match="duplicate_key"):
+            b.publish_pages(store, guard, req, CAT["hm_detail"])
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        guard.fetch.return_value = cols, rows, False
+        assert b.publish_pages(store, guard, req, CAT["hm_detail"]) == "ok"
+        assert store.db.execute("SELECT sum(n) FROM events").fetchone() == (4,)
