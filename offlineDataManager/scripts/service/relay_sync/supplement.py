@@ -224,7 +224,7 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
         return eligible(previous, day, spec.kind, clock)
 
     spans = defaultdict(list)
-    if (set(specs) & (FINANCIAL | {"stk_rewards"}) and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+    if (set(specs) & (FINANCIAL | {"stk_rewards", "margin_coll"}) and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                              "AND name='financial_windows'").fetchone()):
         for name, code, lo, hi, checked in db.execute(
                 "SELECT api,variant,lo,hi,checked_at FROM financial_windows"):
@@ -408,7 +408,7 @@ def collect(client, req, meta, max_pages=400):
     if req.kind != "factor_review":
         size = page_limits.page_size(client, job.name, size)
     financial = req.kind == "financial_batch"
-    if financial:
+    if financial and job.name != "margin_coll":
         size = page_limits.FINANCIAL_TARGET
     requested_codes = {code for code, _, _ in req.spans} if financial else set()
     fields = None

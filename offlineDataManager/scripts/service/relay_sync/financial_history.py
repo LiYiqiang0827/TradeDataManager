@@ -1,4 +1,4 @@
-"""Batched domestic statements. The public partition is still (API, date, security)."""
+"""Batched domestic statements and collateral data. The public partition is still (API, date, security)."""
 from __future__ import annotations
 
 from collections import defaultdict, deque
@@ -13,7 +13,7 @@ from .transport import RelayError
 
 # Leave room for amendments. Dense series keep smaller issuer groups.
 WIDTH = dict(income=100, balancesheet=100, cashflow=100, fina_audit=400,
-             forecast=300, express=1100, fina_indicator=60, fina_mainbz=30, stk_rewards=6)
+             forecast=300, express=1100, fina_indicator=60, fina_mainbz=30, stk_rewards=6, margin_coll=32)
 CHUNK = 12
 DAY = timedelta(days=1)
 
@@ -63,7 +63,7 @@ def pending(db, name, cutoff):
             covered[code].append((lo, hi))
     # Use old records only for the original date semantics. Indicator ranges
     # were historically filtered by period instead of announcement date.
-    if name not in {"fina_indicator", "stk_rewards"}:
+    if name not in {"fina_indicator", "stk_rewards", "margin_coll"}:
         # New sparse positive rows must not make the old, dense runs look
         # incomplete when the same stock is planned on a later launch.
         exclude = """ AND NOT EXISTS (
@@ -127,24 +127,43 @@ class Plan:
                 SELECT codes,lo FROM financial_attempts WHERE api=? AND checked_at>=?
                 AND instr(codes,',')=0 AND reason NOT IN ('permission','transient','state')""",
                 (name, since)))
-        self.known = defaultdict(dict)
-        for code, day, n in db.execute("""
-                SELECT h.variant,h.day,e.n FROM heads h JOIN events e ON e.id=h.event_id
-                WHERE h.api=?""", (name,)):
-            self.known[code][day] = n
+        self.db = db
+        self.known_rows = defaultdict(dict)
+        if name != "margin_coll":
+            for code, day, n in db.execute("""
+                    SELECT h.variant,h.day,e.n FROM heads h JOIN events e ON e.id=h.event_id
+                    WHERE h.api=?""", (name,)):
+                self.known_rows[code][day] = n
         group = []
         members = set()
+        estimated = 0
         for span in pending(db, name, cutoff):
             if span[:2] in failures:
                 self.cooling += 1
                 continue
-            if len(group) == self.width or span[0] in members:
+            # Roughly 244 trading sessions per calendar year. This affects
+            # packing only. All responses still use the full offset loop.
+            weight = (((parse(span[2]) - parse(span[1])).days + 1) * 244 / 365
+                      if name == "margin_coll" else 0)
+            if (len(group) == self.width or span[0] in members
+                    or (len(group) >= 2 and estimated + weight > 6000)):
                 self.todo.append(tuple(group))
-                group, members = [], set()
+                group, members, estimated = [], set(), 0
+            estimated += weight
             group.append(span)
             members.add(span[0])
         if group:
             self.todo.append(tuple(group))
+
+    def known(self, code, lo, hi):
+        if self.name != "margin_coll":
+            return {d:n for d,n in self.known_rows.get(code, {}).items() if lo <= d <= hi}
+        # Dense daily series use an issuer index, not a copy of every day in RAM.
+        return dict(self.db.execute("""
+            SELECT e.day,e.n FROM events e JOIN heads h ON h.api=e.api AND h.day=e.day
+            AND h.variant=e.variant AND h.event_id=e.id
+            WHERE e.api='margin_coll' AND e.variant=? AND e.day BETWEEN ? AND ?""",
+            (code, lo, hi)))
 
     def next(self):
         if self.errors >= 8:
@@ -178,12 +197,29 @@ class Plan:
             self.good = 0
 
 
+def chunks(ready, dense):
+    if not dense:
+        for i in range(0, len(ready), CHUNK):
+            yield ready[i:i + CHUNK]
+        return
+    # Collateral positions can produce 5,600 distinct day/security objects.
+    # Release the shared publication lock after each half-year.
+    for code, lo, hi, by_day, known in ready:
+        start = parse(lo)
+        while start <= parse(hi):
+            stop = min(start + 182 * DAY, parse(hi))
+            a, b = ymd(start), ymd(stop)
+            yield [(code, a, b, {d:r for d,r in by_day.items() if a <= d <= b}, known)]
+            start = stop + DAY
+
+
 def execute(store, guard, req, meta, plan, report):
     fields, buckets, pages = supplement.collect(guard, req, meta)
     name = req.job.name
     by_code = defaultdict(lambda: defaultdict(list))
     if buckets:
-        if "ts_code" not in fields or "end_date" not in fields:
+        required = {"trade_date", "ts_code", "qty", "guar_ratio"} if name == "margin_coll" else {"ts_code", "end_date"}
+        if not required.issubset(fields):
             raise RelayError("fields")
         pos = fields.index("ts_code")
         for day, rows in buckets.items():
@@ -192,7 +228,10 @@ def execute(store, guard, req, meta, plan, report):
             except ValueError:
                 raise RelayError("scope_date") from None
             for row in rows:
-                by_code[row[pos]][day].append(row)
+                items = by_code[row[pos]][day]
+                if name == "margin_coll" and items:
+                    raise RelayError("duplicate_key")
+                items.append(row)
     if len(req.spans) > 500 and by_code and all(
             c not in by_code for c, _, _ in req.spans[500:]):
         # A relay may only process the first 500 symbols. Retry as smaller
@@ -205,14 +244,14 @@ def execute(store, guard, req, meta, plan, report):
         if not by_day and len(req.spans) > 1:
             unresolved.append((code, lo, hi))
             continue
-        known = {day:n for day,n in plan.known.get(code, {}).items() if lo <= day <= hi}
+        known = plan.known(code, lo, hi)
         if any(len(by_day.get(day, ())) < n for day,n in known.items()):
             raise RelayError("incomplete_range")
         ready.append((code, lo, hi, by_day, known))
-    for offset in range(0, len(ready), CHUNK):
+    for group in chunks(ready, name == "margin_coll"):
         guard.check()
         pending_windows, objects = [], []
-        for code, lo, hi, by_day, known in ready[offset:offset+CHUNK]:
+        for code, lo, hi, by_day, known in group:
             pending_windows.append((code, lo, hi))
             for day, rows in by_day.items():
                 if day in known:

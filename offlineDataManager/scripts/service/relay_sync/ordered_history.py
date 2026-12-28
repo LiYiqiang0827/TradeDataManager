@@ -110,6 +110,8 @@ class Queue:
                 if not self.current:
                     return []
             category, name = self.current
+            if self.bound is None and name in history_batch.LONG_SPAN:
+                self.width = history_batch.LONG_SPAN[name]
             if name in denied:
                 self.current = None
                 continue

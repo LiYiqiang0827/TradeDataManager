@@ -138,7 +138,7 @@ class EventIndex:
                 if name in h.financial_history.WIDTH and var and state in ("ok", "no_event"):
                     if state == "ok":
                         self.issuers.add(group)
-                    if name not in {"fina_indicator", "stk_rewards"}:
+                    if name not in {"fina_indicator", "stk_rewards", "margin_coll"}:
                         self.statements[group] = self.statements.get(group, 0) | _day_bit(day)
                 if state == "no_event":
                     if day not in self.bits:

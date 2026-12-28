@@ -550,10 +550,12 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                         store.record(job, state, pages=report["pages"])
                 finally:
                     guard.until = deadline
-                if sequence and state == "ok" and job.name in history_batch.PAGED and sequence.width < 90:
+                ceiling = history_batch.LONG_SPAN.get(
+                    job.name, history_batch.SMALL_FEEDS.get(job.name, ("", 90))[1])
+                if sequence and state == "ok" and job.name in history_batch.PAGED and sequence.width < ceiling:
                     # Retry a larger gap after the problematic dates have
                     # passed. One empty stretch must not pin a lane to 1 day.
-                    sequence.width = min(90, max(12, sequence.width * 2))
+                    sequence.width = min(ceiling, max(12, sequence.width * 2))
                 if state == "transient" and targets is not None and job.name not in replanned:
                     replanned.add(job.name)
                 elif state not in {"ok", "no_event"}:

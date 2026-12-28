@@ -3,7 +3,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 import hashlib
 
-from . import history_write
+from . import history_write, page_limits, replay
 from .auction import START
 from .page_limits import VIP_ANNOUNCEMENTS
 from .plan import calendar, ymd
@@ -74,10 +74,49 @@ def execute(store, guard, req, meta):
 # Use the regular limit/offset loop over a contiguous gap, then split by the
 # returned date. Never cross a published day or a hot/cold storage boundary.
 MARKET = {"stk_premarket", "stk_nineturn", "bak_daily"}
+# Upper bounds on the number of adjacent dates. For liquid series target
+# nearly three pages, leaving room for a variable daily cross-section.
+# Only a sizing hint from direct probes. The live source still has to
+# confirm each empty interval before any no_event can be recorded.
+LENDING = {"slb_len": "20250725", "slb_len_mm": "20250725",
+           "slb_sec": "20240930", "slb_sec_detail": "20240710"}
+SESSIONS = {
+    "margin_mkt_d": 366, "margin_secs": 8, "margin": 366,
+    "idx_factor_pro": 7, "moneyflow_dc": 8, "index_dailybasic": 240,
+    "sw_daily": 60, "sz_daily_info": 366, "moneyflow_cnt_ths": 60,
+    "moneyflow_ind_dc": 18, "moneyflow_ind_ths": 270, "moneyflow_mkt_dc": 366,
+    "slb_len": 366, "slb_len_mm": 100, "slb_sec": 12, "slb_sec_detail": 10,
+}
+LONG_SPAN = {"margin_mkt_d": 4000, "moneyflow_mkt_dc": 3000, "slb_len": 5000}
+DISCLOSURES = {"repurchase": 180, "stk_holdernumber": 75, "stk_managers": 120}
 SMALL_FEEDS = {"daily_info": ("trade_date", 120), "idx_anns": ("ann_date", 180),
-               "index_global": ("trade_date", 120), "stk_account": ("date", 366)}
+               "index_global": ("trade_date", 120), "stk_account": ("date", 366),
+               "vix_index": ("trade_date", 365),
+               **{n: ("trade_date", cap) for n, cap in SESSIONS.items()},
+               **{n: ("ann_date", cap) for n, cap in DISCLOSURES.items()}}
 PAGED = MARKET | VIP_ANNOUNCEMENTS | {"st"} | set(SMALL_FEEDS)
 PAGE_KINDS = {"market_pages", "event_pages", "st_pages"}
+
+
+def target_days(db, name, day, width):
+    """Budget three pages from nearby completed sessions, exempt empty days."""
+    cap = min(width, SMALL_FEEDS[name][1] if name in SMALL_FEEDS else 12 if name in MARKET else 90)
+    if name not in SESSIONS and name not in DISCLOSURES:
+        return cap
+    if name == "moneyflow_dc":
+        # The daily market is slightly larger than 6,000. Share a single
+        # short tail across the entire batch, even for a large cross-section.
+        return cap
+    samples = []
+    for op, direction in (("<", "DESC"), (">", "ASC")):
+        samples.extend(r[0] for r in db.execute(f"""
+            SELECT e.n FROM heads h JOIN events e ON e.id=h.event_id
+            WHERE h.api=? AND h.variant='' AND h.day {op} ? AND e.n>0
+            ORDER BY h.day {direction} LIMIT 6""", (name, day)))
+    if not samples:
+        return cap
+    limit = page_limits.PAGES.get(name, (page_limits.TESTED_PAGES.get(name, 1000),))[0]
+    return min(cap, max(2, round(2.90 * limit * len(samples) / sum(samples))))
 
 
 def paged(store, req, end, width, bound):
@@ -90,13 +129,16 @@ def paged(store, req, end, width, bound):
     year = int(job.day[:4])
     first = START if name == "st" else date(year, 1, 1)
     last = end if name == "st" else min(date(year, 12, 31), end)
+    if name in LONG_SPAN:
+        first = START if year < 2026 else date(2026, 1, 1)
+        last = min(date(2025, 12, 31), end) if year < 2026 else end
     attempted = {row[0] for row in store.db.execute(
         "SELECT DISTINCT day FROM events WHERE api=? AND variant='' AND day BETWEEN ? AND ?",
         (name, ymd(first), ymd(last)))}
     if job.day in attempted:
         return None
     floor = bound.get("floor", "")
-    if name in MARKET or name == "daily_info":
+    if name in MARKET or name in SESSIONS or name == "daily_info":
         opened, gaps = calendar(store.root.parent / "db_cn_basic.db", first, last)
         if gaps:
             raise RelayError("calendar_gap")
@@ -104,6 +146,16 @@ def paged(store, req, end, width, bound):
     else:
         days = [d for i in range((last - first).days + 1)
                 if (d := ymd(first + timedelta(days=i))) >= floor]
+    if name == "margin":
+        # The original DB already has most of the history. Never step over
+        # a locally present day when expanding a review date into a range.
+        repairs = set(replay.gaps_from_audit(replay.legacy_audit()).get(name, ()))
+        if job.day not in repairs:
+            return None
+        attempted.update(d for d in days if d not in repairs)
+    quiet_tail = name in LENDING and job.day > LENDING[name]
+    if quiet_tail:
+        days = [d for d in days if d > LENDING[name]]
     if job.day not in days:
         return None
     if name == "st":
@@ -116,7 +168,10 @@ def paged(store, req, end, width, bound):
                        "pub_date", missing, "st_pages")
 
     i = days.index(job.day)
-    cap = min(width, SMALL_FEEDS[name][1] if name in SMALL_FEEDS else 12 if name in MARKET else 90)
+    if name in LONG_SPAN:
+        cap = min(width, LONG_SPAN[name])
+    else:
+        cap = width if quiet_tail else target_days(store.db, name, job.day, width)
     lo = hi = i
     while lo > 0 and hi - lo + 1 < cap and days[lo - 1] not in attempted:
         lo -= 1
@@ -131,6 +186,10 @@ def paged(store, req, end, width, bound):
     params = {"start_date": days[lo]}
     if not open_tail:
         params["end_date"] = days[hi]
+    if name == "index_dailybasic":
+        # A bare range is rejected. The relay accepts the two boundary
+        # dates with an explicit range. Without both bounds it ignores dates.
+        params["trade_date"] = days[lo] + "," + days[hi]
     if name == "stk_nineturn":
         for key, suffix in (("start_date", " 00:00:00"), ("end_date", " 23:59:59")):
             if key in params:
@@ -142,12 +201,52 @@ def paged(store, req, end, width, bound):
     return Request(replace(job, day=dates[0], params=params), key, dates, kind)
 
 
+def confirm_quiet(guard, req, meta):
+    """Verify an empty lending range against the last source row and a day spot check."""
+    name = req.job.name
+    first, last = req.dates[-1], req.dates[0]
+    rpm = min(10, meta["rpm"])
+    fields, rows, _ = guard.fetch(name, dict(start_date=ymd(START), end_date=last,
+                                             limit=1, offset=0), fields="", rpm=rpm)
+    if len(rows) != 1 or "trade_date" not in fields or len(fields) != len(rows[0]):
+        raise RelayError("incomplete_range")
+    anchor = str(rows[0][fields.index("trade_date")])
+    if not (len(anchor) == 8 and anchor.isdigit() and ymd(START) <= anchor < first):
+        raise RelayError("incomplete_range")
+    try:
+        next_day = ymd(date.fromisoformat(anchor) + timedelta(days=1))
+    except ValueError:
+        raise RelayError("scope_date") from None
+    for params in (dict(start_date=next_day,
+                        end_date=last), dict(trade_date=req.dates[len(req.dates)//2])):
+        _, rows, more = guard.fetch(name, dict(params, limit=1, offset=0), fields="", rpm=rpm)
+        if rows or more:
+            raise RelayError("incomplete_range")
+
+
 def publish_pages(store, guard, req, meta):
     fields, buckets, pages = collect(guard, req, meta)
     job = req.job
     if not buckets:
-        raise RelayError("incomplete_range")
+        if job.name not in LENDING or len(req.dates) < 5:
+            raise RelayError("incomplete_range")
+        client = getattr(guard, "client", guard)
+        tracking = getattr(client, "track_pages", False) is True
+        if tracking:
+            client.track_pages = False
+        try:
+            confirm_quiet(guard, req, meta)
+        finally:
+            if tracking:
+                client.track_pages = True
+        # A checked empty never creates a data head or extends actual dates.
+        for i in range(0, len(req.dates), 64):
+            empty = [history_write.pack(day, job.variant, (), ()) for day in req.dates[i:i + 64]]
+            history_write.commit(store, guard, job, empty, pages + 3)
+        return "no_event"
     validate_fields(job, fields)
+    if job.name in replay.RULES and not set(meta["columns"]).issubset(fields):
+        raise RelayError("fields")
     if job.name in {"bak_daily", "stk_account"} and not set(meta["columns"]).issubset(fields):
         raise RelayError("fields")
     pos = {col: i for i, col in enumerate(fields)}
@@ -162,9 +261,31 @@ def publish_pages(store, guard, req, meta):
         buckets = {d: buckets[d] for d in req.dates if d in buckets}
         if not buckets:
             raise RelayError("incomplete_range")
-    if (req.kind == "market_pages" or job.name == "daily_info") and set(buckets) != set(req.dates):
+    strict = (req.kind == "market_pages" or job.name == "daily_info" or
+              job.name in SESSIONS and job.name not in LENDING)
+    if strict and set(buckets) != set(req.dates):
         raise RelayError("incomplete_range")
+    if job.name in {"sw_daily", "index_dailybasic", "moneyflow_dc", "idx_factor_pro",
+                    "margin_secs", "sz_daily_info", "moneyflow_ind_dc", "moneyflow_cnt_ths",
+                    "moneyflow_ind_ths"}:
+        if "ts_code" not in pos:
+            raise RelayError("fields")
+        counts = list(map(len, buckets.values()))
+        if min(counts) < max(counts) * 0.8:
+            raise RelayError("incomplete_range")
     for day, rows in buckets.items():
+        if job.name in SESSIONS or job.name == "vix_index":
+            keys = {"margin": ("exchange_id",), "moneyflow_ind_dc": ("ts_code", "content_type"),
+                    "slb_sec_detail": ("ts_code", "tenor")}.get(job.name)
+            if not keys:
+                keys = ("ts_code",) if "ts_code" in pos else ("trade_date",)
+            if not set(keys).issubset(pos):
+                raise RelayError("fields")
+            identities = {tuple(r[pos[k]] for k in keys) for r in rows}
+            if len(identities) != len(rows) or any(v in (None, "") for key in identities for v in key):
+                raise RelayError("duplicate_key")
+            if job.name == "sw_daily" and len(rows) < 30:
+                raise RelayError("incomplete_range")
         if req.kind == "market_pages" or job.name in {"index_global", "daily_info"}:
             if "ts_code" not in pos:
                 raise RelayError("fields")

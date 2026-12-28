@@ -1,0 +1,148 @@
+"""Contract tests for adaptive windows, thin tails and daily collateral."""
+from contextlib import closing
+from datetime import date
+from unittest.mock import Mock
+
+import pytest
+from offlineDataManager.scripts.service.relay_sync import (
+    history as h, history_batch as b, financial_history as fh, plan,
+)
+from offlineDataManager.scripts.service.relay_sync.store import Job, Store, read_range
+
+CAT = h.catalog()
+
+
+def make_req(store, name, day, end, width=366):
+    first = h.Request(Job(name, day, {"trade_date": day}), "trade_date", (day,), "daily_date")
+    return b.paged(store, first, end, width, {})
+
+
+def test_multi_year_dates_stop_at_cold_boundary_and_existing_day(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "calendar", lambda _, a, z: (set(fh.dates(h.ymd(a), h.ymd(z))), []))
+    with closing(Store(tmp_path)) as store:
+        end = date(2026,1,7)
+        name = "margin_mkt_d"
+        store.record(Job(name, "20211130", {}), "no_event")
+        req = make_req(store, name, "20251231", end, 4000)
+        assert req.job.params == dict(start_date="20211201", end_date="20251231")
+        assert len(make_req(store, name, "20251231", end, 550).dates) == 550
+        assert make_req(store, name, "20260105", end, 4000).dates[-1] == "20260101"
+
+
+def test_density_targets_three_pages_and_keeps_existing_dates(tmp_path, monkeypatch):
+    with closing(Store(tmp_path)) as store:
+        name = "sw_daily"
+        for d in ("20251201", "20251202"):
+            store.save(Job(name, d, {}), ["ts_code"], [[str(i)] for i in range(440)], 1)
+        assert b.target_days(store.db,name,"20251203",366) == 26
+        assert b.target_days(store.db,name,"20251203",10) == 10
+        assert b.target_days(store.db,"moneyflow_dc","20251203",366) == 8
+
+
+def test_index_dailybasic_requires_dates_and_explicit_bounds(tmp_path, monkeypatch):
+    days = set(fh.dates("20260105", "20260107"))
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, "index_dailybasic", "20260105", date(2026,1,7))
+        assert req.job.params == dict(trade_date="20260105,20260107",
+                                      start_date="20260105", end_date="20260107")
+        fields = ["ts_code", "trade_date", "total_mv"]
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, [["A", "20260108", 3]], False
+        with pytest.raises(h.RelayError, match="scope_date"):
+            b.publish_pages(store, guard, req, h.replay.meta(req.job.name))
+        guard.fetch.return_value = fields, [["A", d, 3] for d in days], False
+        b.publish_pages(store, guard, req, h.replay.meta(req.job.name))
+        assert store.db.execute("SELECT count(*) FROM heads").fetchone()[0] == 3
+
+
+@pytest.mark.parametrize("failure", ["empty_anchor","recent_anchor","nonempty_tail","midpoint",None])
+def test_empty_lending_needs_last_data_and_spot_verification(tmp_path, monkeypatch, failure):
+    days = set(fh.dates("20260101", "20260228"))
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, "slb_sec", "20260106", date(2026,2,28))
+        assert len(req.dates) == len(days)
+        empty = [], [], False
+        historic = ["trade_date"], [["20240930"]], True
+        recent = ["trade_date"], [["20260113"]], False
+        guard = Mock(fast_history=True)
+        guard.client.track_pages = True
+        responses = [empty, historic, empty, empty]
+        if failure:
+            i = {"empty_anchor":1, "recent_anchor":1, "nonempty_tail":2, "midpoint":3}[failure]
+            responses[i] = empty if failure == "empty_anchor" else recent
+        guard.fetch.side_effect = responses
+        if failure:
+            with pytest.raises(h.RelayError, match="incomplete_range"):
+                b.publish_pages(store, guard, req, h.replay.meta(req.job.name))
+            assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        else:
+            assert b.publish_pages(store, guard, req, h.replay.meta(req.job.name)) == "no_event"
+            assert guard.fetch.call_args_list[2].args[1]["start_date"] == "20241001"
+            assert store.db.execute("SELECT count(*) FROM events WHERE state='no_event'").fetchone()[0] == len(days)
+            assert not store.db.execute("SELECT 1 FROM heads").fetchone()
+        assert guard.client.track_pages is True
+
+
+@pytest.mark.parametrize("failure", ["gap","tail","duplicate"])
+def test_reject_partial_or_duplicate_market_ranges(tmp_path, monkeypatch, failure):
+    days = ["20260105","20260106"]
+    monkeypatch.setattr(b, "calendar", lambda *_: (set(days), []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, "moneyflow_dc", days[0], date(2026,1,6))
+        fields = ["ts_code","trade_date","net_amount"]
+        rows = [[c, d, 1] for d in days for c in ("A","B","C")]
+        if failure == "duplicate":
+            rows[-1] = ["A", days[1], 2]
+        else:
+            rows = rows[:3 if failure=="gap" else 4]
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, rows, False
+        with pytest.raises(h.RelayError, match="incomplete_range|duplicate_key"):
+            b.publish_pages(store, guard, req, CAT["moneyflow_dc"])
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+
+
+def test_paired_collateral_preserves_code_date_and_market_calendar(tmp_path, monkeypatch):
+    codes = ["000001.SZ", "600519.SH"]
+    end = date(2026,1,6)
+    monkeypatch.setattr(h.supplement, "scopes", lambda *_: [(c,"20250101","99991231") for c in codes])
+    monkeypatch.setattr(plan, "calendar", lambda *_: ({"20251231","20260105","20260106"}, []))
+    with closing(Store(tmp_path)) as store:
+        name = "margin_coll"
+        q = fh.Plan(store.db, name, end)
+        req = q.next()
+        guard = Mock(fast_history=True)
+        fields = ["ts_code","trade_date","qty","guar_ratio"]
+        guard.fetch.return_value = fields, [[c,d,1,3] for c in codes for d in ("20251231","20260106")], False
+        fh.execute(store,guard,req,CAT[name],q,{})
+        assert guard.fetch.call_args.args[1]["limit"] == 6000
+        assert guard.fetch.call_args.args[1]["ts_code"] == ",".join(codes)
+        assert not fh.Plan(store.db, name, end).next()
+        frame = read_range(name, "20251231", "20260106", codes[0], root=store.root)
+        assert frame.ts_code.tolist() == [codes[0]]*2
+        assert frame.attrs["no_event_days"] == ["20260105"]
+        assert store.db.execute("SELECT count(*) FROM financial_windows").fetchone()[0] == 6
+
+
+def test_collateral_combines_more_short_histories_without_losing_issuers(tmp_path, monkeypatch):
+    stocks = [(f"{i:06}.SZ","20150101" if i < 4 else "20260101","99991231") for i in range(44)]
+    monkeypatch.setattr(h.supplement,"scopes",lambda *_: stocks)
+    with closing(Store(tmp_path)) as store:
+        q = fh.Plan(store.db,"margin_coll",date(2026,12,28))
+        groups = list(q.todo)
+        assert [len(batch) for batch in groups] == [2,2,24,16]
+        assert [s[0] for batch in groups for s in batch] == [s[0] for s in stocks]
+
+
+def test_margin_only_uses_consecutive_legacy_holes(tmp_path, monkeypatch):
+    days = set(fh.dates("20260102","20260108"))
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    monkeypatch.setattr(h.replay, "legacy_audit", lambda: {})
+    monkeypatch.setattr(h.replay, "gaps_from_audit",
+                        lambda _: {"margin": ["20260102","20260107","20260108"]})
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, "margin", "20260108", date(2026,1,8))
+        assert req.dates == ("20260108", "20260107")
+        assert make_req(store,"margin","20260106",date(2026,1,8)) is None

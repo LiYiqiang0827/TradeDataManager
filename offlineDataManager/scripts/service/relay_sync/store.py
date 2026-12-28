@@ -200,9 +200,19 @@ def read_range(api, start_date, end_date, variant="", *, as_of=None, root=None):
         if state == "ok":
             ever_ok.add(day)
     if windows:
-        from .financial_history import dates
+        from .financial_history import dates, parse
+        sessions = None
+        if api == "margin_coll":
+            from .plan import calendar
+            sessions, gaps = calendar(Path(root).parent / "db_cn_basic.db",
+                                      parse(min(lo for lo, _, _ in windows)),
+                                      parse(max(hi for _, hi, _ in windows)))
+            if gaps:
+                raise RelayError("calendar_gap")
         for lo, hi, stamp in windows:
             for day in dates(lo, hi):
+                if sessions is not None and day not in sessions:
+                    continue
                 if api == "stk_rewards" and day[4:] not in {"0331", "0630", "0930", "1231"}:
                     continue
                 # Preserve individual failures and all previously accepted rows.

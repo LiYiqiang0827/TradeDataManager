@@ -37,6 +37,9 @@ def _archive(store, name, objects):
 
 
 def _windows(db, job, windows, stamp, pages):
+    if job.name == "margin_coll":
+        db.execute("""CREATE INDEX IF NOT EXISTS collateral_dates
+                      ON events(variant,day) WHERE api='margin_coll'""")
     db.execute("""CREATE TABLE IF NOT EXISTS financial_windows(
         api TEXT, variant TEXT, lo TEXT, hi TEXT, checked_at TEXT, pages INTEGER,
         PRIMARY KEY(api,variant,lo,hi)) WITHOUT ROWID""")
