@@ -86,6 +86,7 @@ SESSIONS = {
     "sw_daily": 60, "sz_daily_info": 366, "moneyflow_cnt_ths": 60,
     "moneyflow_ind_dc": 18, "moneyflow_ind_ths": 270, "moneyflow_mkt_dc": 366,
     "slb_len": 366, "slb_len_mm": 100, "slb_sec": 12, "slb_sec_detail": 10,
+    "limit_step": 180, "limit_cpt_list": 145, "stk_shock": 150,
 }
 LONG_SPAN = {"margin_mkt_d": 4000, "moneyflow_mkt_dc": 3000, "slb_len": 5000}
 DISCLOSURES = {"repurchase": 180, "stk_holdernumber": 75, "stk_managers": 120}
@@ -280,13 +281,17 @@ def publish_pages(store, guard, req, meta):
     for day, rows in buckets.items():
         if job.name in SESSIONS or job.name == "vix_index":
             keys = {"margin": ("exchange_id",), "moneyflow_ind_dc": ("ts_code", "content_type"),
-                    "slb_sec_detail": ("ts_code", "tenor")}.get(job.name)
+                    "slb_sec_detail": ("ts_code", "tenor"),
+                    "stk_shock": ("ts_code", "period", "reason")}.get(job.name)
             if not keys:
                 keys = ("ts_code",) if "ts_code" in pos else ("trade_date",)
             if not set(keys).issubset(pos):
                 raise RelayError("fields")
             identities = {tuple(r[pos[k]] for k in keys) for r in rows}
-            if len(identities) != len(rows) or any(v in (None, "") for key in identities for v in key):
+            # A security can have multiple notices on one day. Some bonds
+            # have no reason text. Preserve it as returned, as on exact days.
+            required = 1 if job.name == "stk_shock" else len(keys)
+            if len(identities) != len(rows) or any(v in (None, "") for key in identities for v in key[:required]):
                 raise RelayError("duplicate_key")
             if job.name == "sw_daily" and len(rows) < 30:
                 raise RelayError("incomplete_range")

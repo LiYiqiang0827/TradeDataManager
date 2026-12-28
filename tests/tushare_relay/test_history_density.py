@@ -203,3 +203,31 @@ def test_single_gap_does_not_force_all_following_dates_through_day_pool(tmp_path
         h.run(store, SimpleNamespace(fast_history=True), tmp_path, report,
               limit=1, ordered=True, targets=iter(()))
         assert queue.width > 1
+
+
+@pytest.mark.parametrize("name,fields,extra", [
+    ("limit_step", ["nums"], [2]),
+    ("limit_cpt_list", ["name", "up_nums"], ["板块", 7]),
+    ("stk_shock", ["period", "reason"], ["20260105-20260106", None]),
+])
+def test_event_sessions_validate_full_range_before_publish(tmp_path, monkeypatch, name, fields, extra):
+    days = ["20260105", "20260106", "20260107"]
+    monkeypatch.setattr(b, "calendar", lambda *_: (set(days), []))
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, name, days[-1], date(2026,1,7))
+        assert req.job.params == {"start_date": days[0], "end_date": days[-1]}
+        cols = ["ts_code", "trade_date", *fields]
+        rows = [["A", day, *extra] for day in days]
+        meta = CAT.get(name) or h.replay.meta(name)
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = cols, rows[1:], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            b.publish_pages(store, guard, req, meta)
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        guard.fetch.return_value = cols, [*rows, ["A", days[0], *extra[:-1], 99]], False
+        if name != "stk_shock":
+            with pytest.raises(h.RelayError, match="duplicate_key"):
+                b.publish_pages(store, guard, req, meta)
+            guard.fetch.return_value = cols, rows, False
+        assert b.publish_pages(store, guard, req, meta) == "ok"
+        assert store.db.execute("SELECT count(*),sum(n) FROM events").fetchone() == (3, 4 if name == "stk_shock" else 3)
