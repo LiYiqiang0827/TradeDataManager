@@ -340,6 +340,31 @@ def collect_themes(store, guard, req, meta):
     return fields, {d: rows for d, rows in buckets.items() if d in opened}, pages
 
 
+def _missing_ranks(job, pos, buckets):
+    """Keep malformed Stock Connect rankings separate from complete days."""
+    if job.name != "ggt_top10":
+        return set()
+    if not {"market_type", "rank", "ts_code"}.issubset(pos):
+        raise RelayError("fields")
+    rejected = set()
+    for day, rows in buckets.items():
+        exact = replace(job, day=day, params={"trade_date": day})
+        for row in rows:
+            try:
+                check(exact, pos, row)
+            except RelayError as exc:
+                if exc.kind != "key_rank":
+                    raise
+                rejected.add(day)
+    return rejected
+
+
+def _rank_text(value):
+    # In a mixed page with nulls the relay sends integral ranks as 1.0.
+    # Compare without rounding or changing the original published payload.
+    return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+
+
 def publish_pages(store, guard, req, meta):
     job = req.job
     if job.name == "kpl_concept":
@@ -412,7 +437,10 @@ def publish_pages(store, guard, req, meta):
     group = GROUP_FIELD.get(job.name)
     if group and (not job.variant or job.params.get(group) != job.variant or group not in pos):
         raise RelayError("fields")
+    rejected = _missing_ranks(job, pos, buckets)
     for day, rows in buckets.items():
+        if day in rejected:
+            continue
         if group and any(row[pos[group]] != job.variant for row in rows):
             raise RelayError("scope_" + group)
         if job.name in SESSIONS or job.name == "vix_index":
@@ -436,8 +464,9 @@ def publish_pages(store, guard, req, meta):
                 # The same stock can rank in both markets. A page boundary
                 # may split a ranking, so verify it only after reassembly.
                 markets = {m for m, _ in identities}
+                rank_text = _rank_text if job.name == "ggt_top10" else str
                 if (len(markets) > 2 or len(rows) != 10 * len(markets)
-                        or any({str(rank) for m, rank in identities if m == market}
+                        or any({rank_text(rank) for m, rank in identities if m == market}
                                != {str(i) for i in range(1, 11)} for market in markets)
                         or len({(r[pos["market_type"]], r[pos["ts_code"]]) for r in rows}) != len(rows)):
                     raise RelayError("incomplete_range")
@@ -456,6 +485,13 @@ def publish_pages(store, guard, req, meta):
             exact = replace(job, day=day, params={req.key: day})
             for row in rows:
                 check(exact, pos, row)
+    if rejected:
+        # Only after all pages and other days pass validation. Keep the
+        # source response for review, never create a head or a no_event.
+        for day in sorted(rejected):
+            guard.check()
+            store.isolate(replace(job, day=day), fields, buckets[day], pages, "rank")
+        req = replace(req, dates=tuple(d for d in req.dates if d not in rejected))
     # Check for pause/rotation between publication chunks of a long event
     # feed. Every committed day is a durable restart point.
     for i in range(0, len(req.dates), 64):
@@ -463,4 +499,4 @@ def publish_pages(store, guard, req, meta):
         chunk = [history_write.pack(day, job.variant, fields, buckets.get(day))
                  for day in req.dates[i:i + 64]]
         history_write.commit(store, guard, job, chunk, pages)
-    return "ok"
+    return "quarantine_rank" if rejected else "ok"

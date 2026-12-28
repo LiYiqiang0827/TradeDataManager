@@ -579,14 +579,18 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                 blank_review = paged and state == "empty" and job.name in history_batch.EMPTY_REVIEW
                 exact_blank = state == "no_event" and (
                     job.name in history_batch.POSITIVE_ONLY or job.name in {"limit_list_ths", "limit_list", "kpl_concept"})
-                if (sequence and (state == "ok" or blank_review or exact_blank)
+                # Missing ranks are date-local. A durable rejection is skipped
+                # by ready(), so continue with the next unattempted window.
+                rank_gap = (fast and job.name == "ggt_top10"
+                            and state in {"key_rank", "quarantine_rank"})
+                if (sequence and (state == "ok" or blank_review or exact_blank or rank_gap)
                         and job.name in history_batch.PAGED and sequence.width < ceiling):
                     # Retry a larger gap after the problematic dates have
                     # passed. One empty stretch must not pin a lane to 1 day.
                     sequence.width = min(ceiling, max(12, sequence.width * 2))
                 if state == "transient" and targets is not None and job.name not in replanned:
                     replanned.add(job.name)
-                elif not blank_review and state not in {"ok", "no_event"}:
+                elif not (blank_review or rank_gap) and state not in {"ok", "no_event"}:
                     denied.add(job.name)
                     if sequence:
                         report["blocked"][job.name] = state

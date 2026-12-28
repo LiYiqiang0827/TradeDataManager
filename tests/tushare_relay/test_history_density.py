@@ -711,3 +711,57 @@ def test_connect_holdings_and_prices_require_unique_keys(tmp_path, monkeypatch, 
         assert b.publish_pages(store, guard, req, CAT[name]) == "ok"
         assert guard.fetch.call_args.args[1]["limit"] == limit
         assert {r[0] for r in store.db.execute("SELECT day FROM events")} == opened
+
+
+def test_ggt_missing_rank_stays_isolated_after_pagination(tmp_path, monkeypatch):
+    days = ["20260105", "20260106", "20260107"]
+    monkeypatch.setattr(b, "calendar", lambda *_: (set(days), []))
+    name = "ggt_top10"
+    fields = list(CAT[name]["columns"])
+    data = [[dict(trade_date=day, ts_code=str(i), market_type=m,
+                  rank=None if day == days[0] and m == "4" and i > 6 else float(i)).get(f, 1)
+             for f in fields] for day in days[:2] for m in ("2", "4") for i in range(1, 11)]
+    guard = Mock(fast_history=True)
+    with closing(Store(tmp_path)) as store:
+        req = make_req(store, name, days[-1], date(2026, 1, 7))
+        # A malformed next day must still abort the batch before any writes.
+        data[-1][fields.index("rank")] = 9.5
+        guard.fetch.return_value = fields, data, False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            b.publish_pages(store, guard, req, CAT[name])
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        data[-1][fields.index("rank")] = 10.0
+        guard.fetch.side_effect = [(fields, data[:18], True), (fields, data[18:], False)]
+        assert b.publish_pages(store, guard, req, CAT[name]) == "quarantine_rank"
+        assert guard.fetch.call_args.args[1]["offset"] == 18
+        assert list(store.db.execute("SELECT day FROM heads")) == [(days[1],)]
+        assert list(store.db.execute(
+            "SELECT day,state,n,pages,digest IS NOT NULL FROM events ORDER BY day")) == [
+                (days[0], "quarantine_rank", 20, 2, 1), (days[1], "ok", 20, 2, 1)]
+        assert make_req(store, name, days[-1], date(2026, 1, 7)) is None
+
+
+def test_ggt_rank_gaps_do_not_retire_fast_lane(tmp_path, monkeypatch):
+    from collections import Counter
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(h.HistoryGuard, "check", lambda _: None)
+    monkeypatch.setattr(h, "is_running", lambda *a: False)
+    monkeypatch.setattr(h, "quota", lambda *a: dict(supplement_remaining=100, gates=[]))
+    name = "ggt_top10"
+    days = iter(("20260108", "20260107", "20260105"))
+    def planned(self, store, clock, denied, report, **kwargs):
+        assert name not in denied
+        day = next(days)
+        job = Job(name, day, {"trade_date": day})
+        return [h.Request(job, "trade_date", (day,), "event_pages" if day == "20260107" else "main")]
+    monkeypatch.setattr(h.ordered_history.Queue, "next", planned)
+    monkeypatch.setattr(b, "publish_pages", Mock(return_value="quarantine_rank"))
+    monkeypatch.setattr(h, "execute", Mock(side_effect=[h.RelayError("key_rank"), "ok"]))
+    with closing(Store(tmp_path)) as store:
+        store.db.execute("INSERT INTO settings VALUES ('first_day','20260109')")
+        report = dict(outcomes=Counter())
+        assert h.run(store, SimpleNamespace(fast_history=True), tmp_path, report, limit=3,
+                     ordered=True, targets=iter(())) == "limited"
+        assert report["outcomes"] == {"key_rank": 1, "quarantine_rank": 1, "ok": 1}
+        assert store.db.execute("SELECT day,state FROM events").fetchone() == ("20260108", "key_rank")
