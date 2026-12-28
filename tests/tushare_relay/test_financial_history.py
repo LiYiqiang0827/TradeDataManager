@@ -246,3 +246,19 @@ def test_vip_large_page_recovers_old_ceiling_only_once(tmp_path, monkeypatch):
         assert queued(True)[0].job.params == job.params
         store.record(job, "page_limit", pages=400)
         assert not queued(True)
+
+
+def test_wide_express_batch_detects_silent_code_cutoff(tmp_path, monkeypatch):
+    stocks = [(f"{i:06}.SZ", "20251201", "99991231") for i in range(1100)]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, "express", stocks)
+        req = queue.next()
+        assert len(req.spans) == 1100
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = FIELDS, [
+            [s[0],"20251230","20250930","a"] for s in stocks[:500]], False
+        guard.fetch.side_effect = [guard.fetch.return_value, ([], [], False)]
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            fh.execute(store, guard, req, CAT["express"], queue, {})
+        assert not fh.has_windows(store.db)
+        assert queue.split(req) and len(queue.next().spans) == 550

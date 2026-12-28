@@ -12,8 +12,8 @@ from .store import CST, Job, now
 from .transport import RelayError
 
 # Leave room for amendments. Dense series keep smaller issuer groups.
-WIDTH = dict(income=100, balancesheet=100, cashflow=100, fina_audit=500,
-             forecast=300, express=500, fina_indicator=60, fina_mainbz=30, stk_rewards=10)
+WIDTH = dict(income=100, balancesheet=100, cashflow=100, fina_audit=400,
+             forecast=300, express=1100, fina_indicator=60, fina_mainbz=30, stk_rewards=6)
 CHUNK = 12
 DAY = timedelta(days=1)
 
@@ -193,6 +193,11 @@ def execute(store, guard, req, meta, plan, report):
                 raise RelayError("scope_date") from None
             for row in rows:
                 by_code[row[pos]][day].append(row)
+    if len(req.spans) > 500 and by_code and all(
+            c not in by_code for c, _, _ in req.spans[500:]):
+        # A relay may only process the first 500 symbols. Retry as smaller
+        # groups rather than issuing hundreds of single-security probes.
+        raise RelayError("incomplete_range")
     unresolved, ready = [], []
     total = 0
     for code, lo, hi in req.spans:
