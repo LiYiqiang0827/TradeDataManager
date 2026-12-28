@@ -54,6 +54,29 @@ def test_parallel_claims_reports_and_serial_publication(tmp_path, monkeypatch):
         assert store.db.execute("SELECT count(*) FROM published").fetchone()[0] == 20
 
 
+@pytest.mark.parametrize("fast, shared, limit, minutes", [
+    (True, True, None, 50),
+    (False, True, None, 25),
+    (True, False, None, 25),
+    (True, True, 1, 25),
+])
+def test_parallel_pass_deadline_and_pause(tmp_path, monkeypatch, fast, shared, limit, minutes):
+    from types import SimpleNamespace
+
+    # Stop at the first guard. Neither a longer pass nor a short manual
+    # invocation may skip a pause to start planning or reserve any quota.
+    monkeypatch.setattr(h, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(h.Guard, "check", lambda self: None)
+    (tmp_path / "history.pause").touch()
+    client = SimpleNamespace(fast_history=fast)
+    with pytest.raises(h.RelayError, match="deferred"):
+        h.run(SimpleNamespace(root=tmp_path), client, tmp_path, {}, limit=limit,
+              ordered=True, targets=iter(()) if shared else None)
+    assert client.before_reserve.__self__.until == 100 + minutes * 60
+    with pytest.raises(h.RelayError, match="deferred"):
+        client.before_reserve()
+
+
 def test_local_bars_never_request_or_consume_quota(tmp_path, monkeypatch):
     sources = {name for _,name in h.ordered_history.Targets()}
     assert len(sources) == 240 and not (sources & tr.LOCAL_BARS)

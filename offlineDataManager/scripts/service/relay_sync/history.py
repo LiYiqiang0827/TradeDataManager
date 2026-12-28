@@ -421,7 +421,11 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
     if ordered:
         report.update(mode="ordered", fast=fast, coverage={}, extended={})
     meta = catalog()
-    deadline = time.monotonic() + 25 * 60
+    # A parallel restart idles every lane during launchd's interval and
+    # the full cross-volume preflight. Amortize both over a longer pass.
+    # The per-request pause, disk, quota and daily guards still run.
+    parallel = fast and targets is not None and limit is None
+    deadline = time.monotonic() + (50 if parallel else 25) * 60
     guard = HistoryGuard(client, store.root, control, deadline, report)
     denied = set()
     replanned = set()
