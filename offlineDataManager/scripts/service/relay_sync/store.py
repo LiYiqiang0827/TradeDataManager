@@ -185,12 +185,28 @@ def read_range(api, start_date, end_date, variant="", *, as_of=None, root=None):
             AND (? IS NULL OR checked_at<=?) ORDER BY id DESC""",
             (api, variant, start, end, as_of, as_of),
         ).fetchall()
+        windows = []
+        if variant and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                  "AND name='financial_windows'").fetchone():
+            windows = db.execute("""
+                SELECT max(lo,?),min(hi,?),checked_at FROM financial_windows
+                WHERE api=? AND variant=? AND hi>=? AND lo<=?
+                AND (? IS NULL OR checked_at<=?) ORDER BY checked_at DESC""",
+                (start, end, api, variant, start, end, as_of, as_of)).fetchall()
     latest = {}
     ever_ok = set()
     for day, state, checked_at in rows:
         latest.setdefault(day, (state, checked_at))
         if state == "ok":
             ever_ok.add(day)
+    if windows:
+        from .financial_history import dates
+        for lo, hi, stamp in windows:
+            for day in dates(lo, hi):
+                if api == "stk_rewards" and day[4:] not in {"0331", "0630", "0930", "1231"}:
+                    continue
+                # Preserve individual failures and all previously accepted rows.
+                latest.setdefault(day, ("no_event", stamp))
     available = sorted(ever_ok)
     no_event = [day for day, (state, _) in sorted(latest.items())
                 if state == "no_event" and day not in ever_ok]

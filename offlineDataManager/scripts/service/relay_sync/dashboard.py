@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,6 +48,7 @@ def targets(offline, cutoff):
     opened = sorted(days)
     natural = [h.ymd(START + h.DAY * i) for i in range((cutoff - START).days + 1)]
     goals = {}
+    calendars = {}
     periods, _ = h.plan(META, sorted(h.PERIODS), cutoff, cutoff, START, path, [])
     for name in NAMES:
         if name in LOCAL_BARS:
@@ -65,7 +67,10 @@ def targets(offline, cutoff):
               name not in {"dc_concept_cons", "ccass_hold_detail"} and
               h.SPECS[name].calendar in {"SSE", "natural"}):
             spec = h.SPECS[name]
-            ds = supplement.period_dates(spec.kind, spec.calendar, cutoff, cutoff, opened)
+            key = spec.kind, spec.calendar
+            if key not in calendars:
+                calendars[key] = supplement.period_dates(*key, cutoff, cutoff, opened)
+            ds = calendars[key]
             variants = supplement.VARIANTS.get(name, ("", [""]))[1]
             unit = {"annual": "年", "monthly": "月", "report_period": "报告期",
                     "weekly": "周"}.get(spec.kind, "交易日" if spec.calendar == "SSE" else "自然日")
@@ -89,7 +94,106 @@ def _before(day, floor):
     )
 
 
-def rows_for(db, goals, legacy):
+@lru_cache(maxsize=8192)
+def _day_bit(day):
+    return 1 << (h.financial_history.parse(day) - START).days
+
+
+def _span_bits(lo, hi):
+    return (_day_bit(hi) << 1) - _day_bit(lo)
+
+
+class EventIndex:
+    """One writer per monitor. Only attempts are cached, never published versions.
+
+    Events are append-only. A bit per observed day for each api/variant avoids
+    retaining millions of Python objects for empty financial partitions.
+    """
+    def __init__(self):
+        self.tail = None
+        self.identity = None
+        self.bits = {}
+        self.statements = {}
+        self.issuers = set()
+        self.no_event = {}
+        self.errors = {}
+        self.last = {}
+
+    def refresh(self, db, identity=None):
+        columns = "id,api,day,variant,state,checked_at"
+        if self.tail and (identity != self.identity or tuple(db.execute(
+                f"SELECT {columns} FROM events WHERE id=?", (self.tail[0],)).fetchone() or ()) != self.tail):
+            self.__init__()
+        self.identity = identity
+        cursor = self.tail[0] if self.tail else 0
+        try:
+            for event in db.execute(f"SELECT {columns} FROM events WHERE id>? ORDER BY id", (cursor,)):
+                _, name, day, var, state, at = event
+                self.tail = tuple(event)
+                if day < "2015" or var.lower().startswith(("manual-", "extra-")):
+                    continue
+                self.last[name] = max(at, self.last.get(name, ""))
+                group = name, var
+                key = name, day, var
+                if name in h.financial_history.WIDTH and var and state in ("ok", "no_event"):
+                    if state == "ok":
+                        self.issuers.add(group)
+                    if name not in {"fina_indicator", "stk_rewards"}:
+                        self.statements[group] = self.statements.get(group, 0) | _day_bit(day)
+                if state == "no_event":
+                    if day not in self.bits:
+                        self.bits[day] = 1 << len(self.bits)
+                    self.no_event[group] = self.no_event.get(group, 0) | self.bits[day]
+                elif group in self.no_event:
+                    self.no_event[group] &= ~self.bits.get(day, 0)
+                if state in ("ok", "no_event"):
+                    self.errors.pop(key, None)
+                else:
+                    self.errors[key] = state, at
+        except Exception:
+            self.__init__()
+            raise
+
+    def apply_statements(self, db, rows, cutoff):
+        """Count a company only after its full listed interval has been checked."""
+        end = h.ymd(cutoff)
+        stocks = supplement.scopes("income", db, {}, end)
+        if not stocks:
+            return
+        goal = {code: _span_bits(max(lo, h.ymd(START)), min(hi, end))
+                for code, lo, hi in stocks if max(lo, h.ymd(START)) <= min(hi, end)}
+        spans = self.statements.copy()
+        if h.financial_history.has_windows(db):
+            for name, code, lo, hi, stamp in db.execute(
+                    "SELECT api,variant,lo,hi,checked_at FROM financial_windows"):
+                if name in rows:
+                    key = name, code
+                    spans[key] = spans.get(key, 0) | _span_bits(lo, hi)
+                    rows[name]["last"] = max(rows[name]["last"], stamp)
+        for name in h.financial_history.WIDTH:
+            if name not in rows:
+                continue
+            completed = [(name, code) for code, mask in goal.items()
+                         if spans.get((name, code), 0) & mask == mask]
+            rows[name].update(unit="只股票", goal=len(goal), checked=len(completed),
+                              hits=sum(k in self.issuers for k in completed))
+
+    def apply_empty(self, goals, rows):
+        masks = {}
+        for (name, var), mask in self.no_event.items():
+            if name not in rows:
+                continue
+            rows[name]["empty"] += mask.bit_count()
+            if name in goals and var in goals[name][1]:
+                if name not in masks:
+                    masks[name] = sum(self.bits.get(d, 0) for d in goals[name][0])
+                rows[name]["checked"] += (mask & masks[name]).bit_count()
+
+
+def rows_for(db, goals, legacy, events=None):
+    if events is None:
+        events = EventIndex()
+        events.refresh(db)
     bounds = read_bounds(db)
     goals = goals.copy()
     rows = {}
@@ -113,7 +217,7 @@ def rows_for(db, goals, legacy):
             start, end = old["first"], old["last"]
         rows[name] = dict(api=name, title=meta["title"], index=index, goal=len(dates)*len(variants),
                           unit=unit, count=0, rows=0, empty=0, checked=0, hits=0, errors=0,
-                          start=start, end=end, last="", error="", dates=[], page=page, doc=doc, calls=0,
+                          start=start, end=end, last=events.last.get(name, ""), error="", dates=[], page=page, doc=doc, calls=0,
                           legacy=old.get("rows"), since=floor, snapshot=snapshot,
                           startMethod=bounds.get(name, {}).get("method") or strategy(name, meta)[0],
                           startState=bounds.get(name, {}).get("state", ""),
@@ -124,40 +228,47 @@ def rows_for(db, goals, legacy):
         SELECT day FROM events WHERE api='bak_basic' AND variant='' AND state='empty'
         AND day < (SELECT max(day) FROM heads WHERE api='bak_basic' AND variant='')
         GROUP BY day HAVING count(*) >= 2""")}
-    # The last attempt may have failed with a good previous version still available.
-    for name, day, var, state, at, n in db.execute("""
-        SELECT l.api,l.day,l.variant,l.state,l.checked_at,p.n FROM latest l
-        LEFT JOIN heads h USING(api,day,variant)
-        LEFT JOIN events p ON p.id=h.event_id
-        WHERE l.day>='2015' AND l.variant NOT LIKE 'manual-%' AND l.variant NOT LIKE 'extra-%'"""):
+    # Use the heads in this read transaction. An error or no_event after
+    # publication never removes a valid version or counts that partition twice.
+    events.apply_empty(goals, rows)
+    failed_heads = set()
+    for name, day, var, n in db.execute("""
+        SELECT api,day,variant,n FROM published
+        WHERE day>='2015' AND variant NOT LIKE 'manual-%' AND variant NOT LIKE 'extra-%'"""):
         r = rows.get(name)
         if not r:
             continue
-        r["last"] = max(at, r["last"])
-        if n is not None:
-            r["rows"] += n
-            r["count"] += 1
-            if n > 0 and not r["snapshot"]:
-                r["start"] = min(r["start"] or day, day)
-                r["end"] = max(r["end"], day)
-        elif state == "no_event":
-            r["empty"] += 1
-        if (name == "bak_basic" and not var and state == "empty" and n is None
-                and day in reviewed and day in goals.get(name, ((),))[0]):
-            r["checked"] += 1
-            continue
-        if state not in ("ok", "no_event") and not (
-                state == "empty" and n is None and _before(day, r["since"])):
-            r["errors"] += 1
-            if len(r["dates"]) < 12 and day not in r["dates"]:
-                r["dates"].append(day)
-            if at > r.get("errorAt", ""):
-                r.update(errorAt=at, error=state)
+        r["rows"] += n
+        r["count"] += 1
+        if n > 0 and not r["snapshot"]:
+            r["start"] = min(r["start"] or day, day)
+            r["end"] = max(r["end"], day)
+        overlap = bool(events.no_event.get((name, var), 0) & events.bits.get(day, 0))
+        if overlap:
+            r["empty"] -= 1
+        if (name, day, var) in events.errors:
+            failed_heads.add((name, day, var))
         if r["goal"]:
             dates, variants, _ = goals[name]
             if day in dates and var in variants:
                 r["hits"] += int(bool(n))
-                r["checked"] += int(bool(n) or state == "no_event")
+                r["checked"] += int(bool(n) and not overlap)
+    for key, (state, at) in sorted(events.errors.items()):
+        name, day, var = key
+        r = rows.get(name)
+        if not r:
+            continue
+        if state == "empty" and key not in failed_heads:
+            if _before(day, r["since"]):
+                continue
+            if name == "bak_basic" and not var and day in reviewed and day in goals.get(name, ((),))[0]:
+                r["checked"] += 1
+                continue
+        r["errors"] += 1
+        if len(r["dates"]) < 12 and day not in r["dates"]:
+            r["dates"].append(day)
+        if at > r.get("errorAt", ""):
+            r.update(errorAt=at, error=state)
     return rows
 
 
@@ -220,7 +331,7 @@ def paging_15m(ledger, now, rows):
     return metrics(totals) if totals else None
 
 
-def snapshot(offline=OFFLINE, control=CONTROL):
+def snapshot(offline=OFFLINE, control=CONTROL, *, events=None):
     now = datetime.now(CST)
     cutoff = now.date() - timedelta(days=int((now.hour, now.minute) < (21, 30)))
     goals = targets(offline, cutoff)
@@ -238,7 +349,17 @@ def snapshot(offline=OFFLINE, control=CONTROL):
     prior = check.get("apis", {})
     with read_db(root/"catalog.sqlite3") as db, read_db(control/"relay_quota.sqlite3") as ledger:
         db.execute("BEGIN")
-        rows = rows_for(db, goals, legacy)
+        if events is None:
+            events = EventIndex()
+        info = (root / "catalog.sqlite3").stat()
+        events.refresh(db, (info.st_dev, info.st_ino))
+        rows = rows_for(db, goals, legacy, events)
+        events.apply_statements(db, rows, cutoff)
+        if locked:
+            for lane in status.get("lanes", [status]):
+                name = lane.get("api")
+                if name in h.financial_history.WIDTH and lane.get("active") and lane.get("batch_codes"):
+                    rows[name]["batchCodes"] = lane["batch_codes"]
         series = speeds(db, ledger, now, rows)
         paging = paging_15m(ledger, now, rows)
     gates = [g for g in q["gates"] if not g[0] or (parallel == 1 and g[0] == active)]
@@ -299,6 +420,37 @@ def snapshot(offline=OFFLINE, control=CONTROL):
                 daily=load(control/"daily.json").get("failed_or_unfinished"))
 
 
+class StatusCache:
+    """Coalesce requests without holding the HTTP lock during a cold rebuild."""
+    def __init__(self, executor):
+        self.executor = executor
+        self.events = EventIndex()
+        self.lock = Lock()
+        self.future = None
+        self.expiry = 0
+
+    def build(self):
+        # Start the TTL when the worker finishes, even for an unattended warm-up.
+        try:
+            result = json.dumps(snapshot(events=self.events), ensure_ascii=False).encode()
+            with self.lock:
+                self.payload = result
+                self.expiry = time.monotonic() + 3
+            return result
+        finally:
+            with self.lock:
+                self.future = None
+
+    def get(self, timeout=2):
+        with self.lock:
+            if time.monotonic() < self.expiry:
+                return self.payload
+            if self.future is None:
+                self.future = self.executor.submit(self.build)
+            future = self.future
+        return future.result() if wait([future], timeout=timeout).done else None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -307,13 +459,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") not in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}:
             return self.send_error(403)
         path = self.path.split("?")[0]
+        code = 200
         if path == "/api/status":
             try:
-                with self.server.lock:
-                    if time.monotonic() >= self.server.expiry:
-                        self.server.payload = json.dumps(snapshot(),ensure_ascii=False).encode()
-                        self.server.expiry = time.monotonic()+3
-                    data = self.server.payload
+                data = self.server.status.get()
+                if data is None:
+                    code, data = 202, b'{"preparing":true}'
             except Exception:
                 return self.send_error(503)
             mime = "application/json"
@@ -322,7 +473,7 @@ class Handler(BaseHTTPRequestHandler):
             mime = {"/":"text/html", "/app.js":"text/javascript", "/style.css":"text/css"}[path]
         else:
             return self.send_error(404)
-        self.send_response(200)
+        self.send_response(code)
         self.send_header("Content-Type",mime+"; charset=utf-8")
         self.send_header("Cache-Control","no-store")
         self.send_header("X-Content-Type-Options","nosniff")
@@ -334,9 +485,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    with ThreadingHTTPServer(("127.0.0.1",PORT),Handler) as server:
-        server.lock = Lock()
-        server.expiry = 0
+    with ThreadingHTTPServer(("127.0.0.1",PORT),Handler) as server, ThreadPoolExecutor(1) as executor:
+        server.status = StatusCache(executor)
+        server.status.get(timeout=0)
         server.serve_forever()
 
 

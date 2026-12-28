@@ -11,7 +11,7 @@ from .ordered_history import Targets
 from .store import Store, now
 from .transport import Client, HISTORY_CAP, HISTORY_RPM, RelayError
 
-LANES = 12
+LANES = 20
 _WRITE = Lock()
 
 

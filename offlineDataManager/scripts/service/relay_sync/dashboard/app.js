@@ -26,6 +26,7 @@ function renderLanes(s){
  return heading+'<div class="laneGrid'+(dense?' dense':'')+'">'+jobs.map(a=>
   '<button class="lane" data-job="'+a.api+'" title="'+esc(a.title)+' · '+esc(a.api)+'"><span class="flex"><strong>'+esc(a.title)+'</strong><b>'+(a.startState==="probing"?'探测中':a.goal?pct(a):fmt(a.count)+' 个分区')+'</b></span>'+
   '<span class="flex"><span class="laneIdentity"><span class="code">'+esc(a.api)+'</span>'+pageLabel(a.paging15m)+'</span><small>'+fmt(a.calls)+' 次/分　'+fmt(a.rateRows)+' 行/分</small></span>'+
+  (a.lastPage?'<span class="flex"><small title="最近一页返回行数 / 请求上限">上页 '+fmt(a.lastPage.rows)+' / '+fmt(a.lastPage.limit)+'</small><small>'+(a.batchCodes?fmt(a.batchCodes)+' 只/批':'offset '+fmt(a.lastPage.offset))+'</small></span>':'')+
   (a.goal?track(a):"")+'</button>').join("")+'</div>';
 }
 function renderSummary(){
@@ -116,12 +117,13 @@ function showDetail(){
  const fields=[["所属大类",data.groups[r.group].name],["核查进度",r.goal?fmt(r.checked)+" / "+fmt(r.goal)+" "+r.unit:"暂无可靠分母"],["已发布行数",fmt(r.rows)],["已发布分区",fmt(r.count)],["数据范围",rangeText(r)],["无事件分区",fmt(r.empty)],["异常或空返回",fmt(r.errors)],["当前请求量",r.calls+" 次/分"],["最近检查",time(r.last)]];
  const p=r.paging15m;
  fields.push(["分页 · 近15分钟",p?"利用率 "+pagePct(p):"暂无样本"]);
+ if(r.batchCodes)fields.push(["当前批量",fmt(r.batchCodes)+" 只股票"]);
  if(r.lastPage)fields.push(["最近一页","limit "+fmt(r.lastPage.limit)+"　offset "+fmt(r.lastPage.offset)+"　返回 "+fmt(r.lastPage.rows)+" 行"]);
  if(p)fields.push(["返回 / 请求上限合计",fmt(p.rows)+" / "+fmt(p.limit)+" 行"],
   ["满页 / 总页",fmt(p.full)+" / "+fmt(p.pages)],
   ["空首页 / 空尾页",fmt(p.empty)+" / "+fmt(p.emptyTail)+" 页"],
   ["平均每次请求",fmt(Math.round(p.avgRows*10)/10)+" 行"]);
- if(r.error)fields.push(["待核原因",({empty:"接口返回空数据",permission:"权限不足",page_overlap:"分页数据重叠",invalid:"参数或业务错误",schema:"字段结构不符",deferred:"等待续传",duplicate:"重复记录",quarantine_count:"数量校验未通过"})[r.error]||r.error]);
+ if(r.error)fields.push(["待核原因",({empty:"接口返回空数据",permission:"权限不足",page_overlap:"分页数据重叠",invalid:"参数或业务错误",schema:"字段结构不符",deferred:"等待续传",duplicate:"重复记录",security_backoff:"异常股票等待单独重试",quarantine_count:"数量校验未通过"})[r.error]||r.error]);
  if(r.dates?.length)fields.push(["待核分区示例",r.dates.map(date).join("、")]);
  if(r.internal!=null)fields.push(["启动前内盘 / 外盘",fmt(r.internal)+" / "+fmt(r.external)+" 个中转分区"]);
  if(r.originalKeys!=null)fields.push(["可复用的原库记录",fmt(r.originalKeys)+" 个代码与日期组合"]);
@@ -134,6 +136,12 @@ async function refresh(){
  if(busy)return; busy=true;
  try{
   const res=await fetch("/api/status",{cache:"no-store",signal:AbortSignal.timeout(12000)});
+  if(res.status===202){
+   $("sync").textContent="正在汇总 · 5 秒刷新";
+   $("warning").hidden=false;
+   $("warning").textContent=data?"正在重新核对历史记录，暂时显示上次结果。":"正在汇总历史记录，完成后自动显示。";
+   return;
+  }
   if(!res.ok)throw Error();
   data=await res.json();
   all=data.groups.flatMap((g,i)=>g.items.map(x=>({...x,group:i})));

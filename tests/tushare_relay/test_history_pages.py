@@ -79,7 +79,7 @@ def test_financial_pages_preserve_versions_and_empty_dates(tmp_path):
         assert req.key == "ann_date" and req.dates == DAYS[::-1]
         batch.publish_pages(store, guard, req, CAT["express_vip"])
         assert guard.fetch.call_args.args[1] == dict(start_date=DAYS[0], end_date=DAYS[2],
-                                                    offset=0, limit=3000)
+                                                    offset=0, limit=5000)
         assert sorted(store.db.execute("SELECT day,state,n FROM events")) == [
             (DAYS[0], "no_event", 0), (DAYS[1], "ok", 2), (DAYS[2], "no_event", 0)]
 

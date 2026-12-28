@@ -195,6 +195,15 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
     sources = {}
     specs = SPECS if specs is None else specs
     seen = latest(db, next(iter(specs))) if len(specs) == 1 else latest(db)
+    if history_only and "fina_mainbz_vip" in specs:
+        # The 100-row reader could not finish a 40,000+ row report within
+        # 400 pages. Allow one immediate attempt with the larger pager.
+        for day, variant in db.execute("""
+                SELECT day,variant FROM events WHERE api='fina_mainbz_vip' AND state='page_limit'
+                GROUP BY day,variant HAVING count(*)=1 AND max(pages)=400"""):
+            key = "fina_mainbz_vip", day, variant
+            if (seen.get(key) or (None,))[0] == "page_limit":
+                seen.pop(key)
     if history_only and "stk_factor_pro" in specs:
         # The old 100-row reader recorded a generic schema error before any
         # page was accepted. Allow one retry with the pinned large projection.
@@ -213,6 +222,14 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
             if state in ("ok", "no_event", "empty"):
                 return elapsed >= 6 * 3600
         return eligible(previous, day, spec.kind, clock)
+
+    spans = defaultdict(list)
+    if (set(specs) & (FINANCIAL | {"stk_rewards"}) and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                             "AND name='financial_windows'").fetchone()):
+        for name, code, lo, hi, checked in db.execute(
+                "SELECT api,variant,lo,hi,checked_at FROM financial_windows"):
+            if name in specs:
+                spans[name,code].append((lo,hi,checked))
 
     by_api = defaultdict(list)
     for (api, day, variant), (state, checked) in seen.items():
@@ -313,6 +330,9 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
                 for i, day in enumerate(dates):
                     if spec.kind != "snapshot" and not start <= day <= end:
                         continue
+                    if any(lo <= day <= hi and not eligible(("no_event", at), day, spec.kind, clock)
+                           for lo, hi, at in spans.get((name, variant), ())):
+                        continue
                     if not partition_eligible(seen.get((name, day, variant)), day, spec):
                         continue
                     batch = ((day,) if spec.kind == "snapshot" else
@@ -387,6 +407,10 @@ def collect(client, req, meta, max_pages=400):
     default = size
     if req.kind != "factor_review":
         size = page_limits.page_size(client, job.name, size)
+    financial = req.kind == "financial_batch"
+    if financial:
+        size = page_limits.FINANCIAL_TARGET
+    requested_codes = {code for code, _, _ in req.spans} if financial else set()
     fields = None
     # Default projections can omit quote identifiers or report versions.
     # Ask for the catalogued columns and verify the response on every page.
@@ -465,6 +489,10 @@ def collect(client, req, meta, max_pages=400):
                 column = "code" if job.name == "rt_fut_min" and k == "ts_code" else k
                 if column not in pos and (k in {"freq", "type"} and k not in meta["columns"]):
                     continue
+                if financial and k == "ts_code":
+                    if column not in pos or row[pos[column]] not in requested_codes:
+                        raise RelayError("scope_ts_code")
+                    continue
                 if column not in pos or str(row[pos[column]]).upper() != str(job.params[k]).upper():
                     raise RelayError("scope_" + k)
             day = job.day
@@ -487,6 +515,12 @@ def collect(client, req, meta, max_pages=400):
                         datetime.strptime(raw, "%Y%m%d")
                     except ValueError:
                         raise RelayError("scope_date") from None
+                    day = raw
+                elif financial and job.name in {"fina_indicator", "stk_rewards"}:
+                    # Full issuer history is partitioned by announcement date
+                    # for indicators, or report date for management compensation.
+                    if not re.fullmatch(r"[0-9]{8}", raw):
+                        raise RelayError("scope_date")
                     day = raw
                 elif raw not in requested_days:
                     raise RelayError("scope_date")

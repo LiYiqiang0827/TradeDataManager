@@ -2,7 +2,7 @@
 from datetime import timedelta
 from threading import Lock
 
-from . import history_batch, replay, supplement
+from . import financial_history, history_batch, replay, supplement
 from .auction import START
 from .history_lock import OVERSEAS_SHARED
 from .plan import calendar
@@ -95,6 +95,7 @@ class Queue:
         self.opened = {}
         self.sessions = {}
         self.bound = None
+        self.financial = None
 
     def next(self, store, clock, denied, report, *, guard=None, meta=None):
         from . import history_bounds as discovery
@@ -104,6 +105,7 @@ class Queue:
             if not self.current:
                 self.current = next(self.targets, None)
                 self.bound = None
+                self.financial = None
                 self.width = 366
                 if not self.current:
                     return []
@@ -113,6 +115,17 @@ class Queue:
                 continue
             report.update(category=category, api=name)
             waiting = report.setdefault("blocked", {})
+            if self.parallel and name in financial_history.WIDTH:
+                if self.financial is None:
+                    cutoff = clock.date() - timedelta(days=int((clock.hour, clock.minute) < (21, 30)))
+                    self.financial = financial_history.Plan(db, name, cutoff)
+                    if self.financial.cooling:
+                        waiting[name] = "security_backoff"
+                req = self.financial.next()
+                if req:
+                    return [req]
+                self.current = None
+                continue
             if self.bound and self.bound.get("state") in {"awaiting_publication", "verified"}:
                 self.bound = discovery.read_bounds(db, name).get(name, {})
             if name in replay.RULES:

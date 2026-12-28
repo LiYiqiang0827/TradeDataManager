@@ -1,0 +1,232 @@
+"""Batched domestic statements. The public partition is still (API, date, security)."""
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+
+from . import history_write, supplement
+from .auction import START
+from .plan import ymd
+from .store import CST, Job, now
+from .transport import RelayError
+
+# Leave room for amendments. Dense series keep smaller issuer groups.
+WIDTH = dict(income=100, balancesheet=100, cashflow=100, fina_audit=500,
+             forecast=300, express=500, fina_indicator=60, fina_mainbz=30, stk_rewards=10)
+CHUNK = 12
+DAY = timedelta(days=1)
+
+
+def parse(day):
+    return date.fromisoformat(day)
+
+
+def dates(lo, hi):
+    a, b = parse(lo), parse(hi)
+    return tuple(ymd(b - DAY*i) for i in range((b-a).days+1))
+
+
+@dataclass(frozen=True)
+class Batch:
+    job: Job
+    key: str
+    dates: tuple[str, ...]
+    spans: tuple[tuple[str, str, str], ...]
+    kind: str = "financial_batch"
+
+
+def request(name, spans):
+    lo = min(s for _, s, _ in spans)
+    hi = max(e for _, _, e in spans)
+    params = dict(ts_code=",".join(c for c, _, _ in spans))
+    if name not in {"fina_indicator", "stk_rewards"}:
+        params.update(start_date=lo, end_date=hi)
+    # Indicator queries use full security history. A prior year's report may
+    # have been announced inside this window, including later corrections.
+    return Batch(Job(name, hi, params, spans[0][0], optional=True),
+                 supplement.SPECS[name].date_key, dates(lo, hi), tuple(spans))
+
+
+def has_windows(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                           "AND name='financial_windows'").fetchone())
+
+
+def pending(db, name, cutoff):
+    """Subtract durable windows and contiguous runs of old day checkpoints."""
+    end = ymd(cutoff)
+    covered = defaultdict(list)
+    if has_windows(db):
+        for code, lo, hi in db.execute(
+                "SELECT variant,lo,hi FROM financial_windows WHERE api=?", (name,)):
+            covered[code].append((lo, hi))
+    # Use old records only for the original date semantics. Indicator ranges
+    # were historically filtered by period instead of announcement date.
+    if name not in {"fina_indicator", "stk_rewards"}:
+        # New sparse positive rows must not make the old, dense runs look
+        # incomplete when the same stock is planned on a later launch.
+        exclude = """ AND NOT EXISTS (
+            SELECT 1 FROM financial_windows w WHERE w.api=e.api AND w.variant=e.variant
+            AND e.day BETWEEN w.lo AND w.hi)""" if covered else ""
+        legacy = """SELECT e.variant,min(e.day),max(e.day),count(DISTINCT e.day) FROM events e
+            WHERE e.api=? AND e.variant<>'' AND e.state IN ('ok','no_event')
+            AND e.day BETWEEN ? AND ?""" + exclude + " GROUP BY e.variant"
+        for code, lo, hi, n in db.execute(legacy, (name, ymd(START), end)):
+            if n == (parse(hi)-parse(lo)).days + 1:
+                covered[code].append((lo, hi))
+                continue
+            # A legacy retry can leave multiple disjoint ranges.
+            sql = """SELECT DISTINCT e.day FROM events e WHERE e.api=? AND e.variant=?
+                AND e.day BETWEEN ? AND ? AND e.state IN ('ok','no_event')""" + exclude + " ORDER BY e.day"
+            run = None
+            for day, in db.execute(sql, (name, code, lo, hi)):
+                if run is None or parse(day) != parse(run[1]) + DAY:
+                    run = (day, day)
+                    covered[code].append(run)
+                else:
+                    run = (run[0], day)
+                    covered[code][-1] = run
+    stocks = supplement.scopes(name, db, {}, end)
+    if not stocks:
+        raise RelayError("needs_local_stock")
+    remaining = []
+    for code, listed, retired in stocks:
+        lo, hi = max(ymd(START), listed), min(end, retired)
+        if lo > hi:
+            continue
+        for start, stop in sorted(covered[code]):
+            if start > hi:
+                break
+            if start > lo:
+                remaining.append((code, lo, ymd(parse(start)-DAY)))
+            if stop >= hi:
+                lo = None
+                break
+            if stop >= lo:
+                lo = ymd(parse(stop)+DAY)
+        if lo is not None and lo <= hi:
+            remaining.append((code, lo, hi))
+    return sorted(remaining, key=lambda r: (r[2] != end, r[1], r[2], r[0]))
+
+
+class Plan:
+    def __init__(self, db, name, cutoff):
+        self.name = name
+        self.todo = deque()
+        self.retry = deque()
+        self.width = WIDTH[name]
+        self.good = 0
+        self.errors = 0
+        self.cooling = 0
+        failures = set()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                      "AND name='financial_attempts'").fetchone():
+            since = (datetime.now(CST) - timedelta(hours=6)).isoformat()
+            failures.update(db.execute("""
+                SELECT codes,lo FROM financial_attempts WHERE api=? AND checked_at>=?
+                AND instr(codes,',')=0 AND reason NOT IN ('permission','transient','state')""",
+                (name, since)))
+        self.known = defaultdict(dict)
+        for code, day, n in db.execute("""
+                SELECT h.variant,h.day,e.n FROM heads h JOIN events e ON e.id=h.event_id
+                WHERE h.api=?""", (name,)):
+            self.known[code][day] = n
+        group = []
+        members = set()
+        for span in pending(db, name, cutoff):
+            if span[:2] in failures:
+                self.cooling += 1
+                continue
+            if len(group) == self.width or span[0] in members:
+                self.todo.append(tuple(group))
+                group, members = [], set()
+            group.append(span)
+            members.add(span[0])
+        if group:
+            self.todo.append(tuple(group))
+
+    def next(self):
+        if self.errors >= 8:
+            return None
+        work = self.todo if self.todo else self.retry
+        if not work:
+            return None
+        spans = work.popleft()
+        if len(spans) > self.width:
+            work.appendleft(spans[self.width:])
+            spans = spans[:self.width]
+        return request(self.name, spans)
+
+    def split(self, req):
+        if len(req.spans) < 2:
+            return False
+        mid = len(req.spans)//2
+        self.todo.extendleft((req.spans[mid:], req.spans[:mid]))
+        self.width = min(self.width, mid)
+        self.good = 0
+        return True
+
+    def accepted(self, unresolved):
+        # Sparse event APIs often omit securities without announcements.
+        # Recheck those individually after the high-throughput work.
+        self.retry.extend((span,) for span in unresolved)
+        self.errors = 0
+        self.good += 1
+        if self.good >= 3:
+            self.width = min(WIDTH[self.name], self.width*2)
+            self.good = 0
+
+
+def execute(store, guard, req, meta, plan, report):
+    fields, buckets, pages = supplement.collect(guard, req, meta)
+    name = req.job.name
+    by_code = defaultdict(lambda: defaultdict(list))
+    if buckets:
+        if "ts_code" not in fields or "end_date" not in fields:
+            raise RelayError("fields")
+        pos = fields.index("ts_code")
+        for day, rows in buckets.items():
+            try:
+                parse(day)
+            except ValueError:
+                raise RelayError("scope_date") from None
+            for row in rows:
+                by_code[row[pos]][day].append(row)
+    unresolved, ready = [], []
+    total = 0
+    for code, lo, hi in req.spans:
+        by_day = {d:r for d,r in by_code[code].items() if lo <= d <= hi}
+        if not by_day and len(req.spans) > 1:
+            unresolved.append((code, lo, hi))
+            continue
+        known = {day:n for day,n in plan.known.get(code, {}).items() if lo <= day <= hi}
+        if any(len(by_day.get(day, ())) < n for day,n in known.items()):
+            raise RelayError("incomplete_range")
+        ready.append((code, lo, hi, by_day, known))
+    for offset in range(0, len(ready), CHUNK):
+        guard.check()
+        pending_windows, objects = [], []
+        for code, lo, hi, by_day, known in ready[offset:offset+CHUNK]:
+            pending_windows.append((code, lo, hi))
+            for day, rows in by_day.items():
+                if day in known:
+                    continue
+                objects.append(history_write.pack(day, code, fields, rows))
+                total += len(rows)
+        history_write.commit(store, guard, req.job, objects, pages, windows=pending_windows)
+    plan.accepted(unresolved)
+    report["accepted_rows"] = report.get("accepted_rows", 0) + total
+    report["financial_windows"] = report.get("financial_windows", 0) + len(ready)
+    return "ok" if buckets else "no_event"
+
+
+def note_failure(store, req, state, report):
+    with store.db:
+        store.db.execute("""CREATE TABLE IF NOT EXISTS financial_attempts(
+            api TEXT, codes TEXT, lo TEXT, hi TEXT, checked_at TEXT, reason TEXT, pages INTEGER)""")
+        store.db.execute("INSERT INTO financial_attempts VALUES(?,?,?,?,?,?,?)",
+                         (req.job.name, req.job.params["ts_code"], req.dates[-1], req.dates[0],
+                          now(), state, report.get("pages", 0)))
+    report.setdefault("blocked", {})[req.job.name] = state
+    report.update(active=None, range_retry=state)

@@ -243,3 +243,105 @@ def test_snapshot_includes_paging_without_changing_published_counts(tmp_path, mo
     assert (row["rows"], row["count"], row["calls"]) == (1, 1, 0)
     assert rows["stock_st"]["paging15m"] is None
     assert json.dumps(snapshot, allow_nan=False)
+
+
+def test_incremental_retries_no_event_and_heads(tmp_path):
+    cache = d.EventIndex()
+    days = {"20260105", "20260106"}
+    goals = {"stock_st": (days, {"a", "b"}, "交易日 × 分组")}
+    with closing(Store(tmp_path)) as st:
+        def result():
+            cache.refresh(st.db, "catalog")
+            row = d.rows_for(st.db, goals, {}, cache)["stock_st"]
+            assert row == d.rows_for(st.db, goals, {})["stock_st"]
+            return tuple(row[k] for k in ("rows", "count", "empty", "hits", "checked", "errors"))
+
+        a = Job("stock_st", "20260105", {}, "a")
+        b = Job("stock_st", "20260105", {}, "b")
+        st.record(a, "no_event")
+        st.record(a, "no_event")
+        st.record(b, "no_event")
+        st.record(Job("stock_st", "20260106", {}, "extra-b"), "no_event")
+        assert result() == (0, 0, 2, 0, 2, 0)
+        st.save(a, ["x"], [[1]], 1)
+        st.record(b, "transient")
+        assert result() == (1, 1, 0, 1, 1, 1)
+        st.record(a, "no_event")
+        st.record(b, "no_event")
+        assert result() == (1, 1, 1, 1, 2, 0)
+        goals["stock_st"] = ({"20260106"}, {"a", "b"}, "交易日 × 分组")
+        assert result() == (1, 1, 1, 0, 0, 0)
+        st.save(a, ["x"], [[1], [2]], 1)
+        st.record(a, "permission")
+        assert result() == (2, 1, 1, 0, 0, 1)
+        trace = []
+        st.db.set_trace_callback(trace.append)
+        cache.refresh(st.db, "catalog")
+        assert any("WHERE id>10" in query for query in trace)
+        assert not any("FROM latest" in query for query in trace)
+    with closing(Store(tmp_path / "new")) as other:
+        cache.refresh(other.db, "replacement")
+        assert not cache.tail and not cache.no_event and not cache.errors
+
+
+def test_status_cache_only_publishes_complete_result(monkeypatch):
+    from threading import Event
+    release = Event()
+    calls = []
+
+    def slow(*, events):
+        calls.append(events)
+        assert release.wait(5)
+        return {"complete": True}
+
+    monkeypatch.setattr(d, "snapshot", slow)
+    with d.ThreadPoolExecutor(1) as executor:
+        cache = d.StatusCache(executor)
+        try:
+            assert cache.get(timeout=0) is None
+            assert cache.get(timeout=0) is None
+        finally:
+            release.set()
+        assert json.loads(cache.get()) == {"complete": True}
+        assert json.loads(cache.get()) == {"complete": True}
+        assert calls == [cache.events]
+
+
+def test_idle_warmup_does_not_serve_expired_data(monkeypatch):
+    calls = []
+
+    def ready(*, events):
+        calls.append(events)
+        return {"generation": len(calls)}
+
+    monkeypatch.setattr(d, "snapshot", ready)
+    with d.ThreadPoolExecutor(1) as executor:
+        cache = d.StatusCache(executor)
+        cache.get(timeout=0)
+        executor.submit(lambda: None).result()  # let the single worker finish warming
+        assert cache.expiry and cache.future is None
+        cache.expiry = 0
+        assert json.loads(cache.get()) == {"generation": 2}
+
+
+def test_stock_progress_counts_full_listing_windows_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(d.supplement, "scopes", lambda *_: [
+        ("A", "20260104", "99991231"), ("B", "20130101", "20150102"),
+        ("C", "20260103", "99991231"), ("D", "20100404", "20111001")])
+    with closing(Store(tmp_path)) as store:
+        db = store.db
+        bit = d.EventIndex()
+        store.save(Job("income", "20260104", {}, "A"), ["ts_code"], [["A"]], 1)
+        store.record(Job("income", "20150101", {}, "B"), "no_event")
+        db.execute("CREATE TABLE financial_windows(api,variant,lo,hi,checked_at,pages)")
+        for code, lo, hi in [("B", "20150102", "20150102"), ("C", "20260104", "20260105")]:
+            db.execute("INSERT INTO financial_windows VALUES ('income',?,?,?,'2026-01-06',1)", (code, lo, hi))
+        bit.refresh(db)
+        rows = {"income": {"last": ""}}
+        bit.apply_statements(db, rows, datetime(2026, 1, 5).date())
+        assert rows["income"]["goal"] == 3 and rows["income"]["checked"] == 1
+        assert rows["income"]["hits"] == 0
+        store.record(Job("income", "20260105", {}, "A"), "no_event")
+        bit.refresh(db)
+        bit.apply_statements(db, rows, datetime(2026, 1, 5).date())
+        assert rows["income"]["checked"] == 2 and rows["income"]["hits"] == 1

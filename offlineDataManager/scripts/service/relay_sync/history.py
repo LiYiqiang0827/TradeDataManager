@@ -11,7 +11,8 @@ from pathlib import Path
 import shutil
 import time
 
-from . import archive, history_batch, history_lanes, history_pool, local_coverage, ordered_history, replay, supplement
+from . import (archive, financial_history, history_batch, history_lanes, history_pool,
+               local_coverage, ordered_history, replay, supplement)
 from .auction import BASE, START, Guard, credentials, save_json
 from .history_lock import OVERSEAS_SHARED, history_slot
 from .monitor import is_running, quota, read_db
@@ -492,17 +493,22 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
             job = req.job
             with history_slot(control, job.name) as acquired:
                 extra = sequence and ordered_history.supplemental(job.name)
+                financial = req.kind == "financial_batch"
                 paged = req.kind in history_batch.PAGE_KINDS
                 if not acquired or ((not extra or paged) and not still_needed(store.db, req)):
                     continue
                 report.update(at=now(), active=list(job.id), pages=0,
+                              batch_codes=len(req.spans) if financial else 1,
                               batch_start=req.dates[-1], batch_size=len(req.dates))
                 history_lanes.checkpoint(control / "history.json", report)
                 try:
                     # Give grouped constituent calls a full slot, including near rotation.
                     if job.name in MEMBERS:
                         guard.until = max(deadline, time.monotonic() + 40 * 60)
-                    if paged:
+                    if financial:
+                        state = financial_history.execute(store, guard, req, meta[job.name],
+                                                          sequence.financial, report)
+                    elif paged:
                         contract = replay.meta(job.name) if job.name in replay.RULES else meta[job.name]
                         state = history_batch.publish_pages(store, guard, req, contract)
                     elif extra:
@@ -515,6 +521,20 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                     state = exc.kind
                     if state in STOP:
                         return state
+                    if financial and state not in {"permission", "transient", "state"}:
+                        if sequence.financial.split(req):
+                            report.update(range_retry=state, active=None)
+                            count += 1
+                            continue
+                        # A malformed security must not suspend all other issuers.
+                        # Preserve the failure separately from actual day outcomes.
+                        financial_history.note_failure(store, req, state, report)
+                        sequence.financial.errors += 1
+                        count += 1
+                        report["outcomes"][state] += 1
+                        if limit and sum(report["outcomes"].values()) >= limit:
+                            return "limited"
+                        continue
                     if sequence and (paged or req.kind == "history_range") and state in {
                             "invalid", "incomplete_range", "scope_date", "duplicate", "duplicate_key",
                             "page_overlap", "fields", "schema", "truncated", "oversize"}:
@@ -524,7 +544,10 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                         report.update(range_retry=state, active=None)
                         count += 1
                         continue
-                    store.record(job, state, pages=report["pages"])
+                    if financial:
+                        financial_history.note_failure(store, req, state, report)
+                    else:
+                        store.record(job, state, pages=report["pages"])
                 finally:
                     guard.until = deadline
                 if sequence and state == "ok" and job.name in history_batch.PAGED and sequence.width < 90:

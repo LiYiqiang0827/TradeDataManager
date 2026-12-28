@@ -178,4 +178,15 @@ def get_relay_partitions(api, start_date, end_date, *, root=None):
                  LEFT JOIN events p ON p.id=h.event_id AND NOT (k.api='us_etf_daily' AND k.variant='')
                  ORDER BY k.day,k.variant"""
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
-        return pd.read_sql_query(sql, db, params=(api, lo, hi))
+        result = pd.read_sql_query(sql, db, params=(api, lo, hi))
+        if not minute and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                     "AND name='financial_windows'").fetchone():
+            ranges = db.execute("""
+                SELECT variant,max(lo,?),min(hi,?),checked_at FROM financial_windows
+                WHERE api=? AND hi>=? AND lo<=? ORDER BY variant,lo""",
+                (lo, hi, api, lo, hi)).fetchall()
+            if ranges:
+                # Sparse series can cover millions of empty security-days.
+                # Daily partition rows remain exact keys, not fabricated events.
+                result.attrs["financial_windows"] = ranges
+        return result

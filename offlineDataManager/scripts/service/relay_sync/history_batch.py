@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 import hashlib
 
+from . import history_write
 from .auction import START
 from .page_limits import VIP_ANNOUNCEMENTS
 from .plan import calendar, ymd
@@ -73,7 +74,9 @@ def execute(store, guard, req, meta):
 # Use the regular limit/offset loop over a contiguous gap, then split by the
 # returned date. Never cross a published day or a hot/cold storage boundary.
 MARKET = {"stk_premarket", "stk_nineturn", "bak_daily"}
-PAGED = MARKET | VIP_ANNOUNCEMENTS | {"st"}
+SMALL_FEEDS = {"daily_info": ("trade_date", 120), "idx_anns": ("ann_date", 180),
+               "index_global": ("trade_date", 120), "stk_account": ("date", 366)}
+PAGED = MARKET | VIP_ANNOUNCEMENTS | {"st"} | set(SMALL_FEEDS)
 PAGE_KINDS = {"market_pages", "event_pages", "st_pages"}
 
 
@@ -93,7 +96,7 @@ def paged(store, req, end, width, bound):
     if job.day in attempted:
         return None
     floor = bound.get("floor", "")
-    if name in MARKET:
+    if name in MARKET or name == "daily_info":
         opened, gaps = calendar(store.root.parent / "db_cn_basic.db", first, last)
         if gaps:
             raise RelayError("calendar_gap")
@@ -113,7 +116,7 @@ def paged(store, req, end, width, bound):
                        "pub_date", missing, "st_pages")
 
     i = days.index(job.day)
-    cap = min(width, 12 if name in MARKET else 90)
+    cap = min(width, SMALL_FEEDS[name][1] if name in SMALL_FEEDS else 12 if name in MARKET else 90)
     lo = hi = i
     while lo > 0 and hi - lo + 1 < cap and days[lo - 1] not in attempted:
         lo -= 1
@@ -134,6 +137,8 @@ def paged(store, req, end, width, bound):
                 params[key] = datetime.strptime(params[key], "%Y%m%d").date().isoformat() + suffix
         params["freq"] = "daily"
     kind, key = (("market_pages", "trade_date") if name in MARKET else ("event_pages", "ann_date"))
+    if name in SMALL_FEEDS:
+        key = SMALL_FEEDS[name][0]
     return Request(replace(job, day=dates[0], params=params), key, dates, kind)
 
 
@@ -143,7 +148,7 @@ def publish_pages(store, guard, req, meta):
     if not buckets:
         raise RelayError("incomplete_range")
     validate_fields(job, fields)
-    if job.name == "bak_daily" and not set(meta["columns"]).issubset(fields):
+    if job.name in {"bak_daily", "stk_account"} and not set(meta["columns"]).issubset(fields):
         raise RelayError("fields")
     pos = {col: i for i, col in enumerate(fields)}
     if req.kind == "st_pages":
@@ -157,12 +162,15 @@ def publish_pages(store, guard, req, meta):
         buckets = {d: buckets[d] for d in req.dates if d in buckets}
         if not buckets:
             raise RelayError("incomplete_range")
-    if req.kind == "market_pages" and set(buckets) != set(req.dates):
+    if (req.kind == "market_pages" or job.name == "daily_info") and set(buckets) != set(req.dates):
         raise RelayError("incomplete_range")
     for day, rows in buckets.items():
-        if req.kind == "market_pages":
+        if req.kind == "market_pages" or job.name in {"index_global", "daily_info"}:
+            if "ts_code" not in pos:
+                raise RelayError("fields")
             if len({row[pos["ts_code"]] for row in rows}) != len(rows):
                 raise RelayError("duplicate_key")
+        if req.kind == "market_pages":
             # Detect a partial final session even on an explicit short tail.
             if len(rows) < 0.8 * max(map(len, buckets.values())):
                 raise RelayError("incomplete_range")
@@ -174,5 +182,7 @@ def publish_pages(store, guard, req, meta):
     # feed. Every committed day is a durable restart point.
     for i in range(0, len(req.dates), 64):
         guard.check()
-        publish(store, replace(req, dates=req.dates[i:i + 64]), fields, buckets, pages)
+        chunk = [history_write.pack(day, job.variant, fields, buckets.get(day))
+                 for day in req.dates[i:i + 64]]
+        history_write.commit(store, guard, job, chunk, pages)
     return "ok"

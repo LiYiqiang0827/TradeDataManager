@@ -1,0 +1,248 @@
+from collections import Counter
+from contextlib import closing
+from datetime import date
+from unittest.mock import Mock
+
+import pytest
+
+from coreClient.relay_inventory import get_relay_partitions
+from offlineDataManager.scripts.service.relay_sync import financial_history as fh, history as h
+from offlineDataManager.scripts.service.relay_sync.store import Job, Store, read_range
+
+CAT = h.catalog()
+END = date(2026, 1, 8)
+A, B = "000001.SZ", "600519.SH"
+STOCKS = [(A, "20251229", "99991231"), (B, "20260101", "99991231")]
+FIELDS = ["ts_code", "ann_date", "end_date", "audit_result"]
+
+
+def plan(store, monkeypatch, api="fina_audit", stocks=STOCKS):
+    monkeypatch.setattr(h.supplement, "scopes", lambda *args: stocks)
+    return fh.Plan(store.db, api, END)
+
+
+def test_batched_cross_year_read_and_sparse_resume(tmp_path, monkeypatch):
+    cold = tmp_path / "cold.db"
+    cold.touch()
+    monkeypatch.setattr(h.archive, "location", lambda _: cold)
+    with closing(Store(tmp_path/"tushare_relay", require_archive=True)) as store:
+        queue = plan(store, monkeypatch)
+        req = queue.next()
+        assert req.job.params == dict(ts_code=A+","+B, start_date="20251229", end_date="20260108")
+        guard = Mock(fast_history=True)
+        guard.fetch.side_effect = [(FIELDS, [[A,"20251230","20250930","old"]], True),
+                                   (FIELDS, [[B,"20260102","20251231","new"]], False)]
+        result = {}
+        assert fh.execute(store, guard, req, CAT["fina_audit"], queue, result) == "ok"
+        assert [c.args[1]["offset"] for c in guard.fetch.call_args_list] == [0,1]
+        assert result == {"accepted_rows": 2, "financial_windows": 2}
+        assert store.db.execute("select count(*) from events").fetchone()[0] == 2
+        assert store.db.execute("select count(*) from objects").fetchone()[0] == 1
+        assert plan(store, monkeypatch).next() is None
+        assert fh.Plan(store.db,"fina_audit",date(2026,1,9)).next().dates == ("20260109",)
+        frame = read_range("fina_audit","20251229","20260108",A,root=store.root)
+        assert frame.audit_result.tolist() == ["old"]
+        assert len(frame.attrs["no_event_days"]) == 10
+        before = read_range("fina_audit","20251229","20260108",A,root=store.root,
+                            as_of="2014-01-01T00:00:00+08:00")
+        assert before.empty and before.attrs["observed_days"] == []
+        data = get_relay_partitions("fina_audit", "20251229","20260108", root=tmp_path)
+        assert len(data) == 2 and len(data.attrs["financial_windows"]) == 2
+
+
+def test_missing_stock_is_rechecked_before_any_negative_coverage(tmp_path, monkeypatch):
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch)
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = FIELDS, [[A,"20251230","20250930","good"]], False
+        fh.execute(store, guard, queue.next(), CAT["fina_audit"], queue, {})
+        assert store.db.execute("SELECT variant FROM financial_windows").fetchall() == [(A,)]
+        retry = queue.next()
+        assert retry.job.params["ts_code"] == B
+        guard.fetch.return_value = [], [], False
+        assert fh.execute(store, guard, retry, CAT["fina_audit"], queue, {}) == "no_event"
+        assert store.db.execute("select count(*) from events").fetchone()[0] == 1
+        assert len(read_range("fina_audit","20260101","20260108",B,
+                              root=store.root).attrs["no_event_days"]) == 8
+
+
+@pytest.mark.parametrize("failure", ["scope_ts_code","page_overlap","scope_date","truncated","archive_offline"])
+def test_invalid_or_uncommitted_groups_never_advance(tmp_path, monkeypatch, failure):
+    with closing(Store(tmp_path, require_archive=True)) as store:
+        queue = plan(store, monkeypatch)
+        req = queue.next()
+        guard = Mock(fast_history=True)
+        row = [A,"20251230","20250930","test"]
+        second = {"scope_ts_code":[["OTHER","20260102","20251231","a"]],
+                  "scope_date":[[A,"20260109","20251231","a"]],
+                  "page_overlap":[row], "truncated":[],
+                  "archive_offline":[[B,"20260101","20251231","b"]]}[failure]
+        guard.fetch.side_effect = [(FIELDS,[row],True),(FIELDS,second,False)]
+        with pytest.raises(h.RelayError,match=failure):
+            fh.execute(store,guard,req,CAT["fina_audit"],queue,{})
+        assert not store.db.execute("select 1 from heads").fetchone()
+        assert not fh.has_windows(store.db)
+        assert queue.split(req)
+        assert [queue.next().job.params["ts_code"] for _ in range(2)] == [A,B]
+
+
+def test_income_keeps_versions_and_uses_tested_page(tmp_path, monkeypatch):
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store,monkeypatch,"income")
+        guard = Mock(fast_history=True)
+        cols = CAT["income"]["key"] + ["eps"]
+        base = [A,"20251231","20260103","20260103","1","1"]
+        guard.fetch.return_value = cols,[base+[0,1],base+[1,2]],False
+        fh.execute(store,guard,queue.next(),CAT["income"],queue,{})
+        assert guard.fetch.call_args.args[1]["limit"] == 5000
+        frame = read_range("income","20260103","20260103",A,root=store.root)
+        assert set(frame.update_flag) == {0,1}
+
+
+def test_indicator_range_preserves_prior_period_and_existing_day(tmp_path, monkeypatch):
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store,monkeypatch,"fina_indicator")
+        req = queue.next()
+        assert req.job.params == {"ts_code": A+","+B}
+        cols = CAT["fina_indicator"]["key"]+["eps"]
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = cols, [[A,"20250930","20260106",1,0.5],
+                                            [A,"20140930","20150101",1,0.3]],False
+        fh.execute(store,guard,req,CAT["fina_indicator"],queue,{})
+        assert store.db.execute("select day from heads").fetchall() == [("20260106",)]
+
+
+def test_ordered_lane_requests_joint_history_and_retains_checkpoint(tmp_path,monkeypatch):
+    monkeypatch.setattr(h.HistoryGuard,"check",lambda _: None)
+    monkeypatch.setattr(h,"quota",lambda *a:dict(supplement_remaining=100,gates=[]))
+    monkeypatch.setattr(h,"is_running",lambda *a:False)
+    with closing(Store(tmp_path)) as store:
+        store.db.execute("INSERT INTO settings VALUES ('first_day','20150106')")
+        store.record(Job("fina_audit","20251229",{},A),"no_event")
+        plan(store,monkeypatch)
+        client = Mock(fast_history=True)
+        client.fetch.return_value = FIELDS, [[A,"20260101","20251231","a"],
+                                               [B,"20260102","20251231","b"]], False
+        report = dict(outcomes=Counter())
+        assert h.run(store,client,tmp_path,report,ordered=True,targets=iter([("A","fina_audit")])) == "review"
+        assert client.fetch.call_count == 1
+        assert client.fetch.call_args.args[1]["start_date"] == "20251230"
+        assert report["accepted_rows"] == 2 and report["financial_windows"] == 2
+
+
+def test_isolated_failure_cools_only_one_security(tmp_path, monkeypatch):
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch)
+        assert queue.split(queue.next())
+        fh.note_failure(store, queue.next(), "duplicate", {})
+        resumed = plan(store, monkeypatch)
+        assert resumed.cooling == 1
+        assert resumed.next().job.params["ts_code"] == B
+        assert resumed.next() is None
+        assert not fh.has_windows(store.db)
+        store.db.execute("UPDATE financial_attempts SET checked_at='2020-01-01T00:00:00+08:00'")
+        assert len(plan(store, monkeypatch).next().spans) == 2
+
+
+@pytest.mark.parametrize("name,days", [("daily_info", 120), ("idx_anns", 180),
+                                      ("index_global", 120), ("stk_account", 365)])
+def test_small_feeds_stop_at_published_days(tmp_path, monkeypatch, name, days):
+    with closing(Store(tmp_path)) as store:
+        calendar = set(fh.dates("20250101", "20251231"))
+        monkeypatch.setattr(h.history_batch, "calendar", lambda *_: (calendar, []))
+        req = h.supplement.Request(Job(name, "20251231", {}), "", ("20251231",), "daily")
+        batch = h.history_batch.paged(store, req, END, 366, {})
+        assert len(batch.dates) == days
+        store.record(Job(name, "20251229", {}), "no_event")
+        assert h.history_batch.paged(store, req, END, 366, {}).dates == ("20251231", "20251230")
+
+
+@pytest.mark.parametrize("name,rows,reason", [
+    ("daily_info", [["A", "20260101", 2]], "incomplete_range"),
+    ("index_global", [["A", "20260101", 2], ["A", "20260101", 3]], "duplicate_key"),
+])
+def test_market_subsets_reject_gaps_or_duplicates(tmp_path, monkeypatch, name, rows, reason):
+    with closing(Store(tmp_path)) as store:
+        req = h.supplement.Request(Job(name, "20260102", {}), "trade_date",
+                                   ("20260102", "20260101"), "event_pages")
+        monkeypatch.setattr(h.history_batch, "collect",
+                            lambda *_: (["ts_code", "trade_date", "close" if name == "index_global"
+                                        else "com_count"], {"20260101": rows}, 1))
+        with pytest.raises(h.RelayError, match=reason):
+            h.history_batch.publish_pages(store, Mock(), req, CAT[name])
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+
+
+@pytest.mark.parametrize("page", [100, 150, 1000, 3000, 5000])
+def test_pagination_follows_returned_count_even_with_false_hint(page):
+    req = fh.request("forecast", [(A, "20200101", "20260101"), (B, "20200101", "20260101")])
+    guard = Mock(fast_history=True)
+    many = [[A, "20250404", "20241231", str(i)] for i in range(page)]
+    guard.fetch.side_effect = [(FIELDS, many, False), (FIELDS, [[B, "20250301", "20241231", "b"]], False)]
+    _, buckets, pages = h.supplement.collect(guard, req, CAT["forecast"])
+    assert pages == 2 and sum(map(len, buckets.values())) == page + 1
+    assert [(call.args[1]["limit"], call.args[1]["offset"]) for call in
+            guard.fetch.call_args_list] == [(5000, 0), (5000, page)]
+
+
+def test_large_financial_page_rejected_retries_default():
+    req = fh.request("fina_audit", [(A, "20200101", "20260101")])
+    guard = Mock(fast_history=True)
+    guard.fetch.side_effect = [h.RelayError("invalid"),
+                               (FIELDS, [[A, "20250301", "20241231", "a"]], False)]
+    _, buckets, pages = h.supplement.collect(guard, req, CAT["fina_audit"])
+    assert pages == 1 and list(buckets) == ["20250301"]
+    assert [call.args[1]["limit"] for call in guard.fetch.call_args_list] == [5000, 1000]
+
+
+def test_full_rewards_uses_report_date_and_only_quarterly_empty_marks(tmp_path, monkeypatch):
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, "stk_rewards",
+                     [(A, "20250601", "99991231"), (B, "20250601", "99991231")])
+        req = queue.next()
+        assert req.job.params == {"ts_code": A+","+B}
+        guard = Mock(fast_history=True)
+        fields = list(CAT["stk_rewards"]["columns"])
+        def row(code, period):
+            data = dict(ts_code=code, ann_date="20260302", end_date=period, name="李", title="董事")
+            return [data.get(key, 1) for key in fields]
+        guard.fetch.return_value = fields, [row(A,"20251231"), row(A,"20141231"), row(B,"20250630")], False
+        fh.execute(store, guard, req, CAT["stk_rewards"], queue, {})
+        frame = read_range("stk_rewards", "20250601", "20260108", A, root=store.root)
+        assert frame.end_date.tolist() == ["20251231"]
+        assert frame.attrs["no_event_days"] == ["20250630","20250930"]
+        assert guard.fetch.call_args.args[1]["limit"] == 5000
+
+
+def test_sparse_and_legacy_checkpoints_leave_disjoint_gaps(tmp_path, monkeypatch):
+    with closing(Store(tmp_path)) as store:
+        for day in ("20260101", "20260103", "20260104", "20260108"):
+            store.record(Job("fina_audit", day, {}, B), "no_event")
+        queue = plan(store, monkeypatch, stocks=STOCKS[1:])
+        assert set(span for group in queue.todo for span in group) == {
+            (B, "20260102", "20260102"), (B, "20260105", "20260107")}
+        for _ in range(2):
+            req = queue.next()
+            guard = Mock(fast_history=True)
+            guard.fetch.return_value = FIELDS, [[B,req.dates[0],"20251231","a"]], False
+            fh.execute(store, guard, req, CAT["fina_audit"], queue, {})
+        assert plan(store, monkeypatch, stocks=STOCKS[1:]).next() is None
+
+
+def test_vip_large_page_recovers_old_ceiling_only_once(tmp_path, monkeypatch):
+    name = "fina_mainbz_vip"
+    spec = h.supplement.SPECS[name]
+    clock = h.datetime.now(h.CST)
+    day = "20191231"
+    monkeypatch.setattr(h.supplement, "period_dates", lambda *_: (day,))
+    monkeypatch.setitem(h.supplement.VARIANTS, name, ("type", ["D"]))
+    with closing(Store(tmp_path)) as store:
+        def queued(history):
+            return h.supplement.candidates(store.db, clock, [], clock.date(), specs={name: spec},
+                                           history_only=history)
+        job = Job(name, day, {"period":day, "type":"D"}, "D")
+        store.record(job, "page_limit", pages=400)
+        assert not queued(False)
+        assert queued(True)[0].job.params == job.params
+        store.record(job, "page_limit", pages=400)
+        assert not queued(True)

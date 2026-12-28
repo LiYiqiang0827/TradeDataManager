@@ -209,14 +209,18 @@ PAGES = {
 VIP_ANNOUNCEMENTS = frozenset({
     "income_vip", "balancesheet_vip", "cashflow_vip", "forecast_vip", "express_vip",
 })
-TESTED_PAGES = {
-    "stk_factor": 6000, "stk_factor_pro": 6000, "fina_indicator_vip": 3000,
-    **dict.fromkeys(VIP_ANNOUNCEMENTS, 3000),
-}
+# A requested target for the relay, not a claim about official page sizes.
+# A rejected request reverts to the normal size. Capped replies advance by
+# their actual length and are probed again, even if has_more is false.
+FINANCIAL_TARGET = 5000
+FINANCIAL_VIP = VIP_ANNOUNCEMENTS | {"fina_indicator_vip", "fina_mainbz_vip"}
+TESTED_PAGES = {"stk_factor": 6000, "stk_factor_pro": 6000}
 
 
 def page_size(client, name, default):
     if getattr(client, "fast_history", False) is True:
+        if name in FINANCIAL_VIP:
+            return FINANCIAL_TARGET
         if name in PAGES:
             return PAGES[name][0]
         return TESTED_PAGES.get(name, default)
@@ -228,7 +232,7 @@ def probe_short(actual, size, default, hint):
     # caps and unmarked short responses at the actual offset. Never assume
     # a full page is the end of a partition.
     return size > default and actual < size and (
-        hint is None or actual == default or actual in (100, 200, 300, 400, 500)
+        hint is None or actual == default or actual in (100, 150, 200, 250, 300, 400, 500)
         or actual % 500 == 0
     )
 

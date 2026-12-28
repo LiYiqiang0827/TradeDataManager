@@ -11,7 +11,7 @@ from .store import fetch_partition, now
 from .transport import RelayError
 
 
-WORKERS = 16
+WORKERS = 24
 WINDOW = 256
 # Independent single-date requests only. Large joins, dependent constituents,
 # calendar checks, multi-date ranges and version repairs keep their own planners.

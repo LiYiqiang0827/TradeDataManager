@@ -17,7 +17,8 @@ def test_parallel_claims_reports_and_serial_publication(tmp_path, monkeypatch):
         pass
     monkeypatch.setattr(lanes, "credentials", lambda p: "http://example.invalid/" if p.suffix == ".url" else "test")
     expected = ("bak_basic stk_premarket st margin cyq_perf bak_daily suspend stk_factor "
-                "cyq_chips income_vip cashflow_vip balancesheet_vip").split()
+                "cyq_chips income_vip cashflow_vip balancesheet_vip "
+                "forecast_vip cashflow fina_audit daily_info express fina_mainbz income fina_indicator").split()
     monkeypatch.setattr(h.ordered_history, "GROUPS", (("A", "bak_basic weekly stk_premarket st"),
                                                     ("B", " ".join([*expected[3:], "fund_nav"]))))
     assert lanes.LANES == len(expected)
@@ -41,16 +42,16 @@ def test_parallel_claims_reports_and_serial_publication(tmp_path, monkeypatch):
         claimed.extend(n for _, n in targets)
         return "review"
 
-    assert lanes.run_parallel(root, tmp_path, run, 16) == 0
+    assert lanes.run_parallel(root, tmp_path, run, 24) == 0
     assert sorted(claimed) == sorted([*expected, "fund_nav"])
     assert {x["api"] for x in live[0]["lanes"]} == set(expected)
-    assert live[0]["parallel"] == 12
-    assert sorted(x["workers"] for x in live[0]["lanes"]) == [1]*11 + [5]
-    assert live[0]["state"] == "running" and live[0]["workers"] == 16
+    assert live[0]["parallel"] == 20
+    assert sorted(x["workers"] for x in live[0]["lanes"]) == [1]*19 + [5]
+    assert live[0]["state"] == "running" and live[0]["workers"] == 24
     final = json.loads((tmp_path/"history.json").read_text())
-    assert final["workers"] == 0 and final["outcomes"] == {"ok":12}
+    assert final["workers"] == 0 and final["outcomes"] == {"ok":20}
     with closing(h.Store(root)) as store:
-        assert store.db.execute("SELECT count(*) FROM published").fetchone()[0] == 12
+        assert store.db.execute("SELECT count(*) FROM published").fetchone()[0] == 20
 
 
 def test_local_bars_never_request_or_consume_quota(tmp_path, monkeypatch):
