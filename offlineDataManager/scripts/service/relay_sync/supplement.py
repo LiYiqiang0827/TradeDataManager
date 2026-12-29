@@ -428,6 +428,15 @@ LARGE_PAGES = {"ccass_hold_detail": 6000, "ccass_hold": 5000, "us_daily": 6000,
                "us_daily_adj": 8000, "us_adjfactor": 15000}
 
 
+class DuplicateHoldingsPage(RelayError):
+    """Keep the rejected first page for local review, never as a complete day."""
+
+    def __init__(self, fields, rows):
+        super().__init__("duplicate")
+        self.payload = encode([fields, rows]).encode()
+        self.count = len(rows)
+
+
 def collect(client, req, meta, max_pages=400, *, store=None):
     """Validate the whole response before publishing even one date."""
     job = req.job
@@ -528,6 +537,13 @@ def collect(client, req, meta, max_pages=400, *, store=None):
                 raise RelayError("schema_width" if job.name in pinned else "schema")
             digest = hashlib.sha256(encode(row).encode()).digest()
             if digest in seen:
+                if (index == 0 and job.name == "ccass_hold" and not job.variant
+                        and req.dates == (job.day,) and job.params == {"trade_date": job.day}
+                        and getattr(client, "fast_history", False) is True
+                        and {"trade_date", "ts_code"} <= pos.keys()
+                        and all(len(r) == len(cols) and r[pos["trade_date"]] == job.day
+                                and r[pos["ts_code"]] for r in rows)):
+                    raise DuplicateHoldingsPage(cols, rows)
                 raise RelayError("duplicate" if index == 0 else "page_overlap")
             seen.add(digest)
             if len(seen) > 400000:

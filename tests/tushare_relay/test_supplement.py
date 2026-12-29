@@ -612,7 +612,14 @@ def test_us_etf_mixed_legacy_history_isolated_and_replaced_by_symbol(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["fund_factor_pro", "stk_factor_pro"])
-def test_factor_pages_request_full_projection_and_diagnose_bad_page(name, tmp_path):
+def test_factor_pages_request_full_projection_and_diagnose_bad_page(name, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from offlineDataManager.scripts.service.relay_sync import auction
+
+    # The temporary volume and clock are independent of the running scheduler.
+    volume = SimpleNamespace(free=auction.MIN_DISK - 1)
+    monkeypatch.setattr(auction, "shutil", SimpleNamespace(disk_usage=lambda _: volume))
+    monkeypatch.setattr(auction, "outside_daily", lambda _: True)
     day = "20261222"
     meta = s.catalog()[name]
     fields = list(meta["columns"])
@@ -625,6 +632,9 @@ def test_factor_pages_request_full_projection_and_diagnose_bad_page(name, tmp_pa
     assert all(call.kwargs["fields"] == ",".join(fields) for call in client.fetch.call_args_list)
     guard = s.ProgressGuard(client, tmp_path, tmp_path, s.time.monotonic()+60)
     guard.progress = {}
+    with pytest.raises(s.RelayError, match="deferred"):
+        guard.check()
+    volume.free = auction.MIN_DISK
     for cols, row, kind in (
         (fields[::-1], second[::-1], "schema_order"),
         (fields[:-1], second[:-1], "fields"),

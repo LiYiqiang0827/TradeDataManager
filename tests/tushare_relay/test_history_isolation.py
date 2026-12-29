@@ -28,6 +28,48 @@ def test_history_isolates_source_duplicate_without_relaxing_daily_or_permission(
         assert not supplement.candidates(*args, history_only=True)
 
 
+def test_duplicate_holdings_evidence_is_bound_to_the_rejected_day(tmp_path, monkeypatch):
+    import json
+    from offlineDataManager.scripts.service.relay_sync import archive
+
+    monkeypatch.setattr(h.HistoryGuard, "check", lambda _: None)
+    monkeypatch.setattr(h, "is_running", lambda *a: False)
+    monkeypatch.setattr(h, "quota", lambda *a: dict(supplement_remaining=100, gates=[]))
+    api = "ccass_hold"
+    days = iter(["20260106", "20260105"])
+    def planned(self, store, clock, denied, report, **kwargs):
+        assert api not in denied
+        return [supplement.build_request(api, supplement.SPECS[api], (next(days),))]
+    monkeypatch.setattr(h.ordered_history.Queue, "next", planned)
+    fields = ["trade_date", "ts_code", "hold_nums"]
+    page = [["20260106", "00001.HK", 2]] * 2 + [["20260106", "00002.HK", 3]]
+    replies = [(fields, page, True), (fields, [["20260105", "00001.HK", 2]], False)]
+    client = SimpleNamespace(fast_history=True, fetch=Mock(side_effect=replies))
+    with closing(Store(tmp_path)) as store:
+        store.db.execute("INSERT INTO settings VALUES ('first_day','20260109')")
+        report = dict(outcomes=Counter())
+        assert h.run(store, client, tmp_path, report, limit=2, ordered=True,
+                     targets=iter(())) == "limited"
+        assert report["outcomes"] == {"duplicate": 1, "ok": 1}
+        rows = store.db.execute("SELECT day,state,n,pages,digest FROM events ORDER BY id").fetchall()
+        assert len(rows) == 2
+        assert rows[0][:4] == ("20260106", "duplicate", len(page), 1)
+        digest = rows[0][4]
+        assert json.loads(archive._checked(archive.payload(store.db, api, digest), digest)) == [fields, page]
+        assert store.db.execute("SELECT day FROM heads").fetchall() == [("20260105",)]
+        assert client.fetch.call_count == 2
+
+
+def test_duplicate_holdings_rejects_mixed_dates_without_attaching_evidence():
+    api = "ccass_hold"
+    req = supplement.build_request(api, supplement.SPECS[api], ("20260106",))
+    page = [["20260106", "00001.HK"]] * 2 + [["20260105", "00002.HK"]]
+    client = SimpleNamespace(fast_history=True, fetch=Mock(return_value=(["trade_date", "ts_code"], page, True)))
+    with pytest.raises(transport.RelayError, match="duplicate") as caught:
+        supplement.collect(client, req, supplement.catalog()[api])
+    assert not isinstance(caught.value, supplement.DuplicateHoldingsPage)
+
+
 def test_suspend_scope_review_does_not_hold_other_days(tmp_path, monkeypatch):
     monkeypatch.setattr(replay, "calendar", lambda *_: ({"20190603", "20190604"}, []))
     with closing(Store(tmp_path)) as store:

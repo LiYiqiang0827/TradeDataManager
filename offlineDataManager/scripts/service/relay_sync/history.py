@@ -596,6 +596,11 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                         continue
                     if financial:
                         financial_history.note_failure(store, req, state, report)
+                    elif isinstance(exc, supplement.DuplicateHoldingsPage):
+                        # An audit can verify the original response without spending
+                        # another request. Keep the failure and leave heads unchanged.
+                        guard.check()
+                        store.record(job, state, n=exc.count, pages=1, payload=exc.payload)
                     else:
                         store.record(job, state, pages=report["pages"])
                 finally:
