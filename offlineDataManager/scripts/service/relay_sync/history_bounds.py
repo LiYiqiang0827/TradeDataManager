@@ -313,6 +313,14 @@ def prepare(store, name, meta, guard, end, *, pending=True):
     with history_slot(guard.control, name) as held:
         if not held:
             raise RelayError("deferred")
+        if (name == "us_daily_adj" and record.get("reason") == "transient"
+                and not record.get("checks") and not record.get("candidate")):
+            # A full US market year can time out even with limit=64. Resume
+            # with the paginated open-session jobs instead of retrying the
+            # initial probe on every pass. Never infer a floor from a timeout.
+            record.update(method="calendar", state="fallback", order="oldest_first")
+            _save(db, name, record)
+            return read_bounds(db, name)[name]
         guard.report.update(pages=0, state="running", active=None, workers=1, inflight=1,
                             boundary_probe=True,
                             batch_size=0, batch_start=ymd(START))
@@ -351,6 +359,8 @@ def prioritize(dates, bound):
     floor = bound.get("floor")
     if floor:
         return [d for d in dates if d >= floor]
+    if bound.get("order") == "oldest_first":
+        return sorted(dates)
     candidate = bound.get("candidate", "")
     if bound.get("state") == "awaiting_publication" and candidate in dates:
         return [candidate, *(d for d in dates if d > candidate), *(d for d in dates if d < candidate)]

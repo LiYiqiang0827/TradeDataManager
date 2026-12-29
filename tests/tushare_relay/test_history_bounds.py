@@ -104,6 +104,35 @@ def test_resume_probe_after_rate_limit_and_reject_false_empty(tmp_path):
         assert not result["floor"]
 
 
+def test_us_adjusted_timeout_resumes_on_calendar_without_losing_dates(tmp_path, monkeypatch):
+    name = "us_daily_adj"
+    fetch = Mock(side_effect=RelayError("transient"))
+    with closing(Store(tmp_path)) as store:
+        with pytest.raises(RelayError, match="transient"):
+            b.prepare(store, name, CAT[name], guard(tmp_path, fetch), END)
+        assert b.read_bounds(store.db, name)[name]["state"] == "probing"
+        bound = b.prepare(store, name, CAT[name], guard(tmp_path, fetch), END)
+        assert bound["state"] == "fallback" and bound["method"] == "calendar"
+        assert bound["reason"] == "transient" and not bound["floor"]
+        assert fetch.call_count == 1
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+        days = ["20150105", "20150102", "20150103", "20150101"]
+        assert b.prioritize(days, bound) == sorted(days)
+        store.db.execute("INSERT INTO settings VALUES ('first_day','20150106')")
+        monkeypatch.setattr(h, "calendar", lambda *a: (set(days), []))
+        for d in days:
+            store.save(Job("us_tradecal", d, {}), ["cal_date", "is_open"],
+                       [[d, int(d in ("20150102", "20150105"))]], 1)
+        def next_open():
+            jobs, _ = h.backlog(store.db, store.root, datetime.now(h.CST),
+                                names={name}, parallel=True, bound=bound)
+            return jobs[0].job
+        first = next_open()
+        assert first.params == {"trade_date": "20150102"}
+        store.save(first, ["ts_code", "trade_date"], [["A", first.day]], 1)
+        assert next_open().params == {"trade_date": "20150105"}
+
+
 def test_boundary_checks_yield_at_rotation_and_resume_without_extending(tmp_path, monkeypatch):
     name = "limit_step"
     client = Mock(track_pages=True)
