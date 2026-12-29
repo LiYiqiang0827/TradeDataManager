@@ -428,7 +428,7 @@ LARGE_PAGES = {"ccass_hold_detail": 6000, "ccass_hold": 5000, "us_daily": 6000,
                "us_daily_adj": 8000, "us_adjfactor": 15000}
 
 
-def collect(client, req, meta, max_pages=400):
+def collect(client, req, meta, max_pages=400, *, store=None):
     """Validate the whole response before publishing even one date."""
     job = req.job
     if job.name == "us_etf_daily" and (not job.variant or job.variant != job.params.get("ts_code")):
@@ -477,6 +477,11 @@ def collect(client, req, meta, max_pages=400):
         if isinstance(client, ProgressGuard):
             client.page_checkpoint(index, len(seen))
         rpm = min(10, meta["rpm"])
+        if (store is not None and job.name == "tdx_member" and not job.variant
+                and req.dates == (job.day,) and len(seen) > 100000):
+            from .tdx_tail import complete
+            rows, calls = complete(store, client, job, fields, buckets[job.day], rpm)
+            return fields, {job.day: rows}, index + calls
         if live:
             cols, rows, hint = client.fetch(job.name, job.params, rpm=rpm, fields=requested)
         else:
@@ -779,7 +784,13 @@ def published_since(db, req, queued_at):
 
 def execute(store, guard, req, meta, summary):
     job = req.job
-    fields, buckets, pages = collect(guard, req, meta)
+    if job.name == "tdx_member":
+        fields, buckets, pages = collect(guard, req, meta, store=store)
+        if len(buckets.get(job.day, ())) > 100000:
+            job = replace(job, params=dict(job.params, review_scope="large_snapshot"))
+            req = replace(req, job=job)
+    else:
+        fields, buckets, pages = collect(guard, req, meta)
     if job.name == "ccass_hold_detail":
         from .page_recovery import validate
         summary_frame = read("ccass_hold", job.day, root=store.root)

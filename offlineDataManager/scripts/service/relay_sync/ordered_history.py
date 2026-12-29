@@ -111,7 +111,7 @@ class Targets:
 
 # Empty first pages in these feeds can occupy a lane for an entire pass.
 # Keep each verified no_event checkpoint and yield once to unserved feeds.
-SPARSE_TURNS = frozenset({"ci_index_weight_d", "dc_hot", "kpl_concept_cons",
+SPARSE_TURNS = frozenset({"ci_index_weight_d", "dc_hot", "ths_hot", "kpl_concept_cons",
                           "cyq_chips", "index_weight"})
 
 

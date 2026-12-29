@@ -622,7 +622,9 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                 # only a durable, single-date checkpoint. Preserve the
                 # full validation and API-wide stop for other failures.
                 isolated = fast and len(req.dates) == 1 and (
-                    (job.name == "ts_member" and state == "quarantine_count")
+                    (job.name in MEMBERS and state == "empty_chunk")
+                    or (job.name == "suspend" and state == "review_scope")
+                    or (job.name == "ts_member" and state == "quarantine_count")
                     or (job.name == "dc_member" and state == "quarantine_boards")
                     or (job.name in {"dc_hot", "ths_hot"} and state == "missing_code" and job.variant)
                     or (job.name in {"ccass_hold", "fut_wsr", "stk_trend_kofia"}

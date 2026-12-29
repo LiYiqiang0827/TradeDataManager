@@ -28,6 +28,16 @@ def test_history_isolates_source_duplicate_without_relaxing_daily_or_permission(
         assert not supplement.candidates(*args, history_only=True)
 
 
+def test_suspend_scope_review_does_not_hold_other_days(tmp_path, monkeypatch):
+    monkeypatch.setattr(replay, "calendar", lambda *_: ({"20190603", "20190604"}, []))
+    with closing(Store(tmp_path)) as store:
+        store.record(Job("suspend", "20190603", {}), "review_scope")
+        jobs, _ = replay.candidates(store.db, tmp_path, datetime.now(h.CST), names={"suspend"})
+        assert jobs and jobs[0].job.day != "20190603"
+        store.record(Job("suspend", jobs[0].job.day, {}), "permission")
+        assert not replay.candidates(store.db, tmp_path, datetime.now(h.CST), names={"suspend"})[0]
+
+
 def test_hotlist_error_only_holds_one_group(tmp_path, monkeypatch):
     monkeypatch.setattr(replay, "calendar", lambda *_: ({"20260106"}, []))
     with closing(Store(tmp_path)) as store:
@@ -63,7 +73,10 @@ def test_duplicate_response_does_not_cancel_other_dates_in_pool(tmp_path, monkey
         assert not h.still_needed(store.db, jobs[0])
 
 
-@pytest.mark.parametrize("api,reason", [("ts_member","quarantine_count"), ("dc_member","quarantine_boards")])
+@pytest.mark.parametrize("api,reason", [
+    ("ts_member", "quarantine_count"), ("dc_member", "quarantine_boards"),
+    ("ts_member", "empty_chunk"), ("dc_member", "empty_chunk"),
+])
 def test_member_quarantine_yields_to_next_day(tmp_path, monkeypatch, api, reason):
     monkeypatch.setattr(h.HistoryGuard, "check", lambda _: None)
     monkeypatch.setattr(h, "is_running", lambda *a: False)

@@ -412,7 +412,8 @@ def candidates(db, root, clock, *, names=None, bound=None):
         )
         # A verified blank range remains pending review, without freezing
         # the remaining dates. A missing ticker blocks only its ranking group.
-        isolated = name in {"limit_list_ths", "limit_list"} and state == "empty"
+        isolated = ((name in {"limit_list_ths", "limit_list"} and state == "empty")
+                    or (name == "suspend" and state == "review_scope"))
         if name in {"dc_hot", "ths_hot"}:
             cache["hot_hold"] = {label for (_, label), (s, stamp) in states.items()
                                  if label and s == "missing_code" and clock - datetime.fromisoformat(stamp) < DAY}
