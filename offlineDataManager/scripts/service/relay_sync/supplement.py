@@ -436,6 +436,10 @@ def collect(client, req, meta, max_pages=400):
     default = size
     if req.kind != "factor_review":
         size = page_limits.page_size(client, job.name, size)
+    # The AUM feed reorders equal sort keys between pages. Use the tested
+    # daily page size for ordinary updates too, retaining all overlap checks.
+    if job.name == "fund_aum_amc_kofia" and req.kind == "daily_date":
+        size = page_limits.PAGES[job.name][0]
     financial = req.kind == "financial_batch"
     if financial and job.name not in {"margin_coll", "us_etf_daily"}:
         # Overseas line items support 10k pages. For indicators use the
@@ -451,7 +455,7 @@ def collect(client, req, meta, max_pages=400):
     factors = {"fund_factor_pro", "stk_factor_pro"}
     from .replay import PINNED_REPLAY
     pinned = factors | PINNED_REPLAY
-    full_projection = {"bc_bestotcqt", "bc_otcqt", "fut_wsr"} | pinned
+    full_projection = {"bc_bestotcqt", "bc_otcqt", "fut_wsr", "npr"} | pinned
     requested = ",".join(meta["columns"]) if job.name in full_projection else job.fields
     if job.name == "fina_indicator":
         # Request the version and other key fields first, retaining the full projection.

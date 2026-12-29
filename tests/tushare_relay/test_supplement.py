@@ -258,6 +258,8 @@ def test_kofia_one_day_still_rejects_overlap(tmp_path, name):
         client.fetch.return_value = fields, [["20260106", "A"]], True
         with pytest.raises(s.RelayError, match="page_overlap"):
             s.collect(client, req, s.catalog()[name])
+        if name == "fund_aum_amc_kofia":
+            assert client.fetch.call_args.args[1]["limit"] == 9000
         assert not store.published(req.job)
         client.fetch.return_value = fields, [["20260105", "A"]], False
         with pytest.raises(s.RelayError, match="scope_date"):
@@ -560,9 +562,16 @@ def test_policy_duplicate_retries_only_affected_dates_after_cooldown(tmp_path, m
         assert retry.dates == ("20260106",)
         assert retry.job.params["start_date"] == "2026-01-06 00:00:00"
         client = Mock()
-        client.fetch.return_value = ["pubtime", "title"], [["2026-01-06", "report"]] * 2, False
+        cols = list(s.catalog()["npr"]["columns"])
+        row = [dict(pubtime="2026-01-06", title="report", url="u1").get(k) for k in cols]
+        client.fetch.return_value = cols, [row, row], False
         with pytest.raises(tr.RelayError, match="duplicate"):
             s.collect(client, retry, s.catalog()["npr"])
+        assert "url" in client.fetch.call_args.kwargs["fields"].split(",")
+        other = row.copy()
+        other[cols.index("url")] = "u2"
+        client.fetch.return_value = cols, [row, other], False
+        assert s.collect(client, retry, s.catalog()["npr"])[1][retry.job.day] == [row, other]
         assert not store.published(retry.job)
 
 

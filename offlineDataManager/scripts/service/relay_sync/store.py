@@ -566,7 +566,13 @@ def fetch_partition(store, client, job, meta, *, max_pages=400, review_empty=Fal
     if cross_page and job.name in ex.CONTRACTS:
         return store.isolate(job, columns, rows, i + 1, "page_overlap")
     if collision or cross_page:
-        return store.isolate(job, columns, rows, i + 1, "duplicate")
+        state = store.isolate(job, columns, rows, i + 1, "duplicate")
+        if (collision and not cross_page and not job.variant
+                and job.name in {"stk_holdernumber", "top10_holders", "top10_floatholders"}
+                and job.params == {"ann_date": job.day}):
+            from .verified_snapshots import recheck
+            return recheck(store, client, job, meta, columns, rows, i + 1)
+        return state
     if job.name == "stk_auction_tick" and not job.variant.startswith("manual-"):
         stamps = [str(r[cols["trade_time"]])[11:19] for r in rows]
         if min(stamps) > "09:16:00" or max(stamps) < "09:24:50":

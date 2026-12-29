@@ -486,7 +486,13 @@ def execute(store, client, req):
         # inside this exact wire interval, never synthesize closed-day events.
         from .financial_history import dates
         wire = replace(req, dates=tuple(dates(min(req.dates), max(req.dates))))
-    fields, buckets, count = collect(client, wire, contract)
+    try:
+        fields, buckets, count = collect(client, wire, contract)
+    except RelayError as exc:
+        if exc.kind != "duplicate" or job.name != "suspend" or req.dates != (job.day,):
+            raise
+        from .verified_snapshots import retry_suspend
+        return retry_suspend(store, client, job, contract)
     if wire is not req and buckets.keys() - set(req.dates):
         from .local_coverage import index_coverage
         covered = index_coverage(store.root, job.name).get(job.variant, ())

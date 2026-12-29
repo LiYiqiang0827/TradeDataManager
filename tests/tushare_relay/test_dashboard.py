@@ -437,3 +437,29 @@ def test_superseded_probe_needs_real_scoped_publication(tmp_path):
         assert row()["errors"] == 1
         s.record(job, "invalid")
         assert row()["errors"] == 2
+
+
+def test_reviews_match_one_response_without_adding_coverage(tmp_path):
+    name, day = "sz_daily_info", "20260106"
+    job = Job(name, day, {})
+    goals = {name: ({day}, {""}, "交易日")}
+    with closing(Store(tmp_path)) as store:
+        store.record(job, "empty")
+        stamp = store.db.execute("SELECT checked_at FROM events").fetchone()[0]
+        evidence = {"note": "单日和区间重查均空", "status": "已复核有缺口",
+                    "events": [[name, day, "", "empty", stamp]]}
+        reviews = d.review_index({"items": [evidence]})
+
+        def row():
+            return d.rows_for(store.db, goals, {}, reviews=reviews)[name]
+
+        before = row()
+        assert before["errors"] == before["reviewedErrors"] == 1
+        assert before["hits"] == before["count"] == before["checked"] == 0
+        store.record(job, "empty")
+        assert not row().get("reviewedErrors")
+        store.record(job, "schema")
+        assert not row().get("reviewedErrors")
+        store.save(job, ["trade_date"], [[day]], 1)
+        assert row()["hits"] == 1 and not row()["errors"]
+    assert d.review_index({"items": [{"status": "已覆盖", "events": [1]}]}) == {}

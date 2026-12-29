@@ -5,7 +5,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g,x=>({"&":"&amp;","<":"&lt;",
 const date = d => !d?"—":d.replace(/^(\d{4})(\d{2})(\d{2})$/,"$1-$2-$3").replace(/^(\d{4})(\d{2})$/,"$1-$2");
 const time = t => t ? t.substring(0,19).replace("T"," ") : "—";
 const short = v => v>=10000 ? (v/10000).toFixed(1)+"万" : fmt(Math.round(v));
-const needsReview = x => !x.localBars && (x.status === "待复核" || x.errors > 0 || x.missingClasses?.length > 0);
+const needsReview = x => !x.localBars && (x.status === "待复核" || x.errors > (x.reviewedErrors || 0) || x.missingClasses?.length > 0);
 const checked = x => ["已查完","已覆盖","下载结束"].includes(x.status);
 const hasRange = r => r.start && r.end;
 const dateRange = r => hasRange(r)?'<span class="range"><span>开始　'+esc(date(r.start))+'</span><span>结束　'+esc(date(r.end))+'</span></span>':r.snapshot?"快照":"—";
@@ -14,7 +14,7 @@ const pct = x => x.goal ? (x.checked*100/x.goal).toFixed(1)+"%" : "—";
 const pagePct = p => p?(p.utilization*100).toFixed(1)+"%":"暂无样本";
 const pageLabel = p => p?'<small title="近 15 分钟分页利用率">利用率 '+pagePct(p)+'</small>':"";
 const track = x => '<div class="track"><span style="width:'+pct(x)+'"></span></div>';
-const badge = x => '<span class="badge '+(checked(x)?"bDone":x.status==="下载中"?"bLive":x.status==="待复核"?"bWarn":"")+'">'+esc(x.status)+'</span>';
+const badge = x => '<span class="badge '+(checked(x)?"bDone":x.status==="下载中"?"bLive":["待复核","已复核有缺口","等待更新"].includes(x.status)?"bWarn":"")+'">'+esc(x.status)+'</span>';
 const labels = ["入库行数","发布分区","发出请求"], units = ["行","个","次"];
 let data, all=[], showing=[], group=-1, index=0, span=30, metric=0, selected="", busy=false;
 const PER=10;
@@ -53,7 +53,7 @@ function renderSummary(){
  }
  const recent=s.series.at(-1);
  $("speeds").innerHTML=labels.map((label,i)=>'<button class="'+(metric===i?"sel":"")+'" data-metric="'+i+'" aria-pressed="'+(metric===i)+'">'+label+' / 分<b>'+fmt(recent[i])+'</b></button>').join("");
- $("resources").innerHTML=[["本机历史请求",fmt(s.used)+" / "+fmt(s.cap)],[multi?"共享上限":"当前档位",s.pace?s.pace+" 次/分":"—"],["近 15 分钟分页利用率",pagePct(s.paging15m)],["外盘可用",s.disk==null?"离线":fmt(s.disk)+" GiB"],["内盘可用",fmt(s.local)+" GiB"],["日更待核",fmt(s.daily)],["历史待复核",all.filter(needsReview).length+" 项"]].map(([k,v])=>'<span>'+k+'<b class="'+(v==="离线"?"amber":"")+'">'+v+'</b></span>').join("");
+ $("resources").innerHTML=[["本机历史请求",fmt(s.used)+" / "+fmt(s.cap)],[multi?"共享上限":"当前档位",s.pace?s.pace+" 次/分":"—"],["近 15 分钟分页利用率",pagePct(s.paging15m)],["外盘可用",s.disk==null?"离线":fmt(s.disk)+" GiB"],["内盘可用",fmt(s.local)+" GiB"],["日更待核",fmt(s.daily)],["历史待复核",all.filter(needsReview).length+" 项"],["已复核有缺口",all.filter(x=>x.reviewStatus==="已复核有缺口").length+" 项"],["等待更新",all.filter(x=>x.reviewStatus==="等待更新").length+" 项"]].map(([k,v])=>'<span>'+k+'<b class="'+(v==="离线"?"amber":"")+'">'+v+'</b></span>').join("");
  draw();
 }
 function draw(){
@@ -103,7 +103,7 @@ function renderList(){
  $("tabname").textContent=nav[group+1].name;
  $("found").textContent=showing.length+" 项";
  $("table").innerHTML=showing.slice(index*PER,index*PER+PER).map(r=>
-  '<tr data-api="'+r.api+'" class="'+(r.status==="下载中"?"current":"")+'"><td><button class="namebtn">'+esc(r.title)+'</button><small class="code">'+esc(r.api)+'</small></td><td>'+badge(r)+(r.errors&&!r.localBars?'<small class="amber">'+fmt(r.errors)+' 待核</small>':"")+'</td><td><div class="mini">'+
+  '<tr data-api="'+r.api+'" class="'+(r.status==="下载中"?"current":"")+'"><td><button class="namebtn">'+esc(r.title)+'</button><small class="code">'+esc(r.api)+'</small></td><td>'+badge(r)+(r.errors&&!r.localBars?'<small class="amber">'+fmt(r.errors)+' 条异常，已核 '+fmt(r.reviewedErrors||0)+' 条</small>':"")+'</td><td><div class="mini">'+
   progressCell(r)+
   '</div></td><td class="num">'+fmt(r.rows)+'</td><td>'+dateRange(r)+'</td><td class="num">'+fmt(r.calls)+pageLabel(r.paging15m)+'</td><td class="arrow">›</td></tr>').join("")||'<tr><td colspan="7" class="empty">未找到匹配的接口</td></tr>';
  $("footnote").textContent="已发布 "+fmt(showing.reduce((n,r)=>n+r.rows,0))+" 行 · 点击接口查看详情";
@@ -134,8 +134,9 @@ function showDetail(){
   ["满页 / 总页",fmt(p.full)+" / "+fmt(p.pages)],
   ["空首页 / 空尾页",fmt(p.empty)+" / "+fmt(p.emptyTail)+" 页"],
   ["平均每次请求",fmt(Math.round(p.avgRows*10)/10)+" 行"]);
- if(r.error)fields.push(["待核原因",({empty:"接口返回空数据",permission:"权限不足",page_overlap:"分页数据重叠",invalid:"参数或业务错误",schema:"字段结构不符",deferred:"等待续传",duplicate:"重复记录",security_backoff:"异常股票等待单独重试",quarantine_count:"数量校验未通过"})[r.error]||r.error]);
- if(r.dates?.length)fields.push(["待核分区示例",r.dates.map(date).join("、")]);
+ if(r.reviewNote)fields.push(["已复核记录",r.reviewNote]);
+ if(r.error)fields.push(["最近异常",({empty:"接口返回空数据",permission:"权限不足",page_overlap:"分页数据重叠",invalid:"参数或业务错误",schema:"字段结构不符",deferred:"等待续传",duplicate:"重复记录",security_backoff:"异常股票等待单独重试",quarantine_count:"数量校验未通过"})[r.error]||r.error]);
+ if(r.dates?.length)fields.push(["异常分区示例",r.dates.map(date).join("、")]);
  if(r.internal!=null)fields.push(["启动前内盘 / 外盘",fmt(r.internal)+" / "+fmt(r.external)+" 个中转分区"]);
  if(r.originalKeys!=null)fields.push(["可复用的原库记录",fmt(r.originalKeys)+" 个代码与日期组合"]);
  if(r.legacy!=null)fields.push(["原库另计",fmt(r.legacy)+" 行"]);
@@ -186,7 +187,7 @@ $("jump").onclick=()=>{if(!data)return;const a=all.find(x=>x.api===data.active);
 $("csv").onclick=()=>{
  const pageColumns=["返回行数","请求上限合计","满页数","总页数","首请求空页数","翻页空尾页数","每请求平均行数","分页利用率"];
  const pageValues=p=>p?[p.rows,p.limit,p.full,p.pages,p.empty,p.emptyTail,p.avgRows.toFixed(2),pagePct(p)]:pageColumns.map(()=>"");
- const rows=[["大类","接口","名称","状态","已查分区","目标分区","单位","已发布分区","入库行数","数据开始日期","数据结束日期","请求/分","待核分区","文档上限","更新时间",...pageColumns.map(k=>"近15分钟"+k),"最近一页limit","最近一页offset","最近一页返回行数"],...showing.map(r=>[data.groups[r.group].name,r.api,r.title,r.status,r.goal?r.checked:"",r.goal||"",r.unit,r.count,r.rows,r.start,r.end,r.calls,r.errors,r.page,time(r.last),...pageValues(r.paging15m),r.lastPage?.limit??"",r.lastPage?.offset??"",r.lastPage?.rows??""])];
+ const rows=[["大类","接口","名称","状态","已查分区","目标分区","单位","已发布分区","入库行数","数据开始日期","数据结束日期","请求/分","异常分区","已复核分区","复核说明","文档上限","更新时间",...pageColumns.map(k=>"近15分钟"+k),"最近一页limit","最近一页offset","最近一页返回行数"],...showing.map(r=>[data.groups[r.group].name,r.api,r.title,r.status,r.goal?r.checked:"",r.goal||"",r.unit,r.count,r.rows,r.start,r.end,r.calls,r.errors,r.reviewedErrors||0,r.reviewNote||"",r.page,time(r.last),...pageValues(r.paging15m),r.lastPage?.limit??"",r.lastPage?.offset??"",r.lastPage?.rows??""])];
  const url=URL.createObjectURL(new Blob(["\ufeff"+rows.map(row=>row.map(c=>'"'+String(c??"").replaceAll('"','""')+'"').join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"}));
  const a=document.createElement("a");a.href=url;a.download="Tushare历史下载_"+data.time.slice(0,10)+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 };

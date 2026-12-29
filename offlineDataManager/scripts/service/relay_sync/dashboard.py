@@ -287,7 +287,25 @@ class EventIndex:
                 rows[name]["checked"] += (mask & masks[name]).bit_count()
 
 
-def rows_for(db, goals, legacy, events=None):
+def review_index(data):
+    """Bind each decision to the exact response. A new attempt needs fresh evidence."""
+    result = {}
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return result
+    for record in data["items"]:
+        if not isinstance(record, dict) or not isinstance(record.get("note"), str) or not record["note"]:
+            continue
+        if record.get("status") not in {"已复核有缺口", "等待更新", "已修复"}:
+            continue
+        if not isinstance(record.get("events"), list):
+            continue
+        for stamp in record["events"]:
+            if isinstance(stamp, list) and len(stamp) == 5 and all(isinstance(k, str) for k in stamp):
+                result[tuple(stamp)] = record
+    return result
+
+
+def rows_for(db, goals, legacy, events=None, *, reviews=None):
     if events is None:
         events = EventIndex()
         events.refresh(db)
@@ -367,6 +385,11 @@ def rows_for(db, goals, legacy, events=None):
             r["superseded"] = r.get("superseded", 0) + 1
             continue
         r["errors"] += 1
+        decision = reviews.get((*key, state, at)) if reviews else None
+        if decision:
+            r["reviewedErrors"] = r.get("reviewedErrors", 0) + 1
+            r["reviewStatus"] = decision["status"]
+            r["reviewNote"] = decision["note"]
         if len(r["dates"]) < 12 and day not in r["dates"]:
             r["dates"].append(day)
         if at > r.get("errorAt", ""):
@@ -458,7 +481,9 @@ def snapshot(offline=OFFLINE, control=CONTROL, *, events=None):
             events = EventIndex()
         info = (root / "catalog.sqlite3").stat()
         events.refresh(db, (info.st_dev, info.st_ino), now=now)
-        rows = rows_for(db, goals, legacy, events)
+        decisions = load(control/"partition_reviews.json")
+        reviews = review_index(decisions)
+        rows = rows_for(db, goals, legacy, events, reviews=reviews)
         events.apply_statements(db, rows, cutoff)
         if locked:
             for lane in status.get("lanes", [status]):
@@ -500,13 +525,25 @@ def snapshot(offline=OFFLINE, control=CONTROL, *, events=None):
         if check.get("at") and name not in LOCAL_BARS:
             r.update(internal=old.get("internal", 0), external=old.get("external", 0),
                      originalKeys=old.get("original_keys"))
+        blocked = status.get("blocked", {}).get(name)
+        # An old pass may still list a partition that has since been repaired.
+        # Only accept decisions for that same scheduler pass and reason.
+        if blocked and status.get("started"):
+            decision = reviews.get((name, "", "", blocked, status["started"]))
+            if decision:
+                blocked = None
+                r.setdefault("reviewNote", decision["note"])
+                r.setdefault("reviewStatus", decision["status"])
         if name in LOCAL_BARS:
             label = "日线合成"
         elif name in live:
             label = "下载中"
-        elif r["errors"] or r.get("missingClasses") or name in status.get("blocked", {}):
+        elif (r["errors"] > r.get("reviewedErrors", 0) or r.get("missingClasses")
+              or (blocked and blocked != r["error"])):
             label = "待复核"
-            r["error"] = r["error"] or status.get("blocked", {}).get(name)
+            r["error"] = r["error"] or blocked
+        elif r.get("reviewStatus"):
+            label = r["reviewStatus"]
         elif r["goal"] and r["checked"] == r["goal"]:
             label = "已覆盖" if r["hits"] == r["goal"] else "已查完"
             if name == "bak_basic" and r["hits"]:
