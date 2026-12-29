@@ -10,11 +10,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import time
 
 from . import (archive, financial_history, history_batch, history_lanes, history_pool,
                local_coverage, ordered_history, replay, supplement)
-from .auction import BASE, START, Guard, credentials, save_json
+from .auction import BASE, MIN_DISK, START, Guard, credentials, outside_daily, save_json
 from .history_lock import OVERSEAS_SHARED, history_slot
 from .monitor import is_running, quota, read_db
 from .page_limits import SOURCE_START
@@ -631,13 +632,39 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
     return "deferred"
 
 
+def recover_idle_wal(root, control):
+    """Only at startup under history.lock. Leave busy readers and writers alone."""
+    if shutil.disk_usage(root).free >= MIN_DISK:
+        return
+    if (not outside_daily(datetime.now(CST))
+            or any((control / flag).exists() for flag in ("history.pause", "supplement.pause"))
+            or any(is_running(control, key) for key in archive.LOCKS if key != "history.lock")):
+        return
+    path = root / "catalog.sqlite3"
+    wal = root / "catalog.sqlite3-wal"
+    if wal.is_file():
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw",
+                                         uri=True, timeout=0)) as db:
+                busy, frames, done = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                if not busy and frames == done and frames >= 0:
+                    # SQLite alone decides whether the WAL can be reset.
+                    # With no busy timeout, a pinned reader defers the reset.
+                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+    if shutil.disk_usage(root).free < MIN_DISK:
+        raise RelayError("low_disk")
+
+
 def startup_checkpoint(path, report):
     """Keep the last coverage audit visible while daily owns the writer.
 
     Carried counts are display-only. No jobs, blocked APIs, active cursors
     or attempt counters are copied into the next scheduler run.
     """
-    if report.get("state") in {"planning", "deferred"} and not (
+    if report.get("state") in {"planning", "deferred", "low_disk"} and not (
             "coverage" in report or "extended" in report):
         try:
             previous = json.loads(path.read_text())
@@ -692,6 +719,7 @@ def main():
         try:
             if fast and args.limit is None and (control / "history.parallel").is_file():
                 report["parallel"] = history_lanes.LANES
+            recover_idle_wal(root, control)
             HistoryGuard(None, root, control, time.monotonic() + 60, report).check()
             startup_checkpoint(control / "history.json", report)
             audit_start = time.monotonic()

@@ -347,13 +347,41 @@ def test_ordered_calendar_packs_year_and_respects_checkpoint(store, monkeypatch,
     assert store.db.execute("SELECT count(*) FROM events").fetchone() == (1,)
 
 
+def test_idle_wal_recovery_preserves_pinned_snapshot_and_committed_rows(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(h, "outside_daily", lambda _: True)
+    wal = store.root / "catalog.sqlite3-wal"
+    monkeypatch.setattr(h.shutil, "disk_usage", lambda _: Mock(free=h.MIN_DISK - int(wal.stat().st_size > 0)))
+    with closing(sqlite3.connect(store.root / "catalog.sqlite3")) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT count(*) FROM events").fetchone() == (0,)
+        store.record(Job("dc_index", "20150105", {}), "no_event")
+        with pytest.raises(h.RelayError, match="low_disk"):
+            h.recover_idle_wal(store.root, tmp_path)
+        assert reader.execute("SELECT count(*) FROM events").fetchone() == (0,)
+    h.recover_idle_wal(store.root, tmp_path)
+    assert wal.stat().st_size == 0
+    assert store.db.execute("SELECT state FROM events").fetchall() == [("no_event",)]
+    assert h.bounds(store.db) == date(2015, 1, 5)
+
+
+@pytest.mark.parametrize("reason", ["daily", "paused", "active", "space"])
+def test_idle_wal_recovery_yields_before_opening_catalog(store, tmp_path, monkeypatch, reason):
+    monkeypatch.setattr(h, "outside_daily", lambda _: reason != "daily")
+    monkeypatch.setattr(h, "is_running", lambda _, lock: reason == "active" and lock == "worker.lock")
+    monkeypatch.setattr(h.shutil, "disk_usage", lambda _: Mock(free=h.MIN_DISK - int(reason != "space")))
+    if reason == "paused":
+        (tmp_path / "history.pause").touch()
+    monkeypatch.setattr(h.sqlite3, "connect", lambda *a, **kw: pytest.fail("unexpected open"))
+    h.recover_idle_wal(store.root, tmp_path)
+
+
 def test_deferred_startup_keeps_audit_timestamp_without_replaying_jobs(tmp_path):
     path = tmp_path / "history.json"
     stamp = CLOCK.isoformat()
     audits = {"coverage": {"daily": {"published": 7}}, "extended": {"hk_daily": {"errors": 1}}}
     h.save_json(path, dict(audits, coverage_at=stamp, at="later", lanes=[{"api": "hk_daily"}],
                            blocked={"hk_daily": "rate"}, active=["daily"], outcomes={"ok": 7}))
-    for state in ("deferred", "deferred", "planning"):
+    for state in ("deferred", "low_disk", "deferred", "planning"):
         current = {"state": state, "at": "next", "active": None, "outcomes": {}}
         h.startup_checkpoint(path, current)
         assert json.loads(path.read_text()) == dict(current, coverage_as_of=stamp, **audits)
