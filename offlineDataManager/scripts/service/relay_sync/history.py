@@ -703,4 +703,10 @@ def main():
 
 
 if __name__ == "__main__":
+    # launchd runs this module with -m. The ordered planner imports .history
+    # lazily after preflight. Keep it on the same code as the running worker
+    # even if an update lands while the disks are being checked.
+    import sys
+    if __spec__ is not None:
+        sys.modules.setdefault(__spec__.name, sys.modules[__name__])
     raise SystemExit(main())
