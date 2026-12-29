@@ -115,8 +115,16 @@ def preflight(root, control, clock):
         report = {}
     if (report.get("end") != end or report.get("start") != "20150101"
             or report.get("files") != [list(row) for row in signature]):
-        report = audit(root.parent, end=end)
-        if signature != stamp(root.parent, files):
+        # A scheduled news write can land during the legacy scan. Discard
+        # the mixed result and retry once against a fresh signature without
+        # repeating the independent cross-volume object scan.
+        for _ in range(2):
+            report = audit(root.parent, end=end)
+            after = stamp(root.parent, files)
+            if signature == after:
+                break
+            signature = after
+        else:
             raise RelayError("local_data_changed")
         report["files"] = signature
         save_json(path, report)

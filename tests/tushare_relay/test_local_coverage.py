@@ -10,6 +10,36 @@ from offlineDataManager.scripts.service.relay_sync import history as h, local_co
 from offlineDataManager.scripts.service.relay_sync.store import Job, Store
 
 
+@pytest.mark.parametrize("changes", [0, 1, 2])
+def test_audit_retry_only_publishes_stable_legacy_scan(tmp_path, monkeypatch, changes):
+    from tools.data_checks import audit_tushare_legacy
+    root = tmp_path / "relay"
+    clock = datetime(2026, 12, 29, 13, tzinfo=h.CST)
+    news = tmp_path / "db_cn_news.db-wal"
+    prior = tmp_path / "legacy_coverage.json"
+    prior.write_text("{}")
+    scans, checks = [], []
+    def audit(folder, end):
+        scans.append(end)
+        if len(scans) <= changes:
+            news.write_bytes(b"x" * len(scans))
+        return dict(start="20150101", end=end, generated_at=str(len(scans)), apis={})
+    monkeypatch.setattr(audit_tushare_legacy, "audit", audit)
+    monkeypatch.setattr(lc, "relay_presence", lambda *a: checks.append(1) or {})
+    if changes == 2:
+        with pytest.raises(h.RelayError, match="local_data_changed"):
+            lc.preflight(root, tmp_path, clock)
+        assert prior.read_text() == "{}"
+        assert not (tmp_path / "history_presence.json").exists()
+    else:
+        lc.preflight(root, tmp_path, clock)
+        saved = json.loads(prior.read_text())
+        assert saved["generated_at"] == str(changes + 1)
+        assert saved["files"] == [list(r) for r in lc.stamp(tmp_path, ["db_cn_news.db"])]
+    assert scans == ["20261228"] * min(2, changes + 1)
+    assert checks == [1]
+
+
 def test_cross_disk_index_window_excludes_only_proven_sessions(tmp_path):
     volume = tmp_path / "volume"
     cold = volume / "TradingDatabase"
