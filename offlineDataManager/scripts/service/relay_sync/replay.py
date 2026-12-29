@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta
 from itertools import product
 import re
@@ -476,7 +477,22 @@ def execute(store, client, req):
     if req.kind == "snapshot" and job.day != ymd(datetime.now(CST).date()):
         raise RelayError("deferred")
     contract = meta(job.name)
-    fields, buckets, count = collect(client, req, contract)
+    wire = req
+    if (job.name == "index_daily" and job.variant and req.kind == "date_range"
+            and job.params.get("ts_code") == job.variant and req.dates
+            and job.params.get("start_date") == min(req.dates)
+            and job.params.get("end_date") == max(req.dates)):
+        # Some indices trade on non-SSE dates. Accept actual observations
+        # inside this exact wire interval, never synthesize closed-day events.
+        from .financial_history import dates
+        wire = replace(req, dates=tuple(dates(min(req.dates), max(req.dates))))
+    fields, buckets, count = collect(client, wire, contract)
+    if wire is not req and buckets.keys() - set(req.dates):
+        from .local_coverage import index_coverage
+        covered = index_coverage(store.root, job.name).get(job.variant, ())
+        extra = {d for d in buckets if d not in req.dates and d not in covered
+                 and not store.published(replace(job, day=d))}
+        req = replace(req, dates=tuple(sorted(set(req.dates) | extra, reverse=True)))
     if buckets:
         if not set(contract["columns"]) <= set(fields):
             raise RelayError("fields")

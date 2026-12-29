@@ -74,7 +74,8 @@ def supplemental(name):
 
 class Targets:
     """Give each feed a turn before returning to large incremental issuer queues."""
-    RECENT_TURN = 128
+    # A blank batch still needs one check per issuer. Give other feeds a turn early.
+    RECENT_TURN = 32
 
     def __init__(self):
         self._lock = Lock()

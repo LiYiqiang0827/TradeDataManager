@@ -101,6 +101,13 @@ def universe(db, root, source):
         "AND variant NOT LIKE 'extra-%' GROUP BY variant", (source,)
     ).fetchall()
     result = []
+    if source == "us_basic":
+        # A verified code projection is for planning only, never a replacement
+        # for the issuer master. Prefer the raw class when available as of then.
+        day = db.execute("SELECT max(day) FROM heads WHERE api='us_basic_scope' "
+                         "AND variant='EQ'").fetchone()[0]
+        if day and day > dict(versions).get("EQ", ""):
+            result.extend(read("us_basic_scope", day, "EQ", root=root).to_dict("records"))
     for variant, day in versions:
         result.extend(read(source, day, variant, root=root).to_dict("records"))
     return result
@@ -159,6 +166,9 @@ def scopes(name, db, cache, today):
                 end = cache["fund_basic_E"].get(code, end)
         if name.startswith("rt_") and (r.get("list_status", "L") != "L" or not start <= today <= end):
             continue
+        if source == "us_basic" and code in rows:
+            _, lo, hi = rows[code]
+            start, end = min(start, lo), max(end, hi)
         rows[code] = (code, start, end)
     if name == "etf_sh_cons":
         listed = {r.get("ts_code") for r in cache[source] if r.get("list_status") == "L"}

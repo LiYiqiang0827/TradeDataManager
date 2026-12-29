@@ -122,6 +122,9 @@ function showDetail(){
   return;
  }
  const fields=[["所属大类",data.groups[r.group].name],["核查进度",r.goal?fmt(r.checked)+" / "+fmt(r.goal)+" "+r.unit:"暂无可靠分母"],["已发布行数",fmt(r.rows)],["已发布分区",fmt(r.count)],["数据范围",rangeText(r)],["无事件分区",fmt(r.empty)],["异常或空返回",fmt(r.errors)],["当前请求量",r.calls+" 次/分"],["最近检查",time(r.last)]];
+ if(r.variantStarts)fields.push(["首个有数据日",Object.entries(r.variantStarts).map(([v,t])=>(v?v+" ":"")+date(t)).join("、")]);
+ if(r.superseded)fields.push(["旧请求",fmt(r.superseded)+" 次全市场请求已改为按代码查询，已有分代码数据入库。历史缺口仍按实际进度统计。"]);
+ if(r.eqScope)fields.push(["美股普通股","按两批一致的源端代码排程。同码多家公司仍在原始主档中隔离，退市范围尚未证实。"]);
  if(r.missingClasses?.length)fields.push(["主档待补","美股主档缺少 "+r.missingClasses.join("、")+"。进度只统计已登记证券，无法确定全市场覆盖率。"]);
  const p=r.paging15m;
  fields.push(["分页 · 近15分钟",p?"利用率 "+pagePct(p):"暂无样本"]);

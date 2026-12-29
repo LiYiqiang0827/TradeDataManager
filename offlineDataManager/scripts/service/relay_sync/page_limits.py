@@ -217,7 +217,7 @@ FINANCIAL_VIP = VIP_ANNOUNCEMENTS | {"fina_indicator_vip", "fina_mainbz_vip"}
 TESTED_PAGES = {"hk_hold": 5000, "hsgt_top10": 300,
                 "ggt_top10": 1000, "moneyflow_hsgt": 1000,
                 "stk_factor": 6000, "stk_factor_pro": 6000, "repurchase": 5000, "stk_managers": 5000,
-                "kpl_concept": 5000, "dc_concept": 1000, "ths_member": 6000, "limit_list": 3500}
+                "kpl_concept": 5000, "dc_concept": 1000, "dc_concept_cons": 1000, "ths_member": 6000, "limit_list": 3500}
 
 
 def page_size(client, name, default):

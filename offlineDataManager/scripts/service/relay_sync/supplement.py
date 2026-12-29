@@ -476,6 +476,17 @@ def collect(client, req, meta, max_pages=400):
             # Include the received page if validation rejects its schema.
             client.progress["pages_seen"] = index + 1
         if not rows:
+            if (job.name == "ths_member" and more and hint is False and seen
+                    and len(seen) % size == 0 and len(buckets) == 1):
+                # A full final page can advertise another page. Require the
+                # same last row at a shifted offset and a definitive short end.
+                check_cols, tail, extra = client.fetch(
+                    job.name, dict(job.params, limit=2, offset=len(seen)-1),
+                    rpm=rpm, fields=requested)
+                if (check_cols == fields and tail == [next(iter(buckets.values()))[-1]]
+                        and extra is False):
+                    index += 1
+                    break
             if hint or more:
                 raise RelayError("truncated")
             break

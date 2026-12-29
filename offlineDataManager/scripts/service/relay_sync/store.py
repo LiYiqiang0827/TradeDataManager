@@ -459,13 +459,16 @@ def fetch_partition(store, client, job, meta, *, max_pages=400, review_empty=Fal
     default = page
     page = 1000 if review_empty else page_limits.page_size(client, job.name, default)
     rpm = min(10, meta["rpm"])
+    projection = job.fields
+    if job.name == "fina_indicator_vip" and not projection:
+        projection = ",".join(meta["columns"])
     rows, seen, keys, columns = [], set(), set(), None
     more = False
     collision = False
     cross_page = False
     for i in range(max_pages):
         fields, batch, hint, page = page_limits.fetch_page(
-            client, job, job.fields, rpm, len(rows), page, default
+            client, job, projection, rpm, len(rows), page, default
         )
         if not batch:
             if more or hint:
@@ -482,6 +485,8 @@ def fetch_partition(store, client, job, meta, *, max_pages=400, review_empty=Fal
         if columns is None:
             columns = fields
             validate_fields(job, fields)
+            if job.name == "fina_indicator_vip" and not set(meta["columns"]) <= set(fields):
+                raise RelayError("fields")
         if fields != columns:
             raise RelayError("schema")
         cols = {v: j for j, v in enumerate(fields)}
@@ -505,7 +510,12 @@ def fetch_partition(store, client, job, meta, *, max_pages=400, review_empty=Fal
                     "fina_indicator_vip",
                 )
             ):
-                if job.name in KEYS and not job.variant.startswith(("manual-", "extra-")):
+                if job.name == "fina_indicator_vip":
+                    marker = r[cols["update_flag"]]
+                    if marker is None or not str(marker).strip():
+                        raise RelayError("fields_empty_update_flag")
+                    key = tuple(r[cols[k]] for k in meta["key"]) + (str(marker).strip(),)
+                elif job.name in KEYS and not job.variant.startswith(("manual-", "extra-")):
                     key = tuple(r[cols[k]] for k in KEYS[job.name])
                 else:
                     key = tuple(r)

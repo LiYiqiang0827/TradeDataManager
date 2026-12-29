@@ -113,6 +113,7 @@ class Publications:
         self.totals = {}
         self.days = {}
         self.positive = {}
+        self.scoped = {}
         self.recent = {}
         self.since = ""
 
@@ -148,6 +149,8 @@ class Publications:
             key = name, var
             self.days[key] = self.days.get(key, 0) | bits[day]
             if n:
+                if var:
+                    self.scoped[name] = max(stamp, self.scoped.get(name, ""))
                 self.positive[key] = self.positive.get(key, 0) | bits[day]
                 if not total[2] or day < total[2]:
                     total[2] = day
@@ -235,6 +238,7 @@ class EventIndex:
         end = h.ymd(cutoff)
         sources, goals = {}, {}
         missing_classes = []
+        eq_scope = False
         spans = self.statements.copy()
         if h.financial_history.has_windows(db):
             for name, code, lo, hi, stamp in db.execute(
@@ -256,10 +260,13 @@ class EventIndex:
                 if source == "us_basic":
                     # ADR/GDR/PF alone must not imply full stock coverage
                     # when the ordinary-share partition failed validation.
+                    eq_scope = any(r.get("source_rows") for r in sources.get(source, []))
                     present = {r.get("classify") for r in sources.get(source, []) if r.get("ts_code")}
                     missing_classes = [v for v in supplement.VARIANTS[source][1] if v not in present]
             if source == "us_basic" and missing_classes:
                 rows[name]["missingClasses"] = missing_classes
+            if source == "us_basic" and eq_scope:
+                rows[name]["eqScope"] = True
             goal = goals[source]
             if not goal:
                 continue
@@ -322,17 +329,43 @@ def rows_for(db, goals, legacy, events=None):
     # publication never removes a valid version or counts that partition twice.
     events.apply_empty(goals, rows)
     events.published.apply(events, rows, goals)
+    # The stock/industry groups may begin on different dates. Only remove
+    # verified leading blanks. Earlier real publications revoke that boundary.
+    for name, bound in bounds.items():
+        if name not in rows or not bound.get("floor") or not bound.get("variantStarts"):
+            continue
+        r = rows[name]
+        dates, variants, _ = goals.get(name, ((), (), ""))
+        for var, first in bound["variantStarts"].items():
+            if first != db.execute("SELECT min(day) FROM heads WHERE api=? AND variant=?",
+                                   (name, var)).fetchone()[0]:
+                continue
+            r.setdefault("variantStarts", {})[var] = first
+            if var in variants:
+                skip = [day for day in dates if day < first]
+                r["goal"] -= len(skip)
+                mask = sum(events.bits.get(day, 0) for day in skip)
+                r["checked"] -= (mask & events.no_event.get((name, var), 0)).bit_count()
     for key, (state, at) in sorted(events.errors.items()):
         name, day, var = key
         r = rows.get(name)
         if not r:
             continue
         if state == "empty" and not (events.published.days.get((name, var), 0) & events.bits.get(day, 0)):
-            if _before(day, r["since"]):
+            if _before(day, r.get("variantStarts", {}).get(var, r["since"])):
                 continue
             if name == "bak_basic" and not var and day in reviewed and day in goals.get(name, ((),))[0]:
                 r["checked"] += 1
                 continue
+        # A rejected market-wide request cannot be retried under the current
+        # per-symbol contract. Require newer, real scoped data before retiring
+        # that diagnostic. It never counts towards checked or published days.
+        obsolete = not var and (
+            (name in supplement.SOURCES and state == "invalid") or
+            (name in {"dc_concept_cons", "ccass_hold_detail"} and state == "page_limit"))
+        if obsolete and events.published.scoped.get(name, "") > at:
+            r["superseded"] = r.get("superseded", 0) + 1
+            continue
         r["errors"] += 1
         if len(r["dates"]) < 12 and day not in r["dates"]:
             r["dates"].append(day)

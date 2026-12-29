@@ -143,6 +143,89 @@ def read_bounds(db, name=None):
     return result
 
 
+def _prefix_probes(name, days):
+    probes = [{"trade_date": days[-1]}, {"trade_date": days[0]}]
+    if name == "tdx_index":
+        probes.extend({"trade_date": next(d for d in days if d[:4] == year)}
+                      for year in sorted({d[:4] for d in days})[1:])
+    else:
+        probes.extend([{"start_date": ymd(START), "end_date": days[len(days)//2-1]},
+                       {"start_date": days[len(days)//2], "end_date": days[-1]}])
+    return probes
+
+
+def review_prefix(store, guard, name, meta):
+    """On demand, confirm the first positive day and independently test earlier dates."""
+    from .history_batch import GROUP_FIELD
+    if name not in {"dc_index", "stock_hsgt", "tdx_index", "limit_list_ths"}:
+        raise RelayError("scope")
+    key = GROUP_FIELD.get(name)
+    reviews = []
+    for var, first in store.db.execute(
+            "SELECT variant,min(day) FROM heads WHERE api=? AND variant NOT LIKE 'manual-%' "
+            "AND variant NOT LIKE 'extra-%' GROUP BY variant", (name,)).fetchall():
+        days, gaps = calendar(store.root.parent / "db_cn_basic.db", START, _date(first) - DAY)
+        if gaps or not days:
+            raise RelayError("calendar_gap")
+        days = sorted(days)
+        probes = _prefix_probes(name, days)
+        controls = [{"trade_date": first}]
+        if name != "tdx_index":
+            controls.append({"start_date": days[-1], "end_date": first})
+        for params in controls + probes:
+            args = dict(params, limit=8, offset=0)
+            if key:
+                args[key] = var
+            fields, rows, more = guard.fetch(name, args, fields="", rpm=min(10, meta["rpm"]))
+            if params in controls:
+                if (not rows or "trade_date" not in fields or (key and key not in fields)
+                        or any(len(row) != len(fields) or row[fields.index("trade_date")] != first
+                               or (key and row[fields.index(key)] != var) for row in rows)):
+                    raise RelayError("scope_date")
+            elif rows or more:
+                raise RelayError("incomplete_range")
+        reviews.append(dict(api=name, variant=var, first=first, sessions=len(days),
+                            emptyChecks=probes, at=now()))
+    guard.check()
+    accept_prefix(store, name, reviews)
+
+
+def accept_prefix(store, name, reviews):
+    """Record independently rechecked first dates only for complete blank prefixes."""
+    db = store.db
+    if name not in {"dc_index", "stock_hsgt", "tdx_index", "limit_list_ths"}:
+        raise RelayError("scope")
+    variants = ({v for v, _ in replay.variants(name)} if name == "limit_list_ths" else
+                {job.variant for job in dated_jobs(name, START, [])})
+    if not variants or len(reviews) != len(variants) or {r["variant"] for r in reviews} != variants:
+        raise RelayError("scope")
+    starts = {}
+    for r in reviews:
+        var, first = r["variant"], r["first"]
+        anchor = db.execute("SELECT min(day) FROM heads WHERE api=? AND variant=?",
+                            (name, var)).fetchone()[0]
+        if r["api"] != name or first != anchor or not first:
+            raise RelayError("scope_date")
+        days, gaps = calendar(store.root.parent / "db_cn_basic.db", START, _date(first) - DAY)
+        if gaps or not days or len(days) != r["sessions"]:
+            raise RelayError("calendar_gap")
+        days = sorted(days)
+        probes = _prefix_probes(name, days)
+        if probes != r["emptyChecks"]:
+            raise RelayError("incomplete_range")
+        states = dict(db.execute(
+            "SELECT day,state FROM events WHERE api=? AND variant=? AND day>=? AND day<? ORDER BY id",
+            (name, var, ymd(START), first)))
+        if any(states.get(d) not in {"no_event", "empty"} for d in days):
+            raise RelayError("incomplete_range")
+        starts[var] = first
+    first = min(starts.values())
+    if not _valid(db, name, first):
+        raise RelayError("scope_date")
+    _save(db, name, dict(state="verified", method="calendar", candidate=first,
+                         evidence="calendar_and_controls", controls=reviews, variantStarts=starts))
+
+
 def _save(db, name, record):
     record["at"] = now()
     with db:

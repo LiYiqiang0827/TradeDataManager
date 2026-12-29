@@ -418,3 +418,22 @@ def test_us_progress_warns_about_missing_equity_class_until_published(tmp_path):
         store.save(eq, fields, [["ABC", "EQ", "20200101"]], 1)
         recovered = progress()["us_income"]
         assert recovered["goal"] == 4 and "missingClasses" not in recovered
+
+
+def test_superseded_probe_needs_real_scoped_publication(tmp_path):
+    api = "hk_daily_adj_forward"
+    with closing(Store(tmp_path)) as s:
+        def row():
+            return d.rows_for(s.db, {}, {})[api]
+        job = Job(api, "20261226", {})
+        s.record(job, "invalid")
+        s.record(Job(api, job.day, {}, "A"), "no_event")
+        s.save(Job(api, job.day, {}, "manual-X"), ["v"], [[1]], 1)
+        assert row()["errors"] == 1
+        s.save(Job(api, "20261225", {}, "A"), ["v"], [[1]], 1)
+        assert row()["errors"] == 0 and row()["superseded"] == 1
+        assert row()["count"] == 1
+        s.record(Job(api, job.day, {}, "B"), "invalid")
+        assert row()["errors"] == 1
+        s.record(job, "invalid")
+        assert row()["errors"] == 2
