@@ -91,8 +91,11 @@ class Store:
         return state
 
     def published(self, job):
+        # Resolve the indexed head first. Filtering the published view by
+        # event columns can scan every head for each historical revision.
         return self.db.execute(
-            "SELECT n,digest FROM published WHERE api=? AND day=? AND variant=?", job.id
+            "SELECT e.n,e.digest FROM heads h JOIN events e ON e.id=h.event_id "
+            "WHERE h.api=? AND h.day=? AND h.variant=?", job.id
         ).fetchone()
 
     def isolate(self, job, columns, rows, pages, reason):

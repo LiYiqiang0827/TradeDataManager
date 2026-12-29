@@ -124,7 +124,7 @@ class Plan:
         self.name = name
         self.todo = deque()
         self.retry = deque()
-        self.width = 6 if name == "stk_rewards" else WIDTH[name]
+        self.width = {"stk_rewards": 6, "fina_mainbz": 4}.get(name, WIDTH[name])
         self.good = 0
         self.errors = 0
         self.cooling = 0
@@ -226,6 +226,14 @@ class Plan:
         # Recheck those individually after the high-throughput work.
         self.retry.extend((span,) for span in unresolved)
         self.errors = 0
+        if self.name == "fina_mainbz":
+            # A 5,000-row request has been returning 150 line items per page.
+            # Aim for twelve pages between durable issuer checkpoints. This
+            # is a packing target only, never a limit on response pagination.
+            if issuers and rows:
+                estimate = max(1, round(12 * 150 * issuers / rows))
+                self.width = min(WIDTH[self.name], self.width * 2, estimate)
+            return
         if self.name == "stk_rewards":
             # This relay has returned 4,000 with a 5,000 request. Count even
             # pre-2015 rows: a rewards request always returns the full history.

@@ -501,3 +501,47 @@ def test_catalog_limits_only_recycled_log_space(tmp_path):
         assert store.db.execute("PRAGMA journal_size_limit").fetchone() == (64 * 1024**2,)
         assert store.db.execute("PRAGMA synchronous").fetchone() == (2,)
         assert store.db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+def test_mainbz_adapts_to_source_density_without_limiting_pages(tmp_path, monkeypatch):
+    name = "fina_mainbz"
+    stocks = [(f"{i:06}.SZ", "20260101", "99991231") for i in range(15)]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, name, stocks)
+        req = queue.next()
+        assert len(req.spans) == 4
+        fields = CAT[name]["key"] + ["bz_sales"]
+        rows = [[stocks[i % 4][0], "20260105", str(i), "1", "CNY", i] for i in range(2701)]
+        guard = Mock(fast_history=True)
+        guard.fetch.side_effect = [(fields, rows[i:i+150], i+150 < len(rows))
+                                   for i in range(0, len(rows), 150)]
+        report = {}
+        assert fh.execute(store, guard, req, CAT[name], queue, report) == "ok"
+        assert report == {"accepted_rows": 2701, "financial_windows": 4}
+        assert [c.args[1]["offset"] for c in guard.fetch.call_args_list] == list(range(0, 2701, 150))
+        assert all(c.args[1]["limit"] == 5000 for c in guard.fetch.call_args_list)
+        assert len(queue.next().spans) == 3
+        queue.accepted([], 3, 48)
+        assert queue.width == 6
+        resumed = plan(store, monkeypatch, name, stocks)
+        assert resumed.next().spans[0][0] == stocks[4][0]
+
+
+def test_mainbz_interruption_preserves_prior_batch_only(tmp_path, monkeypatch):
+    name = "fina_mainbz"
+    stocks = [(f"{i:06}.SZ", "20260101", "99991231") for i in range(10)]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, name, stocks)
+        req = queue.next()
+        guard = Mock(fast_history=True)
+        fields = CAT[name]["key"] + ["bz_sales"]
+        rows = [[code, "20260105", "a", "1", "CNY", 1] for code, _, _ in req.spans]
+        guard.fetch.return_value = fields, rows, False
+        fh.execute(store, guard, req, CAT[name], queue, {})
+        second = queue.next()
+        row = [second.spans[0][0], "20260105", "a", "1", "CNY", 1]
+        guard.fetch.side_effect = [(fields, [row], True), h.RelayError("deferred")]
+        with pytest.raises(h.RelayError, match="deferred"):
+            fh.execute(store, guard, second, CAT[name], queue, {})
+        assert store.db.execute("SELECT count(*) FROM financial_windows").fetchone() == (4,)
+        assert plan(store, monkeypatch, name, stocks).next().spans[0] == second.spans[0]

@@ -318,3 +318,26 @@ def test_daily_plan_and_health_use_latest_attempt_and_keep_accepted_head(store):
     assert report["last_outcomes"] == {"ok": 2, "transient": 1, "no_event": 1}
     assert report["blocked"] == [[*first.id, "transient"]]
     assert (report["partitions"], report["interfaces"], report["rows"]) == (3, 1, 4)
+
+
+def test_published_lookup_uses_current_head_without_scanning_unrelated_partitions(store):
+    job = Job("cn_cpi", "202611", {})
+    store.save(job, ["x"], [[1]], 1)
+    store.save(job, ["x"], [[1], [2]], 1)
+    accepted = store.published(job)
+    assert accepted[0] == 2
+    store.record(job, "transient")
+    store.isolate(job, ["x"], [[3]], 1, "duplicate")
+    store.save(Job(job.name, job.day, {}, "other"), ["x"], [[4]], 1)
+    with store.db:
+        store.db.executemany("INSERT INTO heads VALUES(?,?,?,?)",
+                             [("unrelated", str(i), "", None) for i in range(2000)])
+    # Abort any accidental full scan while allowing indexed lookups.
+    store.db.set_progress_handler(lambda: 1, 1000)
+    try:
+        assert store.published(job) == accepted
+        assert store.published(Job("cn_cpi", "202612", {})) is None
+        with pytest.raises(RelayError, match="shrink"):
+            store.save(job, ["x"], [[1]], 1)
+    finally:
+        store.db.set_progress_handler(None, 0)
