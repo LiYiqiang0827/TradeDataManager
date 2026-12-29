@@ -159,6 +159,9 @@ def _check_kind(kind: str, trade_date: str, year_month: str | None = None) -> di
             return _rows_to_count_ts_range(conn, table)
         finally:
             conn.close()
+    except OSError:
+        # An unavailable sealed month must never look like a day without data.
+        raise
     except Exception as e:
         _log.warning(f"check_{kind} failed: {e}")
         return {"_error": str(e), "exists": False, "row_count": 0}
@@ -239,6 +242,9 @@ def check_watchlist(trade_date: str, year_month: str | None = None) -> dict[str,
             }
         finally:
             conn.close()
+    except OSError:
+        # An unavailable sealed month must never look like a day without data.
+        raise
     except Exception as e:
         _log.warning(f"check_watchlist failed: {e}")
         return {"_error": str(e), "exists": False, "row_count": 0}
@@ -264,6 +270,9 @@ def check_cursor(stream_key: str, year_month: str | None = None) -> dict[str, An
             }
         finally:
             conn.close()
+    except OSError:
+        # An unavailable sealed month must never look like a day without data.
+        raise
     except Exception as e:
         _log.warning(f"check_cursor failed: {e}")
         return {"_error": str(e), "stream_key": stream_key}
@@ -289,6 +298,9 @@ def check_cursors(year_month: str | None = None) -> list[dict[str, Any]]:
             return cursors
         finally:
             conn.close()
+    except OSError:
+        # An unavailable sealed month must never look like a day without data.
+        raise
     except Exception as e:
         _log.warning(f"check_cursors failed: {e}")
         return [{"_error": str(e)}]
@@ -324,6 +336,9 @@ def check_table_list(year_month: str | None = None) -> list[str]:
             return list_tables(conn)
         finally:
             conn.close()
+    except OSError:
+        # An unavailable sealed month must never look like a day without data.
+        raise
     except Exception as e:
         _log.warning(f"check_table_list failed: {e}")
         return []
@@ -350,6 +365,9 @@ def check_table_info(year_month: str | None, table_name: str) -> dict[str, Any]:
             return info
         finally:
             conn.close()
+    except OSError:
+        # An unavailable sealed month must never look like a day without data.
+        raise
     except Exception as e:
         _log.warning(f"check_table_info failed: {e}")
         return {"_error": str(e), "table_name": table_name}

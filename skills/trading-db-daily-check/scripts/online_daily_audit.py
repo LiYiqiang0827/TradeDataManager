@@ -135,7 +135,10 @@ def audit() -> dict:
                     kind_coverage[kind][td] = {"exists": False, "cnt": 0, "db_missing": True}
                 continue
             try:
-                conn = sqlite3.connect(str(db_path))
+                uri = db_path.absolute().as_uri() + "?mode=ro"
+                if db_path.is_symlink():
+                    uri += "&immutable=1"
+                conn = sqlite3.connect(uri, uri=True)
                 for td in dates:
                     table = f"{kind}_{td}"
                     try:

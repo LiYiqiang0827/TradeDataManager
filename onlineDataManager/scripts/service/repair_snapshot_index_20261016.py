@@ -137,6 +137,9 @@ def _ensure_table(db_path: Path, table_name: str) -> None:
 def repair(trade_date: int, *, dry_run: bool = False, verbose: bool = True) -> dict:
     year_month = f"{str(trade_date)[:4]}{str(trade_date)[4:6]}"  # 20261016 → "202610"
     db_path = _db_path_for_month(year_month)
+    from coreClient.closed_storage import sealed_db
+    if sealed_db(db_path) is not None:
+        raise PermissionError(f"禁止直接修复已归档月份: {year_month}")
     table_name = f"{REPAIR_KIND}_{trade_date}"
     result = {
         "trade_date": trade_date,

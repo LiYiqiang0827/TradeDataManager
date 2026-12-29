@@ -400,6 +400,12 @@ def connect(database, *args, **kwargs):
     raw = os.fsdecode(database)
     path = Path(unquote(urlsplit(raw).path) if raw.startswith("file:") else raw).absolute()
     parent = path.parent
+    if parent.name in {"legacy", "online"}:
+        from coreClient.closed_storage import sealed_db
+        sealed = sealed_db(path)
+        if sealed is not None:
+            database = sealed.as_uri() + "?mode=ro&immutable=1"
+            kwargs["uri"] = True
     root = parent.parent if parent.name == "legacy" else parent
     manifest = root / MANIFEST
     config = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}

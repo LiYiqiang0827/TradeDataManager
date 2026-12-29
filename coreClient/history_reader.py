@@ -53,7 +53,10 @@ def readonly_uri(database: str | Path) -> str:
         if not modes:
             options.append(("mode", "ro"))
         return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(options), parts.fragment))
-    return Path(database).expanduser().resolve().as_uri() + "?mode=ro"
+    # Keep the logical legacy path so the split-table manifest remains visible.
+    path = Path(database).expanduser()
+    path = path.absolute() if path.parent.name == "legacy" else path.resolve()
+    return path.as_uri() + "?mode=ro"
 
 
 def connect_readonly(database: str | Path, *, timeout: float = 30.0) -> sqlite3.Connection:

@@ -469,6 +469,9 @@ def backup(end, period):
         for day in dates:
             daily(day)
         asof = datetime.date.today().strftime("%Y%m%d")
+        from coreClient.closed_storage import restore_batch
+        # A retry can reuse the captured responses from this exact as-of date.
+        restore_batch(cache / asof)
         work = cache / asof / "audit"
         work.mkdir(exist_ok=True, parents=True)
         new = [d for d in dates if d > latest]

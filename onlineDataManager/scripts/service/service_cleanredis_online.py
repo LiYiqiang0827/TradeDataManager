@@ -57,7 +57,11 @@ def clean_sqlite_cursor(log: logging.Logger) -> int:
     if not data_dir.exists():
         log.warning(f"data 目录不存在: {data_dir}")
         return 0
+    from coreClient.closed_storage import registration
+    archived = registration(data_dir.parent).get("files", {})
     for db_path in sorted(data_dir.glob("online_data_*.db")):
+        if db_path.is_symlink() or "online/" + db_path.name in archived:
+            continue
         try:
             conn = connect(db_path.stem.replace("online_data_", ""))
             try:

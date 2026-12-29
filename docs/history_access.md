@@ -98,3 +98,9 @@ if not available.empty:
 也可以调用 `db.query("get_relay_partitions", {"api":"balancesheet","start_date":"20261001","end_date":"20261031"})` 从 Air 查询。先查看 `variant`，它可以是股票代码、指数类别、交易所、指标或空字符串。用相同的 variant 传给 `get_relay_range` 可跨盘读取日期区间。对 `stk_mins` 和 `etf_mins`，分区列表返回与日期范围有交集的完整任务窗口，使用 `get_relay_minutes` 获取精确区间。
 
 `published` 仅表示至少有一个已发布分区。`unpublished` 表示已尝试但尚无可用版本。`unattempted` 表示未尝试。`unavailable` 表示目录库无法定位。盘点的 `default_daily` 专指原主日更清单，补充调度请看 `schedule`。先看 `latest_state` 识别最近的异常，再看 `published_at` 确认是否有可用的较早版本。范围首尾不能证明中间没有缺失。
+
+## 已归档的整月在线库和旧策略库
+
+本机 TradingDatabase 根目录的 `closed_storage.json` 登记已封存的整文件、缓存批次和外盘相对目录。运行 `.venv/bin/trading-data storage` 查看卷标、缺失文件和封存库。查询 2026 年 9 至 11 月在线行情以及旧策略 v1 需要接入已登记的硬盘。使用在线模块的 `query_db.fetch_snapshot(trade_date=...)` 或 `sqlite_client.connect(yyyymm, readonly=True)`。v1 继续用 `get_minute_legacy` 和 `get_ticks_legacy`，旧分钟库按日期合并两段。请保留本机逻辑路径，勿自行解析链接后直连。
+
+在线日更继续写未封存月份，游标清理跳过封存月份。标准分钟用 `get_oneMin` 读年度 DuckDB，已入库的 Parquet 仅留作外盘备份。新下载的缓存和暂存仍写内盘。相同日期的备用源重试或相同起止日期的 TDX 正常断点续传会按需从 ZIP 恢复相应批次，不覆盖本地新文件。强制重抓或单股修复不恢复 TDX 旧批次。若需要单独恢复，调用 `coreClient.closed_storage.restore_batch`，传入本机 `offline/oneMinute/provider_cache/YYYYMMDD` 或 `offline/oneMinute/tdx_stage/YYYYMMDD_YYYYMMDD` 的绝对路径。封存清单仅包含经过验证的批次，不会在跨月时自动删除新的文件。

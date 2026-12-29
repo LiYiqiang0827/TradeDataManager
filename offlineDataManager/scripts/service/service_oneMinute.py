@@ -294,6 +294,9 @@ def main(argv: list[str] | None = None) -> int:
 
     range_key = f"{start_date}_{end_date}"
     stage_root = Path(args.stage_root).expanduser() / range_key
+    if not args.force and not args.limit and not args.ts_codes:
+        from coreClient.closed_storage import restore_batch
+        restore_batch(stage_root)
     stage_root.mkdir(parents=True, exist_ok=True)
     sync = get_tdx_one_min_sync(catalog)
     sync_map = {str(row.ts_code): row for row in sync.itertuples(index=False)}

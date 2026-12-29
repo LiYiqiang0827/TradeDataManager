@@ -150,6 +150,9 @@ def _fetch_kind(
             )
         finally:
             conn.close()
+    except OSError:
+        # An unavailable sealed month must never look like a day without data.
+        raise
     except Exception as e:
         _log.warning(f"fetch_{kind} failed: {e}")
         return []
@@ -339,6 +342,9 @@ def fetch_watchlist(trade_date: str, year_month: str | None = None) -> list[dict
             return query_watchlist(conn, trade_date=trade_date)
         finally:
             conn.close()
+    except OSError:
+        # An unavailable sealed month must never look like a day without data.
+        raise
     except Exception as e:
         _log.warning(f"fetch_watchlist failed: {e}")
         return []
@@ -431,6 +437,9 @@ def fetch_cursor(stream_key: str, year_month: str | None = None) -> dict[str, An
             }
         finally:
             conn.close()
+    except OSError:
+        # An unavailable sealed month must never look like a day without data.
+        raise
     except Exception as e:
         _log.warning(f"fetch_cursor failed: {e}")
         return {"_error": str(e), "stream_key": stream_key}
@@ -445,6 +454,9 @@ def fetch_all_cursors(year_month: str | None = None) -> list[dict]:
             return list_cursors(conn)
         finally:
             conn.close()
+    except OSError:
+        # An unavailable sealed month must never look like a day without data.
+        raise
     except Exception as e:
         _log.warning(f"fetch_all_cursors failed: {e}")
         return []

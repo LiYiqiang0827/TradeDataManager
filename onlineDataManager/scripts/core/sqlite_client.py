@@ -442,13 +442,20 @@ def connect(year_month: str, *, readonly: bool = False) -> sqlite3.Connection:
     readonly: True 用于校验(多进程并发读取时用)
     """
     db_path = db_path_for_month(year_month)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
+    from coreClient.closed_storage import sealed_db
+    sealed = sealed_db(db_path)
+    if sealed is not None:
+        if not readonly:
+            raise PermissionError(f"已归档月份禁止写入: {year_month}")
+        conn = sqlite3.connect(sealed.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=10)
+        conn.row_factory = sqlite3.Row
+        return conn
     if readonly:
         # 只读 URI 模式
         uri = f"file:{db_path}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=10)
     else:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_path), timeout=10)
 
     conn.row_factory = sqlite3.Row
