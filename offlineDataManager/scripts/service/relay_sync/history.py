@@ -291,6 +291,9 @@ def backlog(db, root, clock, *, names=None, disabled=(), batch_limit=None, sessi
                         queue.append(chosen)
                         chosen = None
         if chosen:
+            if name == "hk_adjfactor" and parallel and bound and bound.get("state") == "verified":
+                chosen = history_batch.hk_factor_pages(
+                    db, chosen, session, accepted, previous, bound.get("floor"), batch_limit or 3)
             queue.append(chosen)
         if (bound and bound.get("state") == "awaiting_publication" and queue
                 and queue[0].job.day == bound["candidate"]):
@@ -580,6 +583,8 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                     guard.until = deadline
                 if sequence and fast and job.name in CALENDARS and state == "ok":
                     sequence.width = min(366, 2 * sequence.width)
+                if sequence and fast and job.name == "hk_adjfactor" and state in {"ok", "no_event"}:
+                    sequence.width = 3
                 ceiling = history_batch.LONG_SPAN.get(
                     job.name, history_batch.SMALL_FEEDS.get(job.name, ("", 90))[1])
                 blank_review = paged and state == "empty" and job.name in history_batch.EMPTY_REVIEW

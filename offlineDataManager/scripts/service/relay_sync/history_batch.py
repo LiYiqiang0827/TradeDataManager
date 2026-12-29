@@ -46,6 +46,39 @@ def batch(req, dates, accepted, previous, limit=None):
     return Request(replace(job, params=params), key, tuple(days), "history_range")
 
 
+def hk_factor_pages(db, req, sessions, accepted, previous, floor, width):
+    """Pack adjacent confirmed Hong Kong sessions, newest first, within one tier."""
+    job = req.job
+    if width < 2 or job.id in previous or not floor:
+        return req
+    recent = db.execute("""
+        SELECT e.n FROM heads h JOIN events e ON e.id=h.event_id
+        WHERE h.api='hk_adjfactor' AND h.variant='' AND h.day>? AND e.n>0
+        ORDER BY h.day LIMIT 3""", (job.day,)).fetchall()
+    limit = page_limits.PAGES[job.name][0]
+    peak = max((n for n, in recent), default=limit // 2)
+    cap = min(width, 3, max(2, limit // peak))
+    days = [job.day]
+    cursor = date.fromisoformat(job.day)
+    while len(days) < cap:
+        cursor -= timedelta(days=1)
+        day = ymd(cursor)
+        if day < floor or day[:4] != job.day[:4]:
+            break
+        key = job.name, day, ""
+        if key in previous or key in accepted or ("hk_tradecal", day, "") not in accepted:
+            break
+        opened = sessions.get(("hk_tradecal", day))
+        if opened is None:
+            break
+        if opened:
+            days.append(day)
+    if len(days) < 2:
+        return req
+    params = {"start_date": days[-1], "end_date": days[0]}
+    return Request(replace(job, params=params), "trade_date", tuple(days), "market_pages")
+
+
 def execute(store, guard, req, meta):
     fields, buckets, pages = collect(guard, req, meta)
     name = req.job.name
@@ -439,6 +472,8 @@ def publish_pages(store, guard, req, meta):
                                  review_empty=review)
         return "empty" if review else "no_event"
     validate_fields(job, fields)
+    if job.name == "hk_adjfactor" and not set(meta["columns"]).issubset(fields):
+        raise RelayError("fields")
     if job.name in replay.RULES and not set(meta["columns"]).issubset(fields):
         raise RelayError("fields")
     if job.name in {"bak_daily", "stk_account"} and not set(meta["columns"]).issubset(fields):

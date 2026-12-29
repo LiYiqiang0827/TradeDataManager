@@ -101,6 +101,53 @@ def test_market_sessions_and_recheck(store):
     assert not h.still_needed(store.db, jobs[1])
 
 
+def test_hk_factor_window_uses_only_verified_missing_market_sessions(store):
+    name = "hk_adjfactor"
+    def plan(width=3, **changes):
+        bound = dict(state="verified", floor="20150101")
+        bound.update(changes)
+        return h.backlog(store.db, store.root, CLOCK, names={name}, parallel=True,
+                         batch_limit=width, bound=bound)[0][0]
+    for day in ("20150101", "20150102", "20150103", "20150105"):
+        store.save(Job("hk_tradecal", day, {}), ["cal_date", "is_open"], [[day, 1]], 1)
+    assert plan().job.params == {"trade_date": "20150105"}  # unknown calendar day
+    store.save(Job("hk_tradecal", "20150104", {}), ["cal_date", "is_open"], [["20150104", 0]], 1)
+    assert plan(1).dates == ("20150105",)
+    assert plan(state="awaiting_publication", candidate="20150105").dates == ("20150105",)
+    assert plan().dates == ("20150105", "20150103")
+    fields = ["trade_date", "ts_code", "cum_adjfactor", "close_price"]
+    store.save(Job(name, "20150106", {}), fields, [["20150106", "A", 1, 3]], 1)
+    req = plan()
+    assert req.dates == ("20150105", "20150103", "20150102")
+    assert req.job.params == {"start_date": "20150102", "end_date": "20150105"}
+    assert plan(floor="20150103").dates == ("20150105", "20150103")
+    store.record(Job(name, "20150103", {}), "empty")
+    assert plan().dates == ("20150105",)
+
+
+def test_hk_factor_pages_validate_entire_window_before_write(store):
+    name = "hk_adjfactor"
+    fields = ["trade_date", "ts_code", "cum_adjfactor", "close_price"]
+    days = ("20150105", "20150102")
+    req = h.Request(Job(name, days[0], dict(start_date=days[1], end_date=days[0])),
+                    "trade_date", days, "market_pages")
+    rows = [[day, str(i), 1, 3] for day in days for i in range(10)]
+    guard = Mock(fast_history=True)
+    for data, error in [(rows[:10], "incomplete_range"), (rows[:16], "incomplete_range"),
+                        (rows + [[days[0], "0", 1, 4]], "duplicate_key"),
+                        (rows + [["20150103", "0", 1, 4]], "scope_date")]:
+        guard.fetch.return_value = fields, data, False
+        with pytest.raises(h.RelayError, match=error):
+            h.history_batch.publish_pages(store, guard, req, h.catalog()[name])
+        assert not store.db.execute("SELECT 1 FROM events").fetchone()
+    guard.fetch.side_effect = [(fields, rows[:12], True), (fields, rows[12:], False)]
+    assert h.history_batch.publish_pages(store, guard, req, h.catalog()[name]) == "ok"
+    assert guard.fetch.call_args.args[1]["offset"] == 12
+    assert guard.fetch.call_args.args[1]["limit"] == 6000
+    assert store.db.execute("SELECT day,n FROM published ORDER BY day DESC").fetchall() == [
+        (day, 10) for day in days]
+
+
 def test_daily_calendar_must_be_complete(store):
     with closing(sqlite3.connect(store.root.parent / "db_cn_basic.db")) as db, db:
         db.execute("DELETE FROM tbl_cn_tradecal WHERE cal_date='20150101'")
