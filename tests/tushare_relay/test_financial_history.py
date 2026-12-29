@@ -21,6 +21,47 @@ def plan(store, monkeypatch, api="fina_audit", stocks=STOCKS):
     return fh.Plan(store.db, api, END)
 
 
+def test_us_income_sparse_scan_keeps_missing_symbols_pending(tmp_path, monkeypatch):
+    stocks = [(f"S{i:03d}", "20150101", "99991231") for i in range(128)]
+    api = "us_income"
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, stocks)
+        req = queue.next()
+        assert len(req.spans) == 64
+        fields = ["ts_code", "end_date", "ind_name", "ind_value"]
+        guard = Mock(fast_history=True)
+        guard.fetch.side_effect = [
+            (fields, [["S000", "20151231", "a", 1]], True),
+            (fields, [["S063", "20251231", "b", 2]], False),
+            ([], [], False),
+        ]
+        report = {}
+        fh.execute(store, guard, req, CAT[api], queue, report)
+        other = queue.next()
+        assert len(other.spans) == 64
+        fh.execute(store, guard, other, CAT[api], queue, report)
+        assert [(m.args[1]["limit"], m.args[1]["offset"]) for m in guard.fetch.call_args_list] == [
+            (10000, 0), (10000, 1), (10000, 0)]
+        assert report == {"accepted_rows": 2, "financial_windows": 2}
+        pending = fh.pending(store.db, api, END)
+        assert pending == list(req.spans[1:-1] + other.spans)
+        assert [queue.next().spans for _ in pending] == [(s,) for s in pending]
+        assert queue.next() is None
+
+
+def test_us_income_dense_pages_and_rejection_reduce_batch(tmp_path, monkeypatch):
+    stocks = [(f"S{i:03d}", "20150101", "99991231") for i in range(128)]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, "us_income", stocks)
+        first = queue.next()
+        queue.accepted(first.spans[24:], 24, 36000)
+        second = queue.next()
+        assert len(second.spans) == 16
+        assert queue.split(second)
+        assert queue.width == 8
+        assert queue.next().spans + queue.next().spans == second.spans
+
+
 def test_batched_cross_year_read_and_sparse_resume(tmp_path, monkeypatch):
     cold = tmp_path / "cold.db"
     cold.touch()

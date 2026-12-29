@@ -24,7 +24,9 @@ WIDTH.update(dict.fromkeys(DAILY_PRICES | ADJUSTMENT_EVENTS, 1))
 # HK/US statements return one row per line item, indicators per report.
 # Size the groups separately. Pagination still follows actual row counts.
 WIDTH.update({name: 10 if name.startswith("hk_") else 5 for name in OVERSEAS})
-WIDTH.update(hk_fina_indicator=48, us_fina_indicator=24)
+# Most symbols in the US income universe were absent from five-name
+# responses. Pack the initial scan more densely, keeping individual retries.
+WIDTH.update(hk_fina_indicator=48, us_fina_indicator=24, us_income=64)
 CHUNK = 12
 DAY = timedelta(days=1)
 
@@ -306,6 +308,13 @@ class Plan:
         # Recheck those individually after the high-throughput work.
         self.retry.extend((span,) for span in unresolved)
         self.errors = 0
+        if self.name == "us_income" and issuers + len(unresolved) > 1 and rows > 10000:
+            # Use the density of the entire requested batch, including absent
+            # names. Leave room for revisions on the next 10k page.
+            estimate = max(1, round(9000 * (issuers + len(unresolved)) / rows))
+            self.width = min(self.width, estimate)
+            self.good = 0
+            return
         if self.name == "fina_mainbz":
             # A 5,000-row request has been returning 150 line items per page.
             # Aim for twelve pages between durable issuer checkpoints. This
