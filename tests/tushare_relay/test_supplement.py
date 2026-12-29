@@ -645,6 +645,32 @@ def test_holding_failure_keeps_partition_cooldown_without_stopping_history(tmp_p
         assert not s.candidates(*args, history_only=True)
 
 
+def test_history_selection_skips_unrelated_heads_and_keeps_retry_order(tmp_path):
+    api = "ths_member"
+    with closing(s.Store(tmp_path)) as store:
+        db = store.db
+        with db:
+            db.executemany(
+                "INSERT INTO events (api, day, variant, state) VALUES ('other', '20260105', ?, 'ok')",
+                [(str(i),) for i in range(5000)])
+            db.execute("INSERT INTO heads SELECT api,day,variant,id FROM events WHERE api='other'")
+        old = s.Job(api, "20260105", {})
+        store.save(old, ["ts_code"], [["A"]], 1)
+        store.save(s.Job(api, "20260106", {}), ["ts_code"], [["B"]], 1)
+        store.record(old, "transient")
+        assert s.latest(db, api)[old.id][0] == "transient"
+        args = db, CLOCK, ["20251231", "20260105", "20260106"], CLOCK.date(), {api: s.SPECS[api]}
+        # This budget fits an indexed lookup but not a scan of unrelated heads.
+        db.set_progress_handler(lambda: 1, 5000)
+        try:
+            assert s.candidates(*args, history_only=True)[0].job.day == "20251231"
+        finally:
+            db.set_progress_handler(None, 0)
+        # A newer failed attempt on an older day still controls API backoff.
+        store.record(old, "permission")
+        assert not s.candidates(*args, history_only=True)
+
+
 def test_ths_member_late_truncation_preserves_day_backoff(tmp_path):
     api = "ths_member"
     with closing(s.Store(tmp_path)) as store:

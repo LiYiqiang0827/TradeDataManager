@@ -90,8 +90,10 @@ def build_request(name, spec, days, variant="", fixed=None):
 
 def latest(db, name=None):
     if name is not None:
+        # Only the order within one partition matters. Stream events_key
+        # instead of sorting all securities and dates by global event id.
         return {(name, d, v): (s, t) for d, v, s, t in db.execute(
-            "SELECT day,variant,state,checked_at FROM events WHERE api=? ORDER BY id", (name,))}
+            "SELECT day,variant,state,checked_at FROM events WHERE api=? ORDER BY day,variant,id", (name,))}
     # A versioned, per-partition checkpoint. Failed attempts never advance heads.
     return {(name, day, variant): (state, checked) for name, day, variant, state, checked
             in db.execute("SELECT api,day,variant,state,checked_at FROM latest")
@@ -233,7 +235,7 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
             if name in specs:
                 spans[name,code].append((lo,hi,checked))
 
-    by_api = defaultdict(list)
+    by_api = {}
     for (api, day, variant), (state, checked) in seen.items():
         # An old unscoped request rejected by the source does not block a new
         # company-specific contract. Keep the original event for audit.
@@ -245,13 +247,17 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
         if not variant and api == "us_basic" and state == "duplicate":
             # Keep the rejected unfiltered snapshot separate from class-specific jobs.
             continue
-        by_api[api].append((checked, state))
+        attempt = (checked, state)
+        if api not in by_api or attempt > by_api[api]:
+            by_api[api] = attempt
     if history_only:
         # Backoff is based on the last actual attempt above. Protect the
         # published version even if the most recent revision had failed.
+        # Filter by the indexed head key before fetching event timestamps.
         for name in specs:
             for day, variant, at in db.execute(
-                    "SELECT day,variant,checked_at FROM published WHERE api=?", (name,)):
+                    "SELECT h.day,h.variant,e.checked_at FROM heads h JOIN events e ON e.id=h.event_id "
+                    "WHERE h.api=?", (name,)):
                 seen[name, day, variant] = ("ok", at)
     from .scope_progress import progress_by_scope
     scope_progress = progress_by_scope(seen)
@@ -268,7 +274,7 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
             continue
         # A duplicate in one classification need not suppress other classes.
         # Keep the original API-wide backoff for access, schema and source errors.
-        last, state = max(by_api[name], default=("", ""))
+        last, state = by_api.get(name, ("", ""))
         # A duplicated holding on one day must not stall every other date.
         # Keep normal partition backoff and API-wide service gates intact.
         independent = (name in VARIANTS or (history_only and name in {"hk_hold", "ccass_hold"}))
