@@ -19,7 +19,8 @@ WIDTH = dict(income=100, balancesheet=100, cashflow=100, fina_audit=400,
 # The relay rejects comma-separated symbols for HK/US adjustment events.
 # Fetch one security's complete contiguous gap, up to the listed interval.
 ADJUSTED_PRICES = ADJUSTED_OVERSEAS - ADJUSTMENT_EVENTS
-WIDTH.update(dict.fromkeys(ADJUSTED_OVERSEAS, 1))
+DAILY_PRICES = ADJUSTED_PRICES | {"us_etf_daily"}
+WIDTH.update(dict.fromkeys(DAILY_PRICES | ADJUSTMENT_EVENTS, 1))
 # HK/US statements return one row per line item, indicators per report.
 # Size the groups separately. Pagination still follows actual row counts.
 WIDTH.update({name: 10 if name.startswith("hk_") else 5 for name in OVERSEAS})
@@ -170,8 +171,9 @@ class Plan:
                 AND instr(codes,',')=0 AND reason NOT IN ('permission','transient','state')""",
                 (name, since)))
         self.db = db
+        self.us_sessions = {}
         self.known_rows = defaultdict(dict)
-        if name != "margin_coll":
+        if name not in {"margin_coll", "us_etf_daily"}:
             for code, day, n in db.execute("""
                     SELECT h.variant,h.day,e.n FROM heads h JOIN events e ON e.id=h.event_id
                     WHERE h.api=?""", (name,)):
@@ -201,6 +203,11 @@ class Plan:
             self.todo.append(tuple(group))
 
     def known(self, code, lo, hi):
+        if self.name == "us_etf_daily":
+            return dict(self.db.execute("""
+                SELECT h.day,e.n FROM heads h JOIN events e ON e.id=h.event_id
+                WHERE h.api='us_etf_daily' AND h.variant=? AND h.day BETWEEN ? AND ?""",
+                (code, lo, hi)))
         if self.name != "margin_coll":
             return {d:n for d,n in self.known_rows.get(code, {}).items() if lo <= d <= hi}
         # Dense daily series use an issuer index, not a copy of every day in RAM.
@@ -220,8 +227,8 @@ class Plan:
         if len(spans) > self.width:
             work.appendleft(spans[self.width:])
             spans = spans[:self.width]
-        if self.name in ADJUSTED_PRICES:
-            # A full cold interval fits in one 5k page on both markets.
+        if self.name in DAILY_PRICES:
+            # A full cold interval normally fits in a single page.
             # Finish the same issuer on the hot tier before rotating.
             (code, lo, hi), = spans
             if lo < "20260101" <= hi:
@@ -233,14 +240,14 @@ class Plan:
         # A single thin US symbol can require 144 monthly checks. Keep one
         # child up front for a durable checkpoint and rotate its siblings
         # behind pending work. The same validations apply to every child.
-        if self.name.startswith("us_") and self.name in ADJUSTED_OVERSEAS and self.todo:
+        if self.name.startswith("us_") and self.name in DAILY_PRICES | ADJUSTMENT_EVENTS and self.todo:
             self.todo.appendleft(windows[0])
             self.todo.extend(windows[1:])
         else:
             self.todo.extendleft(reversed(windows))
 
     def split(self, req):
-        if self.name in ADJUSTED_PRICES and req.dates[0][:4] == req.dates[-1][:4]:
+        if self.name in DAILY_PRICES and req.dates[0][:4] == req.dates[-1][:4]:
             # An incomplete single year still requires bounded rechecks.
             if len(req.dates) <= 31:
                 return False
@@ -248,7 +255,7 @@ class Plan:
             chunks = [req.dates[i:i + 31] for i in range(0, len(req.dates), 31)]
             self._schedule_windows([((code, days[-1], days[0]),) for days in reversed(chunks)])
             return True
-        if len(req.spans) == 1 and self.name in ADJUSTED_OVERSEAS | OVERSEAS:
+        if len(req.spans) == 1 and self.name in supplement.OVERSEAS_WINDOWS:
             (code, lo, hi), = req.spans
             if lo[:4] == hi[:4]:
                 return False
@@ -310,6 +317,28 @@ def chunks(ready, dense):
             start = stop + DAY
 
 
+def _verify_etf_gaps(root, sessions, days, buckets):
+    """A long ETF response may omit only confirmed exchange closures.
+
+    A missing session, suspension or unknown calendar requires the smaller
+    annual / 31-day checks. Cache calendar reads for this lane only.
+    """
+    for day in days:
+        if day in buckets:
+            continue
+        if day not in sessions:
+            try:
+                frame = read("us_tradecal", day, root=root)
+            except KeyError:
+                raise RelayError("incomplete_range") from None
+            if (len(frame) != 1 or str(frame.iloc[0].get("cal_date")) != day
+                    or str(frame.iloc[0].get("is_open")) not in {"0", "1"}):
+                raise RelayError("calendar_schema")
+            sessions[day] = str(frame.iloc[0]["is_open"]) == "1"
+        if sessions[day]:
+            raise RelayError("incomplete_range")
+
+
 def execute(store, guard, req, meta, plan, report):
     name = req.job.name
     try:
@@ -327,9 +356,11 @@ def execute(store, guard, req, meta, plan, report):
         if not buckets:
             raise RelayError("incomplete_range")
         report["announcement_rechecks"] = report.get("announcement_rechecks", 0) + 1
-    prices = name in ADJUSTED_PRICES
+    prices = name in DAILY_PRICES
     if prices and not buckets and len(req.dates) > 31:
         raise RelayError("incomplete_range")
+    if name == "us_etf_daily" and len(req.dates) > 31:
+        _verify_etf_gaps(store.root, plan.us_sessions, req.dates, buckets)
     adjustment = name in ADJUSTMENT_EVENTS
     if (not buckets and len(req.spans) == 1 and (adjustment or name in OVERSEAS)
             and req.dates[-1][:4] != req.dates[0][:4]):

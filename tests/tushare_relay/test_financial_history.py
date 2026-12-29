@@ -649,3 +649,62 @@ def test_blank_us_price_rotation_keeps_every_unchecked_day(tmp_path, monkeypatch
         assert Counter(d for r in [req, *rest] for d in r.dates) == Counter(fh.dates(*stocks[0][1:]))
         assert fh.pending(store.db, api, END) == [stocks[1], ("AAA", "20230125", "20251231")]
         assert not store.db.execute("SELECT 1 FROM heads").fetchone()
+
+
+def test_us_etf_full_interval_paging_cutover_and_daily_resume(tmp_path, monkeypatch):
+    api, code = "us_etf_daily", "SPY"
+    stocks = [(code, "20150101", "99991231")]
+    fields = ["ts_code", "trade_date", "open", "high", "low", "close"]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, stocks)
+        req = queue.next()
+        assert req.spans == ((code, "20150101", "20251231"),)
+        assert req.job.variant == code and req.job.params["ts_code"] == code
+        values = [[code, d, 3, 5, 2, 4] for d in req.dates]
+        guard = Mock(fast_history=True)
+        guard.fetch.side_effect = [(fields, values[:1000], False), (fields, values[1000:], False)]
+        report = {}
+        assert fh.execute(store, guard, req, CAT[api], queue, report) == "ok"
+        assert [(c.args[1]["offset"], c.args[1]["limit"]) for c in guard.fetch.call_args_list] == [
+            (0, 6000), (1000, 6000)]
+        assert report["accepted_rows"] == len(values)
+        hot = queue.next()
+        assert hot.spans == ((code, "20260101", "20260108"),)
+        assert plan(store, monkeypatch, api, stocks).next().spans == hot.spans
+        daily, = h.supplement.candidates(store.db, h.datetime(2026, 1, 8, 22, tzinfo=h.CST),
+                                         [], END, {api: h.supplement.SPECS[api]})
+        assert daily.job.params == hot.job.params
+        guard.fetch.side_effect = [(fields, [[code, "20260102", 3, 5, 2, 4]], False)]
+        assert fh.execute(store, guard, hot, CAT[api], queue, {}) == "ok"
+        frame = read_range(api, "20251231", "20260102", code, root=store.root)
+        assert sorted(frame.trade_date) == ["20251231", "20260102"]
+        assert frame.attrs["no_event_days"] == ["20260101"]
+        assert plan(store, monkeypatch, api, stocks).next() is None
+
+
+@pytest.mark.parametrize("flag", [None, 0, 1])
+def test_etf_long_range_requires_known_closures_and_never_overwrites(tmp_path, monkeypatch, flag):
+    api, code = "us_etf_daily", "AAA"
+    stocks = [(code, "20250601", "20250731")]
+    fields = ["ts_code", "trade_date", "open", "high", "low", "close"]
+    with closing(Store(tmp_path)) as store:
+        store.save(Job(api, "20250601", {}, code), fields, [[code, "20250601", 3, 5, 2, 4]], 1)
+        queue = plan(store, monkeypatch, api, stocks)
+        req = queue.next()
+        assert req.spans == ((code, "20250602", "20250731"),)
+        skip = "20250704"
+        if flag is not None:
+            store.save(Job("us_tradecal", skip, {}), ["cal_date", "is_open"], [[skip, flag]], 1)
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, [[code, d, 3, 5, 2, 4] for d in req.dates if d != skip], False
+        if flag == 0:
+            assert fh.execute(store, guard, req, CAT[api], queue, {}) == "ok"
+            assert not fh.pending(store.db, api, END)
+        else:
+            with pytest.raises(h.RelayError, match="incomplete_range"):
+                fh.execute(store, guard, req, CAT[api], queue, {})
+            assert not fh.has_windows(store.db)
+            assert queue.split(req)
+            assert all(len(r.dates) <= 31 for r in iter(queue.next, None))
+        assert store.db.execute("SELECT count(*) FROM events WHERE api=? AND day='20250601'",
+                                (api,)).fetchone() == (1,)

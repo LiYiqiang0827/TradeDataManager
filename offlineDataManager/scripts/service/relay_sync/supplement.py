@@ -25,7 +25,7 @@ from .store import CST, Job, Store, encode, now, read
 from .transport import LOCAL_BARS, Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
 
 # Both families use compact, per-security coverage in ordered history.
-OVERSEAS_WINDOWS = ADJUSTED_OVERSEAS | OVERSEAS
+OVERSEAS_WINDOWS = ADJUSTED_OVERSEAS | OVERSEAS | {"us_etf_daily"}
 BLOCK = {"manual_review"}
 STOP = {"rate", "budget", "state", "archive_offline", "low_disk", "deferred"}
 # Avoid letting one large cross section occupy the first pass.
@@ -431,7 +431,7 @@ def collect(client, req, meta, max_pages=400):
     if req.kind != "factor_review":
         size = page_limits.page_size(client, job.name, size)
     financial = req.kind == "financial_batch"
-    if financial and job.name != "margin_coll":
+    if financial and job.name not in {"margin_coll", "us_etf_daily"}:
         # Overseas line items support 10k pages. For indicators use the
         # financial target and keep checking for a shorter source cap.
         size = (max(size, page_limits.FINANCIAL_TARGET) if job.name in OVERSEAS
