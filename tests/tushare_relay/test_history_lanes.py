@@ -77,6 +77,29 @@ def test_parallel_pass_deadline_and_pause(tmp_path, monkeypatch, fast, shared, l
         client.before_reserve()
 
 
+@pytest.mark.parametrize("elapsed,minutes", [(179.9, 50), (180, 100), (900, 100)])
+def test_expensive_preflight_extends_parallel_pass_but_preserves_guards(
+        tmp_path, monkeypatch, elapsed, minutes):
+    from types import SimpleNamespace
+
+    coord = lanes.Coordinator(tmp_path, 24, preflight_seconds=elapsed)
+    lane = coord.reports[0]
+    snapshot = coord.update(lane)
+    assert snapshot["pass_minutes"] == minutes
+    assert snapshot["preflight_seconds"] == elapsed
+    monkeypatch.setattr(h, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(h.Guard, "check", lambda self: None)
+    (tmp_path / "history.pause").touch()
+    for limit, expected in ((None, minutes), (1, 25)):
+        client = SimpleNamespace(fast_history=True)
+        with pytest.raises(h.RelayError, match="deferred"):
+            h.run(SimpleNamespace(root=tmp_path), client, tmp_path, lane, limit=limit,
+                  ordered=True, targets=coord.targets)
+        assert client.before_reserve.__self__.until == 100 + expected * 60
+        with pytest.raises(h.RelayError, match="deferred"):
+            client.before_reserve()
+
+
 def test_local_bars_never_request_or_consume_quota(tmp_path, monkeypatch):
     sources = {name for _,name in h.ordered_history.Targets()}
     assert len(sources) == 240 and not (sources & tr.LOCAL_BARS)

@@ -429,7 +429,11 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
     # the full cross-volume preflight. Amortize both over a longer pass.
     # The per-request pause, disk, quota and daily guards still run.
     parallel = fast and targets is not None and limit is None
-    deadline = time.monotonic() + (50 if parallel else 25) * 60
+    minutes = 25
+    if parallel:
+        minutes = (report.coordinator.pass_minutes if isinstance(report, history_lanes.LaneReport)
+                   else history_lanes.PASS_MINUTES)
+    deadline = time.monotonic() + minutes * 60
     guard = HistoryGuard(client, store.root, control, deadline, report)
     denied = set()
     replanned = set()
@@ -690,9 +694,11 @@ def main():
                 report["parallel"] = history_lanes.LANES
             HistoryGuard(None, root, control, time.monotonic() + 60, report).check()
             startup_checkpoint(control / "history.json", report)
+            audit_start = time.monotonic()
             local_coverage.preflight(root, control, datetime.now(CST))
             if report.get("parallel"):
-                return history_lanes.run_parallel(root, control, run, history_pool.WORKERS)
+                return history_lanes.run_parallel(root, control, run, history_pool.WORKERS,
+                                                  preflight_seconds=time.monotonic() - audit_start)
             with closing(Store(root, require_archive=True)) as store, closing(Client(
                 credentials(control.parent / "relay.url"), credentials(control.parent / "relay.token"),
                 control, supplement=True, fast_history=fast,

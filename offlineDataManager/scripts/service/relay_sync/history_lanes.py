@@ -12,6 +12,7 @@ from .store import Store, now
 from .transport import Client, HISTORY_CAP, HISTORY_RPM, RelayError
 
 LANES = 20
+PASS_MINUTES = 50
 _WRITE = Lock()
 
 
@@ -88,9 +89,14 @@ def checkpoint(path, report):
 
 
 class Coordinator:
-    def __init__(self, control, workers):
+    def __init__(self, control, workers, *, preflight_seconds=0):
         self.path = control / "history.json"
         self.started = now()
+        # A multi-minute cross-volume audit plus the launchd interval can
+        # idle every lane for eight minutes. Amortize it over at most two
+        # normal passes without reusing a previous run's coverage checks.
+        self.preflight_seconds = preflight_seconds
+        self.pass_minutes = PASS_MINUTES * (2 if preflight_seconds >= 180 else 1)
         self.lock = Lock()
         self.targets = Targets()
         self.dispatch = ReservationQueue()
@@ -115,6 +121,7 @@ class Coordinator:
             info = {k: main[k] for k in ("api", "category", "active", "history_end", "batch_size",
                                          "pages", "batch_start", "coverage_at") if k in main}
             info.update(at=now(), started=self.started, mode="ordered", fast=True,
+                        preflight_seconds=round(self.preflight_seconds, 2), pass_minutes=self.pass_minutes,
                         parallel=len(lanes), state=state, outcomes=Counter(),
                         lanes=[{k: v for k, v in r.items() if k not in ("coverage","extended","blocked")}
                                for r in lanes])
@@ -130,8 +137,8 @@ class Coordinator:
             return info
 
 
-def run_parallel(root, control, run, workers):
-    coordinator = Coordinator(control, workers)
+def run_parallel(root, control, run, workers, *, preflight_seconds=0):
+    coordinator = Coordinator(control, workers, preflight_seconds=preflight_seconds)
     coordinator.update(coordinator.reports[0])
 
     def lane(report):
