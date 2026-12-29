@@ -471,6 +471,12 @@ def fetch_partition(store, client, job, meta, *, max_pages=400, review_empty=Fal
             client, job, projection, rpm, len(rows), page, default
         )
         if not batch:
+            if (job.name in {"top10_holders", "top10_floatholders"} and more
+                    and hint is False and rows and len(rows) % page == 0
+                    and page_limits.confirmed_tail(client, job, projection, rpm, len(rows),
+                                                   columns, rows[-1])):
+                i += 1
+                break
             if more or hint:
                 raise RelayError("truncated")
             if not rows:

@@ -214,7 +214,8 @@ VIP_ANNOUNCEMENTS = frozenset({
 # their actual length and are probed again, even if has_more is false.
 FINANCIAL_TARGET = 5000
 FINANCIAL_VIP = VIP_ANNOUNCEMENTS | {"fina_indicator_vip", "fina_mainbz_vip"}
-TESTED_PAGES = {"hk_hold": 5000, "hsgt_top10": 300,
+TESTED_PAGES = {"top10_holders": 5000, "top10_floatholders": 5000,
+                "hk_hold": 5000, "hsgt_top10": 300,
                 "ggt_top10": 1000, "moneyflow_hsgt": 1000,
                 "stk_factor": 6000, "stk_factor_pro": 6000, "repurchase": 5000, "stk_managers": 5000,
                 "kpl_concept": 5000, "dc_concept": 1000, "dc_concept_cons": 1000, "ths_member": 6000, "limit_list": 3500}
@@ -238,6 +239,13 @@ def probe_short(actual, size, default, hint):
         hint is None or actual == default or actual in (100, 150, 200, 250, 300, 400, 500)
         or actual % 500 == 0
     )
+
+
+def confirmed_tail(client, job, fields, rpm, count, columns, last):
+    """Confirm an advertised next page was spurious using a shifted short read."""
+    cols, rows, more = client.fetch(
+        job.name, dict(job.params, limit=2, offset=count-1), fields=fields, rpm=rpm)
+    return cols == columns and rows == [last] and more is False
 
 
 def fetch_page(client, job, fields, rpm, offset, size, default):

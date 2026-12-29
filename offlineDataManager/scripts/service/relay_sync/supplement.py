@@ -461,6 +461,7 @@ def collect(client, req, meta, max_pages=400):
     more = False
     live = req.kind == "realtime_no_history"
     requested_days = set(req.dates)
+    last_row = None
     for index in range(max_pages):
         if isinstance(client, ProgressGuard):
             client.page_checkpoint(index, len(seen))
@@ -476,15 +477,12 @@ def collect(client, req, meta, max_pages=400):
             # Include the received page if validation rejects its schema.
             client.progress["pages_seen"] = index + 1
         if not rows:
-            if (job.name == "ths_member" and more and hint is False and seen
-                    and len(seen) % size == 0 and len(buckets) == 1):
+            if (job.name in {"ths_member", "index_weight", "cyq_chips"}
+                    and more and hint is False and seen and len(seen) % size == 0):
                 # A full final page can advertise another page. Require the
                 # same last row at a shifted offset and a definitive short end.
-                check_cols, tail, extra = client.fetch(
-                    job.name, dict(job.params, limit=2, offset=len(seen)-1),
-                    rpm=rpm, fields=requested)
-                if (check_cols == fields and tail == [next(iter(buckets.values()))[-1]]
-                        and extra is False):
+                if page_limits.confirmed_tail(client, job, requested, rpm, len(seen), fields,
+                                              last_row):
                     index += 1
                     break
             if hint or more:
@@ -572,6 +570,7 @@ def collect(client, req, meta, max_pages=400):
                 else:
                     day = raw
             buckets[day].append(row)
+        last_row = rows[-1]
         more = hint is True
         if not more and len(rows) < size:
             if page_limits.probe_short(len(rows), size, default, hint):

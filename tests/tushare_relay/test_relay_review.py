@@ -118,3 +118,35 @@ def test_verified_prefix_requires_all_groups_and_keeps_later_errors(tmp_path, mo
         assert (r["goal"], r["checked"], r["errors"]) == (7, 3, 1)
         store.save(st.Job(api, days[0], {}, variants[0]), ["x"], [[1]], 1)
         assert status()["errors"] == 8
+
+
+@pytest.mark.parametrize("api", ["top10_holders", "top10_floatholders"])
+def test_holders_bulk_limits_and_shifted_end(api, tmp_path):
+    day = "20260429"
+    job = st.Job(api, day, {"ann_date": day})
+    fields = ["ts_code", "ann_date", "end_date", "holder_name", "hold_amount"]
+    rows = [[str(i), day, "20260331", "股东", 10] for i in range(5000)]
+    client = Mock(fast_history=True)
+    meta = h.catalog()[api]
+    with closing(st.Store(tmp_path)) as store:
+        client.fetch.side_effect = [(fields, rows, True), ([], [], False), (fields, rows[-1:], False)]
+        assert st.fetch_partition(store, client, job, meta) == "ok"
+        assert [(c.args[1]["limit"], c.args[1]["offset"]) for c in client.fetch.call_args_list] == [
+            (5000, 0), (5000, 5000), (2, 4999)]
+        client.fetch.side_effect = [(fields, rows, True), ([], [], False), (fields, rows[:1], False)]
+        with pytest.raises(h.RelayError, match="truncated"):
+            st.fetch_partition(store, client, job, meta)
+        assert store.published(job)[0] == 5000
+
+
+def test_shifted_end_preserves_last_wire_row_for_interleaved_dates(monkeypatch):
+    api, code = "cyq_chips", "000001.SZ"
+    days = ("20261223", "20261222")
+    fields = ["ts_code", "trade_date", "price", "percent"]
+    rows = [[code, day, 10, 100] for day in days]
+    req = s.build_request(api, s.SPECS[api], days, code, {"ts_code": code})
+    client = Mock(fast_history=True)
+    monkeypatch.setitem(s.page_limits.PAGES, api, (2, 294))
+    client.fetch.side_effect = [(fields, rows, True), ([], [], False), (fields, rows[-1:], False)]
+    _, buckets, pages = s.collect(client, req, h.catalog()[api])
+    assert set(buckets) == set(days) and pages == 3
