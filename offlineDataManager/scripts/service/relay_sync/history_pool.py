@@ -31,10 +31,11 @@ INDEPENDENT = frozenset("""
 
 
 class PendingPartition:
-    """Stage the sole result of a validated single-day fetch, with no database."""
+    """Stage a validated day and any original duplicate evidence without writing."""
     def __init__(self, job):
         self.job = job
         self.result = None
+        self.original = None
 
     def published(self, job):
         # Coordinator checks that the head is absent both before and after I/O.
@@ -48,6 +49,14 @@ class PendingPartition:
         self.result = (action, args)
 
     def save(self, job, columns, rows, pages):
+        # A verified holder snapshot may have one raw isolation followed by
+        # exactly one accepted result. Keep both for the coordinator.
+        if (self.result and self.result[0] == "isolate" and job.id == self.job.id
+                and job.name in {"stk_holdernumber", "top10_holders", "top10_floatholders"}
+                and self.result[1][-1] == "duplicate" and columns == self.result[1][0]
+                and pages > self.result[1][2]):
+            self.original = self.result[1]
+            self.result = None
         self._stage(job, "save", (columns, rows, pages))
 
     def record(self, job, state, *, pages):
@@ -59,6 +68,8 @@ class PendingPartition:
     def commit(self, store):
         if not self.result:
             raise RelayError("missing_result")
+        if self.original is not None:
+            store.isolate(self.job, *self.original)
         action, args = self.result
         return getattr(store, action)(self.job, *args)
 

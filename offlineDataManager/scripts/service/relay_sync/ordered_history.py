@@ -109,6 +109,12 @@ class Targets:
                 self._later.append(item)
 
 
+# Empty first pages in these feeds can occupy a lane for an entire pass.
+# Keep each verified no_event checkpoint and yield once to unserved feeds.
+SPARSE_TURNS = frozenset({"ci_index_weight_d", "dc_hot", "kpl_concept_cons",
+                          "cyq_chips", "index_weight"})
+
+
 class Queue:
     def __init__(self, *, parallel=False, targets=None):
         self.parallel = parallel
@@ -118,6 +124,16 @@ class Queue:
         self.opened = {}
         self.sessions = {}
         self.connect_cuts = {}
+        self.blanks = 0
+
+    def completed(self, name, state):
+        if (not self.parallel or not isinstance(self.targets, Targets)
+                or name not in SPARSE_TURNS or not self.current or name != self.current[1]):
+            return
+        self.blanks = self.blanks + 1 if state == "no_event" else 0
+        if self.blanks == self.targets.RECENT_TURN and self.targets.recent_limit(name) is not None:
+            self.targets.later(self.current)
+            self.current = None
         self.bound = None
         self.financial = None
 
@@ -127,6 +143,7 @@ class Queue:
         db, root = store.db, store.root
         while True:
             if not self.current:
+                self.blanks = 0
                 self.current = next(self.targets, None)
                 self.bound = None
                 self.financial = None

@@ -75,3 +75,22 @@ def test_suspension_replay_verifies_each_reason(tmp_path):
         assert [x.args[1]["limit"] for x in client.fetch.call_args_list[-2:]] == [3000, 6000]
     finally:
         store.close()
+
+
+def test_parallel_snapshot_keeps_both_results_on_coordinator(tmp_path):
+    from offlineDataManager.scripts.service.relay_sync.history_pool import PendingPartition
+
+    staged = PendingPartition(JOB)
+    client = Mock(fast_history=True)
+    client.fetch.side_effect = [(COLS, [ROW, ROW], False),
+                                (COLS[::-1], [ROW[::-1], ROW[::-1]], False)]
+    s.fetch_partition(staged, client, JOB, META)
+    with pytest.raises(RelayError, match="scope_date"):
+        staged.save(JOB, COLS, [ROW], 3)
+    store = s.Store(tmp_path)
+    try:
+        assert staged.commit(store) == "ok"
+        assert store.db.execute("SELECT state,n FROM events ORDER BY id").fetchall() == [
+            ("quarantine_duplicate", 2), ("ok", 1)]
+    finally:
+        store.close()

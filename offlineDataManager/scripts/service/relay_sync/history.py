@@ -625,6 +625,8 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                         report["blocked"][job.name] = state
                 count += 1
                 report["outcomes"][state] += 1
+                if sequence and job.name in ordered_history.SPARSE_TURNS:
+                    sequence.completed(job.name, state)
                 report.update(at=now(), active=None, last=[*job.id, state])
                 history_lanes.checkpoint(control / "history.json", report)
                 if limit and sum(report["outcomes"].values()) >= limit:

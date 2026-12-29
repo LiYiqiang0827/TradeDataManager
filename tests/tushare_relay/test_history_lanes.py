@@ -314,3 +314,26 @@ def test_planner_waits_for_short_shared_gate_with_daily_checks(tmp_path, monkeyp
         store.db.execute("INSERT INTO settings VALUES ('first_day', '20150106')")
         assert h.run(store, client, tmp_path, dict(outcomes=Counter()), ordered=True, targets=iter(())) == "review"
         assert clock[0] == until and checks.call_count >= 55
+
+
+def test_sparse_lane_yields_only_once_after_consecutive_empty_checkpoints(monkeypatch):
+    ordered = h.ordered_history
+    monkeypatch.setattr(ordered, "GROUPS", (("test", "dc_hot us_income"),))
+    targets = ordered.Targets()
+    q = ordered.Queue(parallel=True, targets=targets)
+    q.current = next(targets)
+    for _ in range(targets.RECENT_TURN - 1):
+        q.completed("dc_hot", "no_event")
+    q.completed("dc_hot", "ok")
+    for _ in range(targets.RECENT_TURN - 1):
+        q.completed("dc_hot", "no_event")
+    assert q.current == ("test", "dc_hot")
+    q.completed("dc_hot", "no_event")
+    assert q.current is None
+    assert next(targets) == ("test", "us_income")
+    resumed = ordered.Queue(parallel=True, targets=targets)
+    resumed.current = next(targets)
+    for _ in range(targets.RECENT_TURN * 2):
+        resumed.completed("dc_hot", "no_event")
+    assert resumed.current == ("test", "dc_hot")
+    assert not list(targets)
