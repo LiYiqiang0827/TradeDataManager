@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+import json
 from pathlib import Path
 
 from . import history_write, supplement
@@ -28,6 +29,10 @@ WIDTH.update({name: 10 if name.startswith("hk_") else 5 for name in OVERSEAS})
 # responses. Pack the initial scan more densely, keeping individual retries.
 WIDTH.update(hk_fina_indicator=48, us_fina_indicator=24, us_income=64)
 CHUNK = 12
+# Missing names stay pending until individually queried. Bound only the
+# first wave of retries for short extensions to already checked history.
+RECENT_SINGLES = 4
+RETRY_KEY = "history_financial_retries:v1:"
 DAY = timedelta(days=1)
 
 
@@ -201,16 +206,40 @@ class Plan:
         first = ymd(cutoff - 6 * DAY)
         if name == "fina_mainbz" and spans and all(lo >= first for _, lo, _ in spans):
             self.width = WIDTH[name]
-        rotate = recent_limit is not None and name in FINANCIAL | {"stk_rewards", "margin_coll"}
+        domestic = name in FINANCIAL | {"stk_rewards", "margin_coll"}
+        self.short = set()
+        self.unconfirmed = set()
+        extensions = set()
+        hints = set()
+        waiting = []
+        last = ymd(cutoff)
+        if (domestic or name in OVERSEAS) and has_windows(db):
+            row = db.execute("SELECT value FROM settings WHERE name=?", (RETRY_KEY + name,)).fetchone()
+            if row:
+                hints = {tuple(span) for span in json.loads(row[0])}
+            if recent_limit is not None:
+                # A new listing or a genuine historical gap keeps its original
+                # priority. Never trim a window based on a retry hint.
+                extensions = {(code, ymd(parse(hi) + DAY)) for code, hi in db.execute(
+                    "SELECT variant,hi FROM financial_windows WHERE api=? AND hi BETWEEN ? AND ?",
+                    (name, ymd(cutoff - 7 * DAY), ymd(cutoff - DAY)))}
         for span in spans:
             if span[:2] in failures:
                 self.cooling += 1
                 continue
-            if rotate and span[1] >= first:
+            extending = span[:2] in extensions and span[2] == last
+            if recent_limit is not None and span[1] >= first and (domestic or extending):
                 if recent >= recent_limit:
                     self.remaining_recent += 1
                     continue
                 recent += 1
+                if extending:
+                    self.short.add(span)
+            if span in hints:
+                # Only spans still pending in the fresh catalog can reach this
+                # branch. A hint never supplies coverage or an inferred result.
+                waiting.append(span)
+                continue
             # Roughly 244 trading sessions per calendar year. This affects
             # packing only. All responses still use the full offset loop.
             weight = (((parse(span[2]) - parse(span[1])).days + 1) * 244 / 365
@@ -224,6 +253,22 @@ class Plan:
             members.add(span[0])
         if group:
             self.todo.append(tuple(group))
+        if not self.remaining_recent:
+            self.short.clear()
+        if self.short:
+            self._retry_singles(waiting)
+        else:
+            # On a revisit, finish the previously deferred singles first.
+            self.todo.extendleft((span,) for span in reversed(waiting))
+
+    def _retry_singles(self, spans):
+        for span in spans:
+            if span in self.short:
+                self.unconfirmed.add(span)
+                if len(self.unconfirmed) > RECENT_SINGLES:
+                    self.remaining_recent += 1
+                    continue
+            self.retry.append((span,))
 
     def known(self, code, lo, hi):
         if self.name == "us_etf_daily":
@@ -320,7 +365,7 @@ class Plan:
     def accepted(self, unresolved, issuers, rows):
         # Sparse event APIs often omit securities without announcements.
         # Recheck those individually after the high-throughput work.
-        self.retry.extend((span,) for span in unresolved)
+        self._retry_singles(unresolved)
         self.errors = 0
         if self.name == "us_income" and issuers + len(unresolved) > 1 and rows > 10000:
             # Use the density of the entire requested batch, including absent
@@ -479,6 +524,17 @@ def execute(store, guard, req, meta, plan, report):
                 total += len(rows)
         history_write.commit(store, guard, req.job, objects, pages, windows=pending_windows)
     plan.accepted(unresolved, len(ready), sum(map(len, buckets.values())))
+    if unresolved and plan.short.intersection(unresolved):
+        # The next owner rebuilds from committed windows. For the same gap,
+        # repeat only the single-name checks, never the failed group probe.
+        # Keep at most one bounded turn of hints per API, including on restart.
+        from .history_lanes import _WRITE
+        with _WRITE:
+            guard.check()
+            with store.db:
+                store.db.execute("INSERT OR REPLACE INTO settings(name,value) VALUES (?,?)",
+                                 (RETRY_KEY + name, json.dumps(sorted(plan.unconfirmed))))
+        report["recent_single_deferrals"] = max(0, len(plan.unconfirmed) - RECENT_SINGLES)
     report["accepted_rows"] = report.get("accepted_rows", 0) + total
     report["financial_windows"] = report.get("financial_windows", 0) + len(ready)
     # Full-history replies can contain only out-of-window announcements.
