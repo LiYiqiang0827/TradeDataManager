@@ -607,3 +607,45 @@ def test_multiyear_price_resume_after_chunk_interruption(tmp_path, monkeypatch):
         assert store.db.execute("SELECT count(*) FROM heads").fetchone() == (183,)
         resume = plan(store, monkeypatch, api, stocks).next()
         assert resume.spans == ((code, "20230703", "20251231"),)
+
+
+@pytest.mark.parametrize("api", ["us_daily_adj_forward", "us_adjfactor_backward"])
+def test_us_quote_priority_keeps_unconfirmed_and_excludes_out_of_scope(tmp_path, monkeypatch, api):
+    dense = [f"B{i}" for i in range(8)]
+    stocks = [(code, "20150101", "20251231") for code in ["AAA", "AAB", *dense]]
+    with closing(Store(tmp_path)) as store:
+        for day in ("20150102", "20251231"):
+            rows = [[code, day, 10] for code in dense + ["EXTRA"]]
+            rows.append(["AAA", day, None])
+            if day == "20251231":
+                rows.append(["AAB", day, 10])
+            store.save(Job("us_daily", day, {}), ["ts_code", "trade_date", "close"], rows, 1)
+        queue = plan(store, monkeypatch, api, stocks)
+        spans = [req.spans[0] for req in iter(queue.next, None)]
+        assert [span[0] for span in spans] == [*dense[:7], "AAA", dense[7], "AAB"]
+        assert sorted(spans) == stocks
+        assert fh.pending(store.db, api, END) == stocks
+
+
+def test_blank_us_price_rotation_keeps_every_unchecked_day(tmp_path, monkeypatch):
+    api = "us_daily_adj_backward"
+    stocks = [(code, "20230101", "20251231") for code in ("AAA", "BBB")]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, stocks)
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = [], [], False
+        req = queue.next()
+        for window in (stocks[0], ("AAA", "20230101", "20231231")):
+            assert req.spans == (window,)
+            with pytest.raises(h.RelayError, match="incomplete_range"):
+                fh.execute(store, guard, req, CAT[api], queue, {})
+            assert queue.split(req)
+            req = queue.next()
+        assert req.spans == (("AAA", "20230101", "20230124"),)
+        assert fh.execute(store, guard, req, CAT[api], queue, {}) == "no_event"
+        assert queue.next().spans == (stocks[1],)
+        rest = list(iter(queue.next, None))
+        assert all(r.spans[0][0] == "AAA" for r in rest)
+        assert Counter(d for r in [req, *rest] for d in r.dates) == Counter(fh.dates(*stocks[0][1:]))
+        assert fh.pending(store.db, api, END) == [stocks[1], ("AAA", "20230125", "20251231")]
+        assert not store.db.execute("SELECT 1 FROM heads").fetchone()

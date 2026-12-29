@@ -4,12 +4,13 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 from . import history_write, supplement
 from .auction import START
 from .plan import ymd
 from .scope_sources import ADJUSTED_OVERSEAS, ADJUSTMENT_EVENTS, OVERSEAS
-from .store import CST, Job, now
+from .store import CST, Job, now, read
 from .transport import RelayError
 
 # Leave room for amendments. Dense series keep smaller issuer groups.
@@ -119,6 +120,38 @@ def pending(db, name, cutoff):
     return sorted(remaining, key=lambda r: (r[2] != end, r[1], r[2], r[0]))
 
 
+def _us_quote_order(db, spans, cutoff):
+    """Use published prices only to order work, never to certify or trim coverage."""
+    if len(spans) < 2:
+        return spans
+    first, last = db.execute("""
+        SELECT min(day),max(day) FROM heads WHERE api='us_daily' AND variant=''
+        AND day BETWEEN ? AND ?""", (ymd(START), ymd(cutoff))).fetchone()
+    if not first or first == last:
+        return spans
+    root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+    def quoted(day):
+        frame = read("us_daily", day, root=root)
+        if not {"close", "ts_code"}.issubset(frame.columns):
+            return set()
+        return set(frame.loc[frame["close"].notna(), "ts_code"])
+
+    early, recent = quoted(first), quoted(last)
+    # A missing quote can be a suspension or an incomplete local sample.
+    # Give unconfirmed symbols a turn even while dense series are available.
+    dense, other = deque(), deque()
+    for span in spans:
+        (dense if span[0] in early and span[0] in recent else other).append(span)
+    result = []
+    while dense:
+        for _ in range(min(7, len(dense))):
+            result.append(dense.popleft())
+        if other:
+            result.append(other.popleft())
+    result.extend(other)
+    return result
+
+
 class Plan:
     def __init__(self, db, name, cutoff):
         self.name = name
@@ -146,7 +179,10 @@ class Plan:
         group = []
         members = set()
         estimated = 0
-        for span in pending(db, name, cutoff):
+        spans = pending(db, name, cutoff)
+        if name.startswith("us_") and name in ADJUSTED_OVERSEAS:
+            spans = _us_quote_order(db, spans, cutoff)
+        for span in spans:
             if span[:2] in failures:
                 self.cooling += 1
                 continue
@@ -193,15 +229,24 @@ class Plan:
                 spans = ((code, lo, "20251231"),)
         return request(self.name, spans)
 
+    def _schedule_windows(self, windows):
+        # A single thin US symbol can require 144 monthly checks. Keep one
+        # child up front for a durable checkpoint and rotate its siblings
+        # behind pending work. The same validations apply to every child.
+        if self.name.startswith("us_") and self.name in ADJUSTED_OVERSEAS and self.todo:
+            self.todo.appendleft(windows[0])
+            self.todo.extend(windows[1:])
+        else:
+            self.todo.extendleft(reversed(windows))
+
     def split(self, req):
         if self.name in ADJUSTED_PRICES and req.dates[0][:4] == req.dates[-1][:4]:
             # An incomplete single year still requires bounded rechecks.
             if len(req.dates) <= 31:
                 return False
             (code, lo, hi), = req.spans
-            for i in range(0, len(req.dates), 31):
-                days = req.dates[i:i + 31]
-                self.todo.appendleft(((code, days[-1], days[0]),))
+            chunks = [req.dates[i:i + 31] for i in range(0, len(req.dates), 31)]
+            self._schedule_windows([((code, days[-1], days[0]),) for days in reversed(chunks)])
             return True
         if len(req.spans) == 1 and self.name in ADJUSTED_OVERSEAS | OVERSEAS:
             (code, lo, hi), = req.spans
@@ -209,8 +254,9 @@ class Plan:
                 return False
             # A blank or rejected long request cannot certify a decade.
             # Each bounded calendar year gets a separate checkpoint.
-            for year in range(int(hi[:4]), int(lo[:4]) - 1, -1):
-                self.todo.appendleft(((code, max(lo, f"{year}0101"), min(hi, f"{year}1231")),))
+            self._schedule_windows([
+                ((code, max(lo, f"{year}0101"), min(hi, f"{year}1231")),)
+                for year in range(int(lo[:4]), int(hi[:4]) + 1)])
             return True
         if len(req.spans) < 2:
             return False
