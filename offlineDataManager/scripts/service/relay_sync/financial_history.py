@@ -185,18 +185,17 @@ class Plan:
             work.appendleft(spans[self.width:])
             spans = spans[:self.width]
         if self.name in ADJUSTED_PRICES:
-            # One calendar year per security. Keep each company's next
-            # year behind the other companies and never cross the disk split.
+            # A full cold interval fits in one 5k page on both markets.
+            # Finish the same issuer on the hot tier before rotating.
             (code, lo, hi), = spans
-            if lo[:4] != hi[:4]:
-                work.append(((code, str(int(lo[:4]) + 1) + "0101", hi),))
-                spans = ((code, lo, lo[:4] + "1231"),)
+            if lo < "20260101" <= hi:
+                work.appendleft(((code, "20260101", hi),))
+                spans = ((code, lo, "20251231"),)
         return request(self.name, spans)
 
     def split(self, req):
-        if self.name in ADJUSTED_PRICES:
-            # A failed or blank annual query must fall back to the old
-            # bounded requests, without certifying the full year.
+        if self.name in ADJUSTED_PRICES and req.dates[0][:4] == req.dates[-1][:4]:
+            # An incomplete single year still requires bounded rechecks.
             if len(req.dates) <= 31:
                 return False
             (code, lo, hi), = req.spans
@@ -204,7 +203,7 @@ class Plan:
                 days = req.dates[i:i + 31]
                 self.todo.appendleft(((code, days[-1], days[0]),))
             return True
-        if len(req.spans) == 1 and self.name in ADJUSTMENT_EVENTS | OVERSEAS:
+        if len(req.spans) == 1 and self.name in ADJUSTED_OVERSEAS | OVERSEAS:
             (code, lo, hi), = req.spans
             if lo[:4] == hi[:4]:
                 return False
@@ -323,6 +322,16 @@ def execute(store, guard, req, meta, plan, report):
     total = 0
     for code, lo, hi in req.spans:
         by_day = {d:r for d,r in by_code[code].items() if lo <= d <= hi}
+        if prices and lo[:4] != hi[:4]:
+            # Reject a silently capped prefix/suffix, missing year or long
+            # internal gap before publishing even the first durable chunk.
+            # Suspensions and holidays can trigger the safer annual retry.
+            days = sorted(by_day)
+            if not days or {day[:4] for day in days} != {day[:4] for day in req.dates}:
+                raise RelayError("incomplete_range")
+            edges = [parse(lo), *map(parse, days), parse(hi)]
+            if any((b - a).days > 10 for a, b in zip(edges, edges[1:])):
+                raise RelayError("incomplete_range")
         if not by_day and len(req.spans) > 1:
             unresolved.append((code, lo, hi))
             continue

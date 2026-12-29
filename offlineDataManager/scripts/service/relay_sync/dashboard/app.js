@@ -5,7 +5,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g,x=>({"&":"&amp;","<":"&lt;",
 const date = d => !d?"—":d.replace(/^(\d{4})(\d{2})(\d{2})$/,"$1-$2-$3").replace(/^(\d{4})(\d{2})$/,"$1-$2");
 const time = t => t ? t.substring(0,19).replace("T"," ") : "—";
 const short = v => v>=10000 ? (v/10000).toFixed(1)+"万" : fmt(Math.round(v));
-const needsReview = x => !x.localBars && (x.status === "待复核" || x.errors > 0);
+const needsReview = x => !x.localBars && (x.status === "待复核" || x.errors > 0 || x.missingClasses?.length > 0);
 const checked = x => ["已查完","已覆盖","下载结束"].includes(x.status);
 const hasRange = r => r.start && r.end;
 const dateRange = r => hasRange(r)?'<span class="range"><span>开始　'+esc(date(r.start))+'</span><span>结束　'+esc(date(r.end))+'</span></span>':r.snapshot?"快照":"—";
@@ -78,6 +78,7 @@ function draw(){
 }
 function progressCell(r){
  if(r.localBars)return "由日线计算";
+ if(r.missingClasses?.length)return fmt(r.checked)+" / "+fmt(r.goal)+' 只已登记证券<small class="amber">主档缺 '+esc(r.missingClasses.join("、"))+'</small>';
  if(!r.goal)return fmt(r.count)+' 个分区<small>'+(r.legacy!=null?"原库补缺":"目标待核")+'</small>';
  const progress='<strong>'+pct(r)+'</strong>'+track(r)+'<small>'+fmt(r.checked)+' / '+fmt(r.goal)+' '+r.unit+'</small>';
  if(!checked(r)||!hasRange(r))return progress;
@@ -115,6 +116,7 @@ function showDetail(){
   return;
  }
  const fields=[["所属大类",data.groups[r.group].name],["核查进度",r.goal?fmt(r.checked)+" / "+fmt(r.goal)+" "+r.unit:"暂无可靠分母"],["已发布行数",fmt(r.rows)],["已发布分区",fmt(r.count)],["数据范围",rangeText(r)],["无事件分区",fmt(r.empty)],["异常或空返回",fmt(r.errors)],["当前请求量",r.calls+" 次/分"],["最近检查",time(r.last)]];
+ if(r.missingClasses?.length)fields.push(["主档待补","美股主档缺少 "+r.missingClasses.join("、")+"。进度只统计已登记证券，无法确定全市场覆盖率。"]);
  const p=r.paging15m;
  fields.push(["分页 · 近15分钟",p?"利用率 "+pagePct(p):"暂无样本"]);
  if(r.batchCodes)fields.push(["当前批量",fmt(r.batchCodes)+" 只股票"]);

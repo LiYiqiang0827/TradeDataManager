@@ -545,3 +545,65 @@ def test_mainbz_interruption_preserves_prior_batch_only(tmp_path, monkeypatch):
             fh.execute(store, guard, second, CAT[name], queue, {})
         assert store.db.execute("SELECT count(*) FROM financial_windows").fetchone() == (4,)
         assert plan(store, monkeypatch, name, stocks).next().spans[0] == second.spans[0]
+
+
+@pytest.mark.parametrize("api", sorted(fh.ADJUSTED_PRICES))
+def test_adjusted_price_cross_year_paging_keeps_storage_boundary(tmp_path, monkeypatch, api):
+    code = "00700.HK" if api.startswith("hk_") else "MSFT"
+    other = "09988.HK" if api.startswith("hk_") else "NVDA"
+    stocks = [(ticker, "20150101", "99991231") for ticker in (code, other)]
+    fields = ["ts_code", "trade_date", "open", "high", "low", "close"]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, stocks)
+        req = queue.next()
+        assert req.spans == ((code, "20150101", "20251231"),)
+        days = [d for d in reversed(req.dates) if fh.parse(d).weekday() < 5]
+        values = [[code, d, 3, 5, 2, 4] for d in days]
+        guard = Mock(fast_history=True)
+        guard.fetch.side_effect = [(fields, values[:800], True), (fields, values[800:], False)]
+        assert fh.execute(store, guard, req, CAT[api], queue, {}) == "ok"
+        assert [(c.args[1]["offset"], c.args[1]["limit"]) for c in guard.fetch.call_args_list] == [
+            (0, 5000), (800, 5000)]
+        assert store.db.execute("SELECT count(*) FROM heads").fetchone() == (len(days),)
+        assert queue.next().spans == ((code, "20260101", "20260108"),)
+        assert queue.next().spans == ((other, "20150101", "20251231"),)
+        assert (code, "20260101", "20260108") in fh.pending(store.db, api, END)
+
+
+@pytest.mark.parametrize("missing", ["prefix", "suffix", "middle", "year", "all"])
+def test_multiyear_price_gap_does_not_advance_windows(tmp_path, monkeypatch, missing):
+    api, code = "hk_daily_adj_forward", "00700.HK"
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, [(code, "20231115", "20250301")])
+        req = queue.next()
+        omit = {"prefix": lambda d: d < "20231201", "suffix": lambda d: d > "20250201",
+                "middle": lambda d: d.startswith("202408"), "year": lambda d: d.startswith("2024"),
+                "all": lambda _: True}[missing]
+        fields = ["ts_code", "trade_date", "open", "high", "low", "close"]
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, [[code, d, 3, 5, 2, 4] for d in req.dates if not omit(d)], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            fh.execute(store, guard, req, CAT[api], queue, {})
+        assert not fh.has_windows(store.db)
+        assert not store.db.execute("SELECT 1 FROM heads").fetchone()
+        assert queue.split(req)
+        assert [r.spans[0] for r in iter(queue.next, None)] == [
+            (code, "20231115", "20231231"), (code, "20240101", "20241231"),
+            (code, "20250101", "20250301")]
+
+
+def test_multiyear_price_resume_after_chunk_interruption(tmp_path, monkeypatch):
+    api, code = "us_daily_adj_backward", "MSFT"
+    stocks = [(code, "20230101", "99991231")]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, stocks)
+        req = queue.next()
+        guard = Mock(fast_history=True)
+        fields = ["ts_code", "trade_date", "open", "high", "low", "close"]
+        guard.fetch.return_value = fields, [[code, d, 3, 5, 2, 4] for d in req.dates], False
+        guard.check.side_effect = [None, None, h.RelayError("deferred")]
+        with pytest.raises(h.RelayError, match="deferred"):
+            fh.execute(store, guard, req, CAT[api], queue, {})
+        assert store.db.execute("SELECT count(*) FROM heads").fetchone() == (183,)
+        resume = plan(store, monkeypatch, api, stocks).next()
+        assert resume.spans == ((code, "20230703", "20251231"),)

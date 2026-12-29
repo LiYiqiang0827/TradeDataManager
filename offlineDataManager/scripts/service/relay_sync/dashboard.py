@@ -233,6 +233,7 @@ class EventIndex:
         """Count a company only after its full listed interval has been checked."""
         end = h.ymd(cutoff)
         sources, goals = {}, {}
+        missing_classes = []
         spans = self.statements.copy()
         if h.financial_history.has_windows(db):
             for name, code, lo, hi, stamp in db.execute(
@@ -251,6 +252,13 @@ class EventIndex:
                 stocks = supplement.scopes(name, db, sources, end)
                 goals[source] = {code: _span_bits(max(lo, h.ymd(START)), min(hi, end))
                                  for code, lo, hi in stocks if max(lo, h.ymd(START)) <= min(hi, end)}
+                if source == "us_basic":
+                    # ADR/GDR/PF alone must not imply full stock coverage
+                    # when the ordinary-share partition failed validation.
+                    present = {r.get("classify") for r in sources.get(source, []) if r.get("ts_code")}
+                    missing_classes = [v for v in supplement.VARIANTS[source][1] if v not in present]
+            if source == "us_basic" and missing_classes:
+                rows[name]["missingClasses"] = missing_classes
             goal = goals[source]
             if not goal:
                 continue
@@ -456,7 +464,7 @@ def snapshot(offline=OFFLINE, control=CONTROL, *, events=None):
             label = "日线合成"
         elif name in live:
             label = "下载中"
-        elif r["errors"] or name in status.get("blocked", {}):
+        elif r["errors"] or r.get("missingClasses") or name in status.get("blocked", {}):
             label = "待复核"
             r["error"] = r["error"] or status.get("blocked", {}).get(name)
         elif r["goal"] and r["checked"] == r["goal"]:

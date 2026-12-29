@@ -396,3 +396,25 @@ def test_adjustment_coverage_uses_corresponding_market_master(tmp_path, monkeypa
         assert [row["goal"] for row in rows.values()] == [2, 1, 3]
         assert rows["hk_adjfactor_forward"]["checked"] == 1
         assert rows["hk_adjfactor_forward"]["hits"] == 0
+
+
+def test_us_progress_warns_about_missing_equity_class_until_published(tmp_path):
+    clock = datetime(2026, 1, 5).date()
+    with closing(Store(tmp_path)) as store:
+        fields = ["ts_code", "classify", "list_date"]
+        for k in ("ADR", "GDR", "PF"):
+            store.save(Job("us_basic", "20260105", {}, k), fields, [[k + "1", k, "20200101"]], 1)
+        eq = Job("us_basic", "20260105", {}, "EQ")
+        store.record(eq, "duplicate")
+        def progress():
+            rows = {n: {"last": ""} for n in ("us_income", "us_daily_adj_forward", "hk_income")}
+            d.EventIndex().apply_statements(store.db, rows, clock)
+            return rows
+        rows = progress()
+        assert rows["us_income"]["goal"] == 3
+        assert rows["us_income"]["missingClasses"] == ["EQ"]
+        assert rows["us_daily_adj_forward"]["missingClasses"] == ["EQ"]
+        assert "missingClasses" not in rows["hk_income"]
+        store.save(eq, fields, [["ABC", "EQ", "20200101"]], 1)
+        recovered = progress()["us_income"]
+        assert recovered["goal"] == 4 and "missingClasses" not in recovered
