@@ -671,6 +671,52 @@ def test_stock_connect_lists_require_same_channel_and_verified_blanks(tmp_path, 
         assert store.db.execute("SELECT count(*) FROM events WHERE state='empty'").fetchone() == (5,)
 
 
+def test_stock_connect_mixed_reply_only_guides_retries(tmp_path, monkeypatch):
+    from collections import Counter
+    from types import SimpleNamespace
+
+    days = ["20260105", "20260106", "20260107", "20260108", "20260109",
+            "20260112", "20260113", "20260114", "20260115"]
+    name, variant = "stock_hsgt", "HK_SH"
+    fields = ["ts_code", "trade_date", "type", "type_name"]
+    def job(d, channel=variant):
+        return h.Request(Job(name, d, {"trade_date": d, "type": channel}, channel), "", (d,), "main")
+    pending = [job(days[-1])]
+    monkeypatch.setattr(h, "backlog", lambda *a, **kw: (pending, {name: {}}))
+    monkeypatch.setattr(h, "bounds", lambda _: date(2026, 1, 16))
+    monkeypatch.setattr(b, "calendar", lambda *_: (set(days), []))
+    monkeypatch.setattr(h.HistoryGuard, "check", lambda _: None)
+    monkeypatch.setattr(h, "quota", lambda *a: dict(supplement_remaining=100, gates=[]))
+    monkeypatch.setattr(h, "is_running", lambda *a: False)
+    queue = h.ordered_history.Queue(parallel=True, targets=iter(()))
+    queue.current, queue.bound = ("A", name), {"floor": "20150101"}
+    monkeypatch.setattr(h.ordered_history, "Queue", lambda **kw: queue)
+    with closing(Store(tmp_path)) as store:
+        def fetch(*args, **kwargs):
+            # A partial response must not leave even a negative checkpoint.
+            assert not store.db.execute("SELECT 1 FROM events").fetchone()
+            key = "rechecked" if queue.connect_cuts else "initial"
+            return fields, [[key, d, variant, "channel"] for d in days[5:]], False
+        calls = Mock(side_effect=fetch)
+        monkeypatch.setattr(h.HistoryGuard, "fetch", calls)
+        report = dict(outcomes=Counter())
+        assert h.run(store, SimpleNamespace(fast_history=True), tmp_path, report,
+                     limit=1, ordered=True, targets=iter(())) == "limited"
+        assert [c.args[1]["start_date"] for c in calls.call_args_list] == [days[0], days[5]]
+        assert list(store.db.execute("SELECT day,state FROM events ORDER BY day")) == [
+            (d, "ok") for d in days[5:]]
+        pending[:] = [job(days[0])]
+        blank = queue.next(store, None, set(), report)[0]
+        assert blank.dates == tuple(reversed(days[:5]))
+        pending[:] = [job(days[0], "SZ_HK")]
+        assert queue.next(store, None, set(), report)[0].dates == tuple(reversed(days))
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = [], [], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            b.publish_pages(store, guard, blank, CAT[name])
+        assert store.db.execute("SELECT count(*) FROM events").fetchone() == (4,)
+
+
 def test_northbound_rankings_only_span_audited_review_dates(tmp_path, monkeypatch):
     name = "hsgt_top10"
     days = ["20150105", "20150106", "20150107", "20150108"]

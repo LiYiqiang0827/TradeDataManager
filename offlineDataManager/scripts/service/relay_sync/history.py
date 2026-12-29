@@ -563,7 +563,12 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                             "page_overlap", "fields", "schema", "truncated", "oversize"}:
                         # Retry a smaller contiguous window, ultimately an exact date.
                         # An invalid range is not evidence about any single session.
-                        sequence.width = 1 if req.kind == "st_pages" else max(1, len(req.dates) // 2)
+                        if isinstance(exc, history_batch.StockConnectGaps) and exc.cuts:
+                            # Keep only channel-specific split hints in this lane. Re-fetch
+                            # every segment with the original validation and blank checks.
+                            sequence.connect_cuts.setdefault(job.variant, set()).update(exc.cuts)
+                        else:
+                            sequence.width = 1 if req.kind == "st_pages" else max(1, len(req.dates) // 2)
                         report.update(range_retry=state, active=None)
                         count += 1
                         continue

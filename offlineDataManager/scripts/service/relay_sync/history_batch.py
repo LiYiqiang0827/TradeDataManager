@@ -190,7 +190,17 @@ def _blank_month_starts(db, job, days, attempted, cap):
             params == encode({"trade_date": day, GROUP_FIELD[job.name]: job.variant})}
 
 
-def paged(store, req, end, width, bound):
+class StockConnectGaps(RelayError):
+    """Retry on both sides of observed gaps without accepting partial dates."""
+
+    def __init__(self, dates, buckets):
+        super().__init__("incomplete_range")
+        # Dates are newest first. Each cut starts a different run of sessions.
+        self.cuts = {newer for newer, older in zip(dates, dates[1:])
+                     if (newer in buckets) != (older in buckets)}
+
+
+def paged(store, req, end, width, bound, *, connect_cuts=()):
     job = req.job
     name = job.name
     if name in GROUP_FIELD:
@@ -258,10 +268,12 @@ def paged(store, req, end, width, bound):
         cap = width if quiet_tail else target_days(store.db, name, job.day, width, job.variant)
     probes = _blank_month_starts(store.db, job, days, attempted, cap)
     attempted.difference_update(probes)
+    cuts = connect_cuts if name == "stock_hsgt" else ()
     lo = hi = i
-    while lo > 0 and hi - lo + 1 < cap and days[lo - 1] not in attempted:
+    while lo > 0 and hi - lo + 1 < cap and days[lo - 1] not in attempted and days[lo] not in cuts:
         lo -= 1
-    while hi + 1 < len(days) and hi - lo + 1 < cap and days[hi + 1] not in attempted:
+    while (hi + 1 < len(days) and hi - lo + 1 < cap
+           and days[hi + 1] not in attempted and days[hi + 1] not in cuts):
         hi += 1
     if name == "kpl_concept":
         # Older replies can include a full snapshot on each closed day.
@@ -450,6 +462,8 @@ def publish_pages(store, guard, req, meta):
               (job.name in SESSIONS and job.name not in LENDING) or
               (job.name == "slb_sec" and len(req.dates) > 12))
     if strict and set(buckets) != set(req.dates):
+        if job.name == "stock_hsgt" and set(buckets) < set(req.dates):
+            raise StockConnectGaps(req.dates, buckets)
         raise RelayError("incomplete_range")
     if job.name in {"sw_daily", "index_dailybasic", "moneyflow_dc", "idx_factor_pro",
                     "margin_secs", "sz_daily_info", "moneyflow_ind_dc", "moneyflow_cnt_ths",

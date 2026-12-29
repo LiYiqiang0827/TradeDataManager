@@ -94,6 +94,7 @@ class Queue:
         self.width = 366
         self.opened = {}
         self.sessions = {}
+        self.connect_cuts = {}
         self.bound = None
         self.financial = None
 
@@ -173,7 +174,9 @@ class Queue:
                         continue
             if jobs:
                 if self.parallel and self.bound and name in history_batch.PAGED:
-                    packed = history_batch.paged(store, jobs[0], bounds(db), self.width, self.bound)
+                    packed = history_batch.paged(
+                        store, jobs[0], bounds(db), self.width, self.bound,
+                        connect_cuts=self.connect_cuts.get(jobs[0].job.variant, ()))
                     if packed:
                         return [packed]
                     # A singleton between published dates must not force the
