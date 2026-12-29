@@ -152,3 +152,102 @@ def test_ladder_calculator_reads_cold_dates_and_builder_uses_metadata_cutoff(tmp
     db.close()
     with history_connect(out) as routed:
         assert Builder._hot_cutoff(routed) == "20260101"
+
+
+def test_ladder_previous_closes_are_lazy_across_new_year(tmp_path):
+    import json
+    from limitup_ladder.calculator import _daily_history, _previous_closes, is_closed_limit_up
+
+    mount = tmp_path / "disk"
+    cold = mount / "TradingDatabase" / "offline" / "history_before_2026"
+    cold.mkdir(parents=True)
+    (mount / "TradingDatabase" / ".tdm-volume").write_text("test-volume")
+    hot = tmp_path / "offline"
+    hot.mkdir()
+    name = "db_cn_basic.db"
+    tables = {"tbl_cn_day": ["trade_date", "20260101"],
+              "tbl_cn_stk_limit": ["trade_date", "20260101"]}
+    (hot / "history_before_2026.json").write_text(json.dumps({
+        "cutoff": "20260101", "mount": str(mount), "cold_root": str(cold),
+        "marker": "test-volume", "sqlite": {name: tables}}))
+    for folder in (cold, hot):
+        with sqlite3.connect(folder / name) as db:
+            db.execute("CREATE TABLE tbl_cn_day(trade_date TEXT,ts_code TEXT,close REAL,vol REAL,"
+                       "PRIMARY KEY(ts_code,trade_date))")
+            db.execute("CREATE TABLE tbl_cn_stk_limit(trade_date TEXT,ts_code TEXT,up_limit REAL,"
+                       "PRIMARY KEY(trade_date,ts_code))")
+            if folder == hot:
+                _partition_markers(db, [(table, "trade_date") for table in tables])
+                db.execute("INSERT INTO tbl_cn_day VALUES('20260105','A',12,0),('20260106','A',13,99)")
+                db.execute("INSERT INTO tbl_cn_stk_limit VALUES('20260105','B',12)")
+            else:
+                db.execute("INSERT INTO tbl_cn_day VALUES('20251231','A',11,25),('20251230','A',9,20)")
+                db.execute("INSERT INTO tbl_cn_stk_limit VALUES('20251231','A',11),('20251230','A',10)")
+            for col in ("pct_chg", "open", "high", "low", "pre_close"):
+                db.execute(f"ALTER TABLE tbl_cn_day ADD COLUMN {col} REAL")
+            db.execute("ALTER TABLE tbl_cn_stk_limit ADD COLUMN down_limit REAL")
+    with history_connect(hot / name) as db:
+        db.row_factory = sqlite3.Row
+        traced = []
+        db.set_trace_callback(traced.append)
+        prior = next(_previous_closes(db, "A", "20260106", traded_only=True))
+        assert is_closed_limit_up(prior) and prior["close"] == 11
+        reads = [s for s in traced if "SELECT up_limit FROM" in s]
+        assert len(reads) == 1 and "20251231" in reads[0] and "JOIN" not in reads[0]
+        assert list(_previous_closes(db, "A", "20260106")) == [
+            {"close": 12, "up_limit": None}, {"close": 11, "up_limit": 11},
+            {"close": 9, "up_limit": 10}]
+        assert next(_previous_closes(db, "B", "20260106"), None) is None
+        traced.clear()
+        rows = _daily_history(db, "20251231", "20260105", ["A"])
+        assert [(r["trade_date"], r["daily_close"], r["up_limit"]) for r in rows] == [
+            ("20251231", 11, 11), ("20260105", 12, None)]
+        joins = [s for s in traced if "LEFT JOIN" in s]
+        assert len(joins) == 2 and not any("UNION ALL" in s for s in joins)
+
+
+def test_ladder_rebuild_respects_edge_target_partition(tmp_path, monkeypatch):
+    from limitup_ladder.build import SCHEMA
+
+    basic, output = tmp_path / "basic.db", tmp_path / "ladder.db"
+    with sqlite3.connect(basic) as db:
+        db.execute("CREATE TABLE tbl_cn_tradecal(cal_date TEXT,exchange TEXT,is_open INTEGER)")
+        db.execute("INSERT INTO tbl_cn_tradecal VALUES('20251231','SSE',1),('20260105','SSE',1)")
+    with sqlite3.connect(output) as db:
+        db.executescript(SCHEMA)
+        _partition_marker(db, "trade_dates")
+        db.execute("""CREATE TRIGGER sealed_edges BEFORE INSERT ON edges
+                      WHEN NEW.target_day < '20260101' BEGIN SELECT RAISE(ABORT,'sealed'); END""")
+    b = Builder(output, basic, basic)
+    links = [{"source": "20251230:A", "target": "20251231:A", "status": "promoted"},
+             {"source": "20251231:A", "target": "20260105:A", "status": "promoted"}]
+    payload = dict(links=links, relimitLinks=[], sealedStocks=[], unpromotedStocks=[], contextStocks=[],
+                   relimitContextStocks=[], relimitBrokenStocks=[])
+    monkeypatch.setattr(b.calculator, "market_data_dates", lambda: ["20260105"])
+    monkeypatch.setattr(b.calculator, "calculate", lambda *a: payload)
+    monkeypatch.setattr(b.calculator, "broken_for_day", lambda day: {"brokenStocks": []})
+    monkeypatch.setattr(b, "ready", lambda day: (True, []))
+    monkeypatch.setattr(b, "fingerprints", lambda *a: {"20260105": ("kpl", "daily")})
+    monkeypatch.setattr(b, "rebuild_followups_and_themes", lambda *a: None)
+    assert b.run()["builtDays"] == 1
+    with sqlite3.connect(output) as db:
+        assert db.execute("SELECT source_day,target_day FROM edges").fetchall() == [
+            ("20251231", "20260105")]
+
+
+def test_ladder_ready_checks_previous_limit_up_even_with_calendar_gap(tmp_path):
+    basic, kpl = tmp_path / "basic.db", tmp_path / "kpl.db"
+    with sqlite3.connect(kpl) as db:
+        for table in ("kpl_limit_performance", "kpl_list", "limit_list"):
+            db.execute(f'CREATE TABLE tbl_cn_{table}(trade_date TEXT,ts_code TEXT,tag TEXT,"limit" TEXT)')
+    with sqlite3.connect(basic) as db:
+        db.executescript("""
+            CREATE TABLE tbl_cn_day(trade_date TEXT,ts_code TEXT,close REAL);
+            CREATE TABLE tbl_cn_stk_limit(trade_date TEXT,ts_code TEXT,up_limit REAL);
+            CREATE TABLE tbl_cn_suspend(trade_date TEXT,ts_code TEXT,suspend_type TEXT,suspend_timing TEXT);
+            INSERT INTO tbl_cn_day VALUES('20251231','A',11),('20260105','B',20);
+            INSERT INTO tbl_cn_stk_limit VALUES('20251231','A',11),('20260105','B',22);
+        """)
+    b = Builder(tmp_path / "ladder.db", basic, kpl)
+    assert b.ready("20251231") == (True, [])
+    assert b.ready("20260105") == (False, ["A"])

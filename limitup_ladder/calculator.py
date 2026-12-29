@@ -11,6 +11,48 @@ from contextlib import closing
 from coreClient._paths import database_root
 from coreClient.history_sqlite import connect as history_connect
 
+def _daily_history(db, start, end, codes):
+    """Keep the LEFT JOIN indexed on both sides of every registered cutoff."""
+    if not codes:
+        return []
+    stops = {start, (datetime.date.fromisoformat(end) + datetime.timedelta(days=1)).strftime("%Y%m%d")}
+    for name in ("tbl_cn_day", "tbl_cn_stk_limit"):
+        spec = getattr(db, "tables", {}).get(name)
+        if spec and start < spec[1] <= end:
+            stops.add(spec[1])
+    marks = ",".join("?" for _ in codes)
+    sql = f"""SELECT d.trade_date,d.ts_code,d.close,d.pct_chg,l.up_limit,
+                     d.open AS daily_open,d.high AS daily_high,d.low AS daily_low,
+                     d.close AS daily_close,d.pre_close,l.down_limit
+              FROM tbl_cn_day d LEFT JOIN tbl_cn_stk_limit l
+                ON l.ts_code=d.ts_code AND l.trade_date=d.trade_date
+              WHERE d.trade_date>=? AND d.trade_date<? AND d.ts_code IN ({marks})"""
+    bounds = sorted(stops)
+    rows = []
+    for lo, hi in zip(bounds, bounds[1:]):
+        rows.extend(db.execute(sql, [lo, hi, *codes]))
+    return rows
+
+
+def _previous_closes(db, code, before, *, traded_only=False):
+    """Read the previous sessions lazily, including closes with missing limits.
+
+    A LEFT JOIN across the two routed views materializes the entire limit
+    history per symbol. Each (trade_date, ts_code) is unique, so a point
+    lookup preserves the same missing-limit semantics and can stop early.
+    """
+    volume = " AND vol>0" if traded_only else ""
+    sql = ("SELECT trade_date,close FROM tbl_cn_day WHERE ts_code=? AND trade_date<?"
+           + volume + " ORDER BY trade_date DESC")
+    with closing(db.execute(sql, (code, before))) as days:
+        for day, close in days:
+            limit = db.execute(
+                "SELECT up_limit FROM tbl_cn_stk_limit WHERE trade_date=? AND ts_code=?",
+                (day, code),
+            ).fetchone()
+            yield {"close": close, "up_limit": limit[0] if limit else None}
+
+
 def is_closed_limit_up(row):
     """Use unadjusted daily close and the exchange limit price for board counts."""
     close, limit_price = row["close"], row["up_limit"]
@@ -159,7 +201,7 @@ class LadderCalculator:
         code_marks = ','.join(('?' for _ in codes))
         with closing(history_connect(f'file:{self.basic_db}?mode=ro', uri=True, timeout=4)) as c:
             c.row_factory = sqlite3.Row
-            history = list(c.execute(f'SELECT d.trade_date,d.ts_code,d.close,d.pct_chg,l.up_limit,d.open AS daily_open,d.high AS daily_high,d.low AS daily_low,d.close AS daily_close,d.pre_close,l.down_limit FROM tbl_cn_day d LEFT JOIN tbl_cn_stk_limit l ON l.ts_code=d.ts_code AND l.trade_date=d.trade_date WHERE d.trade_date BETWEEN ? AND ? AND d.ts_code IN ({code_marks})', [history_start, end_date, *codes]))
+            history = _daily_history(c, history_start, end_date, codes)
             if live:
                 history = [row for row in history if row['trade_date'] != live['date']] + [row for code, row in live['rows'].items() if code in codes]
             recent_history = sorted(history, key=lambda row: (row['trade_date'], row['ts_code']))
@@ -175,7 +217,7 @@ class LadderCalculator:
                 if not is_closed_limit_up(first):
                     continue
                 n = 0
-                for previous in c.execute('SELECT d.close,l.up_limit FROM tbl_cn_day d LEFT JOIN tbl_cn_stk_limit l ON l.ts_code=d.ts_code AND l.trade_date=d.trade_date WHERE d.ts_code=? AND d.trade_date<? ORDER BY d.trade_date DESC', (code, first['trade_date'])):
+                for previous in _previous_closes(c, code, first['trade_date']):
                     if not is_closed_limit_up(previous):
                         break
                     n += 1
@@ -202,7 +244,7 @@ class LadderCalculator:
                     continue
                 history.append(earlier)
                 n = 0
-                for previous in c.execute('SELECT d.close,l.up_limit FROM tbl_cn_day d LEFT JOIN tbl_cn_stk_limit l ON l.ts_code=d.ts_code AND l.trade_date=d.trade_date WHERE d.ts_code=? AND d.trade_date<? ORDER BY d.trade_date DESC', (code, earlier['trade_date'])):
+                for previous in _previous_closes(c, code, earlier['trade_date']):
                     if not is_closed_limit_up(previous):
                         break
                     n += 1
@@ -456,7 +498,7 @@ class LadderCalculator:
             failures = []
             for row in connection.execute('SELECT d.ts_code,d.pct_chg FROM tbl_cn_day d\n            JOIN tbl_cn_stk_limit l ON l.ts_code=d.ts_code AND l.trade_date=d.trade_date\n            WHERE d.trade_date=? AND l.up_limit>0 AND d.high>=l.up_limit-0.005 AND d.close<l.up_limit-0.005', (date,)):
                 code = row['ts_code']
-                prior = connection.execute('SELECT d.close,l.up_limit FROM tbl_cn_day d\n                LEFT JOIN tbl_cn_stk_limit l ON l.ts_code=d.ts_code AND l.trade_date=d.trade_date\n                WHERE d.ts_code=? AND d.trade_date<? AND d.vol>0 ORDER BY d.trade_date DESC LIMIT 1', (code, date)).fetchone()
+                prior = next(_previous_closes(connection, code, date, traded_only=True), None)
                 failures.append({'code': code, 'pct': float(row['pct_chg']) if row['pct_chg'] is not None else None, 'isPromotionFailure': prior is not None and is_closed_limit_up(prior)})
             names = {row[0]: row[1] for row in connection.execute('SELECT ts_code,name FROM tbl_cn_basic')}
         market = {}

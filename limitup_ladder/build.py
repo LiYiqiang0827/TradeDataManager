@@ -105,7 +105,12 @@ class Builder:
             expected=set()
             for table,condition in [('tbl_cn_kpl_limit_performance',''),('tbl_cn_kpl_list'," AND tag='涨停'"),('tbl_cn_limit_list'," AND \"limit\"='U'")]:
                 expected.update(r[0] for r in k.execute(f'SELECT ts_code FROM {table} WHERE trade_date=?'+condition,(day,)))
-            prior=b.execute('SELECT MAX(trade_date) FROM tbl_cn_day WHERE trade_date<?',(day,)).fetchone()[0]
+            # A sorted seek can stop at the first result from the two date indexes.
+            previous = b.execute(
+                'SELECT trade_date FROM tbl_cn_day WHERE trade_date<? ORDER BY trade_date DESC LIMIT 1',
+                (day,),
+            ).fetchone()
+            prior = previous[0] if previous else None
             expected.update(r[0] for r in b.execute('''SELECT d.ts_code FROM tbl_cn_day d JOIN tbl_cn_stk_limit l
                 ON l.ts_code=d.ts_code AND l.trade_date=d.trade_date WHERE d.trade_date=?
                 AND l.up_limit>0 AND abs(d.close-l.up_limit)<.005''',(prior,)))
@@ -232,6 +237,10 @@ class Builder:
                         for item in broken:self.insert_node(c,item,'broken',True)
                         for edge in payload['links']+payload['relimitLinks']:
                             if edge['status'] not in ('promoted','relimit'):continue
+                            # Context links can end before the writable partition.
+                            # Keep cross-year promotions whose target is still writable.
+                            if hot_cutoff and edge['target'].split(':', 1)[0] < hot_cutoff:
+                                continue
                             c.execute('INSERT OR REPLACE INTO edges VALUES (?,?,?,?,?,?,?)',(edge['source'],edge['target'],edge['source'].split(':')[0],edge['target'].split(':')[0],edge['status'],edge.get('kind',edge['status']),encode(edge)))
                         i=cal_index.get(day,0);c.execute('INSERT OR REPLACE INTO trade_dates VALUES (?,?,?,?,?,?,?)',(day,calendar[i-1] if i else None,i,1,*fingerprints[day],now))
                         themes=defaultdict(int)
