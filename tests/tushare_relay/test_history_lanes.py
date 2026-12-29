@@ -217,3 +217,77 @@ def test_short_error_gate_waits_without_releasing_the_lane(tmp_path, monkeypatch
             sleep.assert_called_once_with(1)
         else:
             sleep.assert_not_called()
+
+@pytest.mark.parametrize("code,kind,seconds", [(429, "rate", 60), (503, "transient", 2)])
+def test_parallel_page_waits_rechecks_and_reuses_offset(tmp_path, monkeypatch, code, kind, seconds):
+    from contextlib import nullcontext
+    start = 1798513200.
+    clock = [start]
+    monkeypatch.setattr(tr, "time", lambda: clock[0])
+    monkeypatch.setattr(tr, "sleep", lambda t: clock.__setitem__(0, clock[0] + t))
+    with closing(tr.Client("http://example.invalid", "test", tmp_path, supplement=True,
+                           fast_history=True, rpm=120, daily_cap=1000)) as client:
+        client.history_dispatch = Mock()
+        client.history_dispatch.turn.side_effect = nullcontext
+        client.before_reserve = Mock()
+        ok = Mock(status_code=200, headers={})
+        ok.json.return_value = {"code": 0, "data": {"fields": ["x"], "items": [[1]]}}
+        post = Mock(side_effect=[Mock(status_code=code, headers={}), ok])
+        monkeypatch.setattr(client._session, "post", post)
+        assert client.fetch("hk_adjfactor", {"offset": 4700, "limit": 6000})[1] == [[1]]
+        assert [c.kwargs["json"]["params"]["offset"] for c in post.call_args_list] == [4700, 4700]
+        with client._transaction() as db:
+            assert db.execute("SELECT at FROM calls ORDER BY at").fetchall() == [(start,), (start + seconds,)]
+            assert db.execute("SELECT off,n FROM history_pages").fetchall() == [(4700, 1)]
+            assert db.execute("SELECT last_error FROM auction_pace").fetchone() == (kind,)
+        client.history_dispatch.reserved.assert_called_with(90 if code == 429 else 120)
+        assert client.before_reserve.call_count >= seconds
+
+
+@pytest.mark.parametrize("kind,delay", [("budget", 20), ("permission", 20), ("rate", 90)])
+def test_parallel_gate_still_rejects_other_limits(tmp_path, monkeypatch, kind, delay):
+    with closing(tr.Client("http://example.invalid", "test", tmp_path, supplement=True,
+                           fast_history=True)) as client:
+        client.history_dispatch = lanes.ReservationQueue()
+        with client._transaction() as db:
+            db.execute("INSERT INTO gates VALUES(?,?,?,0)",
+                       ("st" if kind == "permission" else "", kind, tr.time() + delay))
+        monkeypatch.setattr(tr, "sleep", Mock(side_effect=AssertionError))
+        with pytest.raises(tr.RelayError, match=kind):
+            client._reserve("st", 10)
+        with client._transaction() as db:
+            assert not db.execute("SELECT 1 FROM calls").fetchone()
+
+
+def test_parallel_three_failures_yield_to_pause_during_cooldown(tmp_path, monkeypatch):
+    with closing(tr.Client("http://example.invalid", "test", tmp_path, supplement=True,
+                           fast_history=True)) as client:
+        client.history_dispatch = lanes.ReservationQueue()
+        for _ in range(3):
+            client._record("st", "transient", "")
+        def pause(seconds):
+            assert seconds <= 1 and not client.history_dispatch._waiting
+            with client._transaction() as db:
+                assert not db.execute("SELECT 1 FROM calls").fetchone()
+            client.before_reserve = Mock(side_effect=tr.RelayError("deferred"))
+        monkeypatch.setattr(tr, "sleep", pause)
+        with pytest.raises(tr.RelayError, match="deferred"):
+            client._reserve("st", 10)
+
+
+def test_planner_waits_for_short_shared_gate_with_daily_checks(tmp_path, monkeypatch):
+    from collections import Counter
+    from types import SimpleNamespace
+    until = datetime.now(h.CST).timestamp() + 55
+    clock = [until - 55]
+    monkeypatch.setattr(h, "time", SimpleNamespace(time=lambda: clock[0], monotonic=lambda: 100.,
+                        sleep=lambda t: clock.__setitem__(0, clock[0] + t)))
+    checks = Mock()
+    monkeypatch.setattr(h.HistoryGuard, "check", checks)
+    monkeypatch.setattr(h, "quota", lambda *a: dict(supplement_remaining=10, gates=[("", "rate", until)]))
+    monkeypatch.setattr(h, "is_running", lambda *a: False)
+    client = SimpleNamespace(fast_history=True, history_dispatch=lanes.ReservationQueue())
+    with closing(h.Store(tmp_path)) as store:
+        store.db.execute("INSERT INTO settings VALUES ('first_day', '20150106')")
+        assert h.run(store, client, tmp_path, dict(outcomes=Counter()), ordered=True, targets=iter(())) == "review"
+        assert clock[0] == until and checks.call_count >= 55

@@ -254,6 +254,14 @@ def test_multi_page_history_can_finish_at_rotation_but_not_ignore_pause(store, t
     monkeypatch.setattr(h.time, "monotonic", lambda: 1000)
     monkeypatch.setattr(h.Guard, "check", lambda self: None)
     guard = h.HistoryGuard(Mock(), store.root, tmp_path, 1010, {"pages": 0})
+    # The fixture's archive is on the test machine's temporary volume.
+    # Test both sides of the cold-volume guard independently of host space.
+    usage = Mock(free=18 * 1024**3 - 1)
+    monkeypatch.setattr(h.shutil, "disk_usage", lambda _: usage)
+    with pytest.raises(h.RelayError, match="low_disk"):
+        guard.fetch("concept_detail", {})
+    guard.client.fetch.assert_not_called()
+    usage.free += 1
     guard.fetch("concept_detail", {})
     assert guard.until == 1010
     guard.fetch("concept_detail", {})

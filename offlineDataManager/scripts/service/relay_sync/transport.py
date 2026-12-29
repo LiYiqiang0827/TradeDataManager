@@ -107,6 +107,7 @@ SUPPLEMENT_RPM = 12
 # retries in the full Beijing day budget while respecting remote daily gates.
 HISTORY_RPM = 120
 HISTORY_CAP = HISTORY_RPM * 1440
+HISTORY_GATE_WAIT = 60  # keep parallel cursors only for short shared cooldowns
 AUCTION_CAP = 100_000
 TICK_API = "stk_auction_tick"
 TICK_MAX = 60
@@ -295,6 +296,8 @@ class Client:
 
     def _reserve(self, name, rpm):
         # Commit each attempt before I/O. Never hold the lock during sleep or HTTP.
+        parallel = self.fast_history and self.history_dispatch is not None
+        gate_deadline = None
         while True:
             with self._reservation() as db:
                 now = time()
@@ -308,12 +311,20 @@ class Client:
                 ):
                     raise RelayError("budget")
                 wait = 0
-                for kind, until, failures in db.execute(
-                    "SELECT kind, until, failures FROM gates WHERE scope IN ('', ?) AND until > ?",
+                for scope, kind, until, failures in db.execute(
+                    "SELECT scope, kind, until, failures FROM gates WHERE scope IN ('', ?) AND until > ?",
                     (name, now),
                 ):
                     if kind != "transient" or failures >= 3:
-                        raise RelayError(kind)
+                        # No call is charged or sent until the ledger is clear.
+                        # Repeated extensions and long Retry-After values still
+                        # yield to the scheduler, as do daily or permission gates.
+                        if not parallel or scope or kind not in {"rate", "transient"}:
+                            raise RelayError(kind)
+                        if gate_deadline is None:
+                            gate_deadline = now + HISTORY_GATE_WAIT
+                        if until > gate_deadline:
+                            raise RelayError(kind)
                     wait = max(wait, until - now)
                 effective = rpm
                 if self._pool in ("auction", "minute") or self.fast_history:
@@ -344,9 +355,13 @@ class Client:
                         ).fetchone()[0]
                         if last_tick is not None:
                             wait = max(wait, last_tick + 5 - now)
+                # Avoid a full-speed burst from all lanes at cooldown expiry.
+                pool_rpm = self._rpm
+                if parallel and last_gate and 0 <= now - last_gate[0] < 60:
+                    pool_rpm = min(pool_rpm, 90)
                 ceilings = [
                     ("1", (), shared),
-                    ("pool=?", (self._pool,), self._rpm),
+                    ("pool=?", (self._pool,), pool_rpm),
                     ("api=?", (name,), effective),
                 ]
                 if self._pool != "minute":
@@ -357,7 +372,7 @@ class Client:
                 if self._pool == "supplement":
                     last = db.execute("SELECT max(at) FROM calls WHERE pool='supplement'").fetchone()[0]
                     if last is not None:
-                        interval = 60 / self._rpm
+                        interval = 60 / pool_rpm
                         wait = max(wait, last + interval - now)
                 for clause, params, limit in ceilings:
                     sql = "SELECT at FROM calls WHERE at > ? AND " + clause
@@ -370,7 +385,7 @@ class Client:
                 if wait <= 0:
                     db.execute("INSERT INTO calls(at,api,pool) VALUES (?,?,?)", (now, name, self._pool))
                     if self.history_dispatch:
-                        self.history_dispatch.reserved(self._rpm)
+                        self.history_dispatch.reserved(pool_rpm)
                     return
             if self.history_dispatch:
                 # Wait outside the FIFO for a slow feed's own deadline. Keep
@@ -486,6 +501,11 @@ class Client:
                 self._record(name, None, "", page=page)
                 return result
             self._record(name, kind, retry_after, reason=reason)
+            # A failed page can resume at the same offset once. Every retry
+            # must acquire a fresh reservation, including the shared gate.
+            if (self.fast_history and self.history_dispatch is not None
+                    and kind in {"rate", "transient"} and attempt == 0):
+                continue
             # Raise outside except blocks to avoid retaining a request exception as context.
             # A single broken connection should not idle all minute workers
             # until the next launchd cycle. Re-enter _reserve on every retry.

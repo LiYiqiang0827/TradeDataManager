@@ -22,7 +22,7 @@ from .plan import SNAP, MONTHS, EVENTS, calendar, catalog, dated_jobs, default_n
 from .store import CST, Store, encode, fetch_partition, now, read
 from .supplement import SPECS, Request, build_request, collect, publish
 from .transport import (AUCTION_APIS, Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM,
-                        HISTORY_CAP, HISTORY_RPM)
+                        HISTORY_CAP, HISTORY_RPM, HISTORY_GATE_WAIT)
 
 DAY = timedelta(days=1)
 PERIODS = MONTHS | {"cn_schedule", "cn_gdp"}
@@ -445,6 +445,15 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
             return "budget"
         for scope, kind, until in budget["gates"]:
             if not scope:
+                # Keep the ordered queue across a short shared rejection. The
+                # transport enforces the actual gate again before every call.
+                if (parallel and getattr(client, "history_dispatch", None) is not None
+                        and kind in {"rate", "transient"}
+                        and 0 < until - clock.timestamp() <= HISTORY_GATE_WAIT):
+                    while (left := until - time.time()) > 0:
+                        time.sleep(min(1, left))
+                        guard.check()
+                    continue
                 # The ledger applies a 1–2 second shared pause after isolated
                 # transport errors. Do not retire parallel lanes for that pause.
                 # _reserve rechecks the gate before every actual request.
