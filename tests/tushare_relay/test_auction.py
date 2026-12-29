@@ -96,6 +96,28 @@ def test_resume_and_market_coverage(store, tmp_path):
         assert row["SZ"] == "1" and row["SH"] == "0"
 
 
+def test_market_report_skips_unrelated_heads_and_uses_current_revision(store, tmp_path):
+    source(store)
+    markets(store.db, tmp_path)
+    source(store, n=2)
+    store.save(Job("stk_auction", DAY, {}, CODE), ["ts_code"], [[CODE]], 1)
+    with store.db as db:
+        db.executemany(
+            "INSERT INTO events (api,day,variant,state) VALUES ('other', ?, ?, 'ok')",
+            [(DAY, str(i)) for i in range(5000)],
+        )
+        db.execute("INSERT INTO heads SELECT api,day,variant,id FROM events WHERE api='other'")
+    # A scan of all heads would exhaust this SQLite instruction budget.
+    db.set_progress_handler(lambda: 1, 5000)
+    try:
+        markets(db, tmp_path)
+    finally:
+        db.set_progress_handler(None, 0)
+    with (tmp_path / "auction_markets.csv").open(encoding="utf-8-sig") as f:
+        row, = csv.DictReader(f)
+        assert row["day"] == DAY and row["SZ"] == row["total"] == "2"
+
+
 def test_ticks_share_slots_and_skip_published(store):
     dates = ["20261223", "20261224", DAY]
     for d in dates:

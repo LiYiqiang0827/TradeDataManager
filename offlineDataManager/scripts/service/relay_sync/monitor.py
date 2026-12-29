@@ -245,9 +245,12 @@ def markets(db, control):
                 if len(row) == 7:
                     cache[tuple(row[:3])] = row
     entries = []
+    # Filter the indexed partition keys before looking up digests. Filtering
+    # the published view by event fields scans unrelated heads and pins WAL.
     for api, day, digest in db.execute(
-        """SELECT api,day,digest FROM published
-        WHERE api IN ('stk_auction','stk_auction_o','stk_auction_c','etf_auction') AND variant='' ORDER BY api,day"""
+        """SELECT h.api,h.day,e.digest FROM heads h JOIN events e ON e.id=h.event_id
+        WHERE h.api IN ('stk_auction','stk_auction_o','stk_auction_c','etf_auction')
+        AND h.variant='' ORDER BY h.api,h.day"""
     ):
         key = (api, day, digest)
         if key not in cache:
