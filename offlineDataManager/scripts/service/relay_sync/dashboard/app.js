@@ -45,6 +45,12 @@ function renderSummary(){
  const check=s.preflight;
  $("presence").hidden=!check?.at;
  if(check?.at)$("presence").textContent="下载前核查　"+time(check.at)+"　·　原库 "+fmt(check.tables)+" 张表　·　已发布中转分区　内盘 "+fmt(check.internal)+"　/　My Passport "+fmt(check.external);
+ if(s.stage?.enabled){
+   $("presence").hidden=false;
+   if(!check?.at)$("presence").textContent="";
+   $("presence").textContent+=(check?.at?"　·　":"")+(s.stage.error?"暂存库异常":
+     "内盘待归档 "+fmt(s.stage.pending)+" 个对象（"+(s.stage.bytes/1048576).toFixed(1)+" MiB）　·　已归档 "+fmt(s.stage.transferred)+" 个对象"+(s.stage.due?"　·　待批量转移":""));
+ }
  const recent=s.series.at(-1);
  $("speeds").innerHTML=labels.map((label,i)=>'<button class="'+(metric===i?"sel":"")+'" data-metric="'+i+'" aria-pressed="'+(metric===i)+'">'+label+' / 分<b>'+fmt(recent[i])+'</b></button>').join("");
  $("resources").innerHTML=[["本机历史请求",fmt(s.used)+" / "+fmt(s.cap)],[multi?"共享上限":"当前档位",s.pace?s.pace+" 次/分":"—"],["近 15 分钟分页利用率",pagePct(s.paging15m)],["外盘可用",s.disk==null?"离线":fmt(s.disk)+" GiB"],["内盘可用",fmt(s.local)+" GiB"],["日更待核",fmt(s.daily)],["历史待复核",all.filter(needsReview).length+" 项"]].map(([k,v])=>'<span>'+k+'<b class="'+(v==="离线"?"amber":"")+'">'+v+'</b></span>').join("");

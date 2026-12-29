@@ -46,7 +46,7 @@ class ReservationQueue:
 
 class LaneStore(Store):
     def record(self, *args, **kwargs):
-        # A thread owns its own SQLite connection. Serialize the cold payload
+        # A thread owns its own SQLite connection. Serialize the historical payload
         # and hot catalog publication together, never the remote requests.
         with _WRITE:
             return super().record(*args, **kwargs)

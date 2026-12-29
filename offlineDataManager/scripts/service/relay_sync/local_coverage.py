@@ -3,10 +3,11 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import timedelta
 from functools import lru_cache
+from pathlib import Path
 import json
 
 from coreClient.history_reader import connect_readonly
-from . import archive
+from . import archive, staging
 from .auction import save_json
 from .monitor import read_db
 from .ordered_history import Targets
@@ -16,6 +17,10 @@ from .transport import RelayError
 def stamp(offline, filenames):
     cold = archive.location(offline / "tushare_relay")
     folders = (offline, cold.parent) if cold else (offline,)
+    return _signature(folders, filenames)
+
+
+def _signature(folders, filenames):
     signature = []
     for folder in folders:
         for name in filenames:
@@ -92,11 +97,33 @@ def relay_presence(root, sources):
                 counts[digest] = counts.get(digest, 0) + 1
                 summary[api]["rows"] += n
         consume(db, "internal")
+    if staging.enabled(root):
+        with staging._db(root) as db:
+            consume(db, "internal")
     with read_db(cold) as db:
         consume(db, "external")
     if any(pending.values()):
         raise RelayError("missing_object")
     return dict(summary)
+
+
+def reusable_audit(root, control, clock):
+    """Reuse a completed two-tier audit for the same cutoff and unchanged original databases."""
+    try:
+        presence = json.loads((control / "history_presence.json").read_text())
+        report = json.loads((control / "legacy_coverage.json").read_text())
+        end = (clock.date() - timedelta(days=int((clock.hour, clock.minute) < (21, 37)))).strftime("%Y%m%d")
+        if (not presence.get("apis") or not report.get("apis") or report.get("start") != "20150101"
+                or report.get("end") != end or not presence.get("original_at")
+                or presence["original_at"] != report.get("generated_at")):
+            return False
+        # Check the local signature only. Archive files are immutable. Readers
+        # still validate the actual volume before accessing any archived row.
+        local = [row for row in report["files"] if Path(row[0]).parent == root.parent]
+        files = ["db_cn_basic.db", "db_cn_news.db", "db_cn_kpl.db", "db_cn_index.db"]
+        return bool(local) and local == [list(row) for row in _signature((root.parent,), files)]
+    except (OSError, KeyError, ValueError, TypeError, IndexError):
+        return False
 
 
 def preflight(root, control, clock):

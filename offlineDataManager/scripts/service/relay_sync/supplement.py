@@ -15,7 +15,7 @@ import re
 import shutil
 import time
 
-from . import archive, page_limits
+from . import archive, page_limits, staging
 from .auction import BASE, START, Guard, credentials, save_json, sessions
 from .plan import catalog, default_names, ymd
 from .remaining_specs import SPECS, VARIANTS
@@ -824,7 +824,7 @@ def run(store, client, control, summary, seconds):
             job = req.job
             if req.kind == "realtime_no_history" and not live_slot(job.name, datetime.now(CST), opened, store.db):
                 continue
-            if archive.historical(job.day):
+            if archive.historical(job.day) and not staging.enabled(store.root):
                 try:
                     cold = archive.location(store.root)
                     if not cold or not cold.is_file():

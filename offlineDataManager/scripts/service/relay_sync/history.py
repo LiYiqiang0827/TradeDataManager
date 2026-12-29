@@ -17,6 +17,7 @@ from . import (archive, financial_history, history_batch, history_lanes, history
                local_coverage, ordered_history, replay, supplement)
 from .auction import BASE, MIN_DISK, START, Guard, credentials, outside_daily, save_json
 from .history_lock import OVERSEAS_SHARED, history_slot
+from . import staging
 from .monitor import is_running, quota, read_db
 from .page_limits import SOURCE_START
 from .plan import SNAP, MONTHS, EVENTS, calendar, catalog, dated_jobs, default_names, plan, ymd
@@ -34,7 +35,7 @@ PREFERRED = ("hk_daily", "us_daily", "hk_tradecal", "us_tradecal",
              "hk_adjfactor", "us_adjfactor", "hk_daily_adj", "us_daily_adj")
 FIRST = ("ts_index", "dc_daily", "cn_gdp", "cn_cpi", "us_tycr", "moneyflow_ths",
          "fund_daily", "index_global", "income_vip", "anns_d")
-STOP = {"rate", "state", "budget", "deferred", "archive_offline", "low_disk"}
+STOP = {"rate", "state", "budget", "deferred", "archive_offline", "low_disk", "stage_unavailable"}
 
 
 def historical_apis():
@@ -314,6 +315,9 @@ class HistoryGuard(Guard):
         super().check()
         if (self.control / "history.pause").exists() or (self.control / "supplement.pause").exists():
             raise RelayError("deferred")
+        if staging.enabled(self.root):
+            staging.check(self.root)
+            return
         try:
             cold = archive.location(self.root)
             if cold is None or not cold.is_file():
@@ -664,7 +668,7 @@ def startup_checkpoint(path, report):
     Carried counts are display-only. No jobs, blocked APIs, active cursors
     or attempt counters are copied into the next scheduler run.
     """
-    if report.get("state") in {"planning", "deferred", "low_disk"} and not (
+    if report.get("state") in {"planning", "deferred", "low_disk", "stage_unavailable", "archive_offline"} and not (
             "coverage" in report or "extended" in report):
         try:
             previous = json.loads(path.read_text())
@@ -723,7 +727,9 @@ def main():
             HistoryGuard(None, root, control, time.monotonic() + 60, report).check()
             startup_checkpoint(control / "history.json", report)
             audit_start = time.monotonic()
-            local_coverage.preflight(root, control, datetime.now(CST))
+            clock = datetime.now(CST)
+            if not (staging.enabled(root) and local_coverage.reusable_audit(root, control, clock)):
+                local_coverage.preflight(root, control, clock)
             if report.get("parallel"):
                 return history_lanes.run_parallel(root, control, run, history_pool.WORKERS,
                                                   preflight_seconds=time.monotonic() - audit_start)

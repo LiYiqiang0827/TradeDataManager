@@ -2,6 +2,7 @@ from contextlib import closing
 import fcntl
 import json
 import sqlite3
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -122,3 +123,151 @@ def test_concurrent_historical_and_hot_writers(setup):
         assert list(pool.map(publish, range(20))) == list(range(20))
     assert archive.run(s.root)["historical"] == 10
     assert archive.run(s.root)["hot_or_shared"] == 10
+
+
+def test_stage_local_versions_shared_and_flush(setup, monkeypatch):
+    from offlineDataManager.scripts.service.relay_sync import staging, local_coverage
+    s, control, conf, marker, activate = setup
+    archive.run(s.root, "copy", conf)
+    activate()
+    assert staging.enable(s.root)["pending"] == 0
+    a = Job("data", "20251231", {})
+    b = Job("data", "20260105", {})
+    marker.write_text("wrong")
+    with monkeypatch.context() as m:
+        m.setattr(archive, "location", lambda *a: pytest.fail("direct external access"))
+        s.save(a, ["value"], [[1]], 1)
+        stamp = s.db.execute("SELECT checked_at FROM events").fetchone()[0]
+        s.save(a, ["value"], [[2]], 1)
+        s.save(b, ["value"], [[2]], 1)
+        assert staging.status(s.root)["pending"] == 2
+        assert read(*a.id, root=s.root, as_of=stamp).value.tolist() == [1]
+        assert read(*a.id, root=s.root).value.tolist() == [2]
+        assert staging.flush(s.root)["pending"] == 2
+    with pytest.raises(FileNotFoundError):
+        staging.flush(s.root, force=True)
+    assert staging.status(s.root)["pending"] == 2
+    marker.write_text("correct")
+    path = archive.location(s.root)
+    with archive._reader(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM objects").fetchone() == (0,)
+    assert local_coverage.relay_presence(s.root, {"data"})["data"]["internal"] == 2
+    monkeypatch.setattr(staging, "BATCH", 1)
+    info = staging.flush(s.root)
+    assert (info["pending"], info["bytes"], info["transferred"]) == (0, 0, 2)
+    assert staging.flush(s.root, force=True)["transferred"] == 2
+    assert read(*a.id, root=s.root, as_of=stamp).value.tolist() == [1]
+    assert read(*a.id, root=s.root).value.tolist() == [2]
+    marker.write_text("wrong")
+    assert read(*b.id, root=s.root).value.tolist() == [2]
+    with pytest.raises(FileNotFoundError):
+        read(*a.id, root=s.root, as_of=stamp)
+
+
+def test_stage_rejects_corrupt_destination_and_retries(setup):
+    from offlineDataManager.scripts.service.relay_sync import staging
+    s, control, conf, marker, activate = setup
+    archive.run(s.root, "copy", conf)
+    activate()
+    staging.enable(s.root)
+    first = Job("data", "20241231", {})
+    s.save(first, ["value"], [[3]], 1)
+    digest = s.published(first)[1]
+    with archive._writer(archive.location(s.root)) as db, db:
+        db.execute("INSERT INTO objects VALUES(?,?,?)", ("data", digest, zlib.compress(b"bad")))
+    with pytest.raises(ValueError, match="Corrupt"):
+        staging.flush(s.root, force=True)
+    assert staging.status(s.root)["pending"] == 1
+    assert read(*first.id, root=s.root).value.tolist() == [3]
+    with archive._writer(archive.location(s.root)) as db, db:
+        db.execute("DELETE FROM objects")
+    assert staging.flush(s.root, force=True)["transferred"] == 1
+    assert read(*first.id, root=s.root).value.tolist() == [3]
+
+
+def test_stage_cross_year_batch_and_low_disk(setup, monkeypatch):
+    from unittest.mock import Mock
+    from offlineDataManager.scripts.service.relay_sync import staging, history_write as hw, history as h
+    from offlineDataManager.scripts.service.relay_sync.store import read_range
+    s, control, conf, marker, activate = setup
+    archive.run(s.root, "copy", conf)
+    activate()
+    staging.enable(s.root)
+    marker.write_text("wrong")
+    monkeypatch.setattr(h, "outside_daily", lambda _: True)
+    monkeypatch.setattr(h.Guard, "check", lambda self: None)
+    guard = h.HistoryGuard(None, s.root, control, h.time.monotonic()+60, {})
+    days = ["20251231", "20260105"]
+    objects = [hw.pack(day, "", ["trade_date"], [[day]]) for day in days]
+    job = Job("data", days[-1], {})
+    with closing(Store(s.root, require_archive=True)) as worker:
+        hw.commit(worker, guard, job, objects, 2)
+        hw.commit(worker, guard, job, objects, 2)
+        assert worker.db.execute("SELECT count(*) FROM heads").fetchone() == (2,)
+        assert worker.db.execute("SELECT count(*) FROM objects").fetchone() == (1,)
+    assert staging.status(s.root)["pending"] == 1
+    assert read_range("data", *days, root=s.root).trade_date.tolist() == days
+    with monkeypatch.context() as m:
+        m.setattr(staging.shutil, "disk_usage", lambda _: Mock(free=staging.RESERVE-1))
+        with pytest.raises(h.RelayError, match="low_disk"):
+            s.save(Job("data", "20250101", {}), ["x"], [[1]], 1)
+    marker.write_text("correct")
+    assert staging.flush(s.root, force=True)["pending"] == 0
+    assert read_range("data", *days, root=s.root).trade_date.tolist() == days
+    (s.root / staging.DB).rename(s.root / "missing")
+    with pytest.raises(h.RelayError, match="stage_unavailable"):
+        s.save(Job("data", "20250101", {}), ["x"], [[1]], 1)
+    assert not (s.root / staging.DB).exists()
+
+
+def test_stage_snapshot_keeps_concurrent_arrivals_and_verifies_again_after_interruption(setup, monkeypatch):
+    from offlineDataManager.scripts.service.relay_sync import staging
+    s, control, conf, marker, activate = setup
+    archive.run(s.root, "copy", conf)
+    activate()
+    staging.enable(s.root)
+    first, later = Job("data", "20170101", {}), Job("data", "20180101", {})
+    s.save(first, ["n"], [[1]], 1)
+    original = archive._get
+
+    def interrupt(db, key):
+        original(db, key)
+        raise OSError("readback interrupted")
+
+    with monkeypatch.context() as m:
+        m.setattr(archive, "_get", interrupt)
+        with pytest.raises(OSError):
+            staging.flush(s.root, force=True)
+    assert staging.status(s.root)["pending"] == 1
+
+    def arriving(db, key):
+        result = original(db, key)
+        s.save(later, ["n"], [[2]], 1)
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(archive, "_get", arriving)
+        result = staging.flush(s.root, force=True)
+    assert result["transferred"] == result["pending"] == 1
+    assert read(*first.id, root=s.root).n.tolist() == [1]
+    marker.write_text("wrong")
+    assert read(*later.id, root=s.root).n.tolist() == [2]
+
+
+def test_stage_audit_only_reused_for_unchanged_originals(tmp_path):
+    from datetime import datetime
+    from offlineDataManager.scripts.service.relay_sync import local_coverage as lc
+    root = tmp_path / "tushare_relay"
+    clock = datetime(2026, 12, 29, 22)
+    path = tmp_path / "db_cn_news.db"
+    path.write_bytes(b"x")
+    report = dict(apis={"news": {}}, start="20150101", end="20261229", generated_at="audit",
+                  files=lc.stamp(tmp_path, [path.name]))
+    (tmp_path / "legacy_coverage.json").write_text(json.dumps(report))
+    assert not lc.reusable_audit(root, tmp_path, clock)
+    (tmp_path / "history_presence.json").write_text(json.dumps(
+        dict(original_at="audit", apis={"news": {"internal": 1}})))
+    assert lc.reusable_audit(root, tmp_path, clock)
+    assert not lc.reusable_audit(root, tmp_path, clock.replace(day=30))
+    path.write_bytes(b"xx")
+    assert not lc.reusable_audit(root, tmp_path, clock)

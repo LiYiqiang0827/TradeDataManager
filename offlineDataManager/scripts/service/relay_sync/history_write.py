@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import zlib
 
-from . import archive
+from . import archive, staging
 from .store import encode, now
 from .transport import RelayError
 
@@ -21,6 +21,9 @@ def _archive(store, name, objects):
                   if digest and archive.historical(day))
     if not cold:
         return False
+    if staging.enabled(store.root):
+        staging.put(store.root, cold)
+        return True
     path = archive.location(store.root)
     if path is None and not store.require_archive:
         return False
@@ -51,7 +54,7 @@ def _windows(db, job, windows, stamp, pages):
 
 
 def commit(store, guard, job, objects, pages, *, windows=(), review_empty=False):
-    """Validate cold objects before committing the catalog. Pause only between chunks."""
+    """Persist verified payloads before committing the catalog. Pause only between chunks."""
     from .history_lanes import _WRITE
 
     db, name = store.db, job.name

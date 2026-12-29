@@ -94,6 +94,11 @@ def payload(db, api, digest):
     if item:
         return item[0]
     root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+    from . import staging
+    if staging.enabled(root):
+        data = staging.get(root, api, digest)
+        if data is not None:
+            return data
     cold = location(root)
     if cold is None:
         raise LookupError(f"Missing local relay object for {api} {digest}")
@@ -102,9 +107,13 @@ def payload(db, api, digest):
 
 
 def publish(root, job, digest, packed):
-    """Commit cold first. A crash may leave an unreferenced object, never a broken head."""
+    """Persist the staged or archived payload before publishing any reference."""
     if not historical(job.day):
         return False
+    from . import staging
+    if staging.enabled(root):
+        staging.put(root, [(job.name, digest, packed)])
+        return True
     path = location(root)
     if path is None:
         return False
@@ -140,6 +149,9 @@ def run(root, mode="verify", config=None, control=CONTROL):
     path = location(root, config)
     if path is None:
         raise RuntimeError("Relay archive is inactive")
+    from . import staging
+    if staging.enabled(root) and staging.status(root)["pending"]:
+        raise RuntimeError("Drain pending local history with staging flush before full archive maintenance")
     source = root / "catalog.sqlite3"
     if not source.is_file():
         raise FileNotFoundError(source)

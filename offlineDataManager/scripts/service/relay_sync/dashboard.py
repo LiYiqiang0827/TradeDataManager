@@ -10,10 +10,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 from threading import Lock
 import time
 
-from . import history as h, replay, supplement
+from . import history as h, replay, supplement, staging
 from .auction import BASE, START
 from .history_bounds import read_bounds, strategy
 from .monitor import read_db, quota, is_running
@@ -440,9 +441,15 @@ def snapshot(offline=OFFLINE, control=CONTROL, *, events=None):
         free = int(shutil.disk_usage(cold).free/2**30) if cold and cold.is_file() else None
     except (ValueError, OSError):
         free = None
+    try:
+        stage = staging.status(root)
+    except (OSError, sqlite3.Error, h.RelayError):
+        stage = {"enabled": True, "error": True}
     if paused:
         state = "已暂停"
-    elif free is None:
+    elif stage.get("error"):
+        state = "暂存库异常"
+    elif free is None and not stage["enabled"]:
         state = "外盘离线"
     elif gates:
         state = "等待重试"
@@ -475,7 +482,7 @@ def snapshot(offline=OFFLINE, control=CONTROL, *, events=None):
             label = "排队中"
         r["status"] = label
     groups = [dict(name=title, items=[rows[k] for k in names.split()]) for title,names in GROUPS]
-    return dict(time=now.isoformat(), cutoff=h.ymd(cutoff), groups=groups, active=active, state=state,
+    return dict(time=now.isoformat(), cutoff=h.ymd(cutoff), stage=stage, groups=groups, active=active, state=state,
                 series=series, paging15m=paging, running=locked, workers=status.get("workers",0) if locked else 0,
                 parallel=parallel, lanes=lanes if live else [],
                 preflight=dict(at=check.get("at"), tables=check.get("original_tables"),
