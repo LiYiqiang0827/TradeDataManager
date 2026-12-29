@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import date, datetime, timedelta
 import fcntl
+import json
 import os
 from pathlib import Path
 import shutil
@@ -607,6 +608,27 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
     return "deferred"
 
 
+def startup_checkpoint(path, report):
+    """Keep the last coverage audit visible while daily owns the writer.
+
+    Carried counts are display-only. No jobs, blocked APIs, active cursors
+    or attempt counters are copied into the next scheduler run.
+    """
+    if report.get("state") in {"planning", "deferred"} and not (
+            "coverage" in report or "extended" in report):
+        try:
+            previous = json.loads(path.read_text())
+        except (OSError, ValueError):
+            previous = {}
+        if isinstance(previous, dict):
+            stamp = previous.get("coverage_as_of") or previous.get("coverage_at") or previous.get("at")
+            carried = {k: previous[k] for k in ("coverage", "extended")
+                       if isinstance(previous.get(k), dict) and previous[k]}
+            if carried and isinstance(stamp, str) and stamp:
+                report = dict(report, coverage_as_of=stamp, **carried)
+    save_json(path, report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", action="store_true")
@@ -648,7 +670,7 @@ def main():
             if fast and args.limit is None and (control / "history.parallel").is_file():
                 report["parallel"] = history_lanes.LANES
             HistoryGuard(None, root, control, time.monotonic() + 60, report).check()
-            save_json(control / "history.json", report)
+            startup_checkpoint(control / "history.json", report)
             local_coverage.preflight(root, control, datetime.now(CST))
             if report.get("parallel"):
                 return history_lanes.run_parallel(root, control, run, history_pool.WORKERS)
@@ -665,7 +687,7 @@ def main():
         except Exception as exc:
             report["state"] = type(exc).__name__
         report.update(at=now(), active=None, inflight=0)
-        save_json(control / "history.json", report)
+        startup_checkpoint(control / "history.json", report)
         print(report["at"], report["state"], dict(report["outcomes"]), flush=True)
         return 0 if report["state"] in {"deferred", "limited", "review"} else 2
 

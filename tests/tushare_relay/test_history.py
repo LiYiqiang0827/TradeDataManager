@@ -1,5 +1,6 @@
 from contextlib import closing
 from datetime import date, datetime, timedelta
+import json
 import sqlite3
 from unittest.mock import Mock
 
@@ -289,3 +290,28 @@ def test_ordered_calendar_packs_year_and_respects_checkpoint(store, monkeypatch,
     with pytest.raises(h.RelayError, match="calendar_gap"):
         h.execute(store, guard, req, h.catalog()[name])
     assert store.db.execute("SELECT count(*) FROM events").fetchone() == (1,)
+
+
+def test_deferred_startup_keeps_audit_timestamp_without_replaying_jobs(tmp_path):
+    path = tmp_path / "history.json"
+    stamp = CLOCK.isoformat()
+    audits = {"coverage": {"daily": {"published": 7}}, "extended": {"hk_daily": {"errors": 1}}}
+    h.save_json(path, dict(audits, coverage_at=stamp, at="later", lanes=[{"api": "hk_daily"}],
+                           blocked={"hk_daily": "rate"}, active=["daily"], outcomes={"ok": 7}))
+    for state in ("deferred", "deferred", "planning"):
+        current = {"state": state, "at": "next", "active": None, "outcomes": {}}
+        h.startup_checkpoint(path, current)
+        assert json.loads(path.read_text()) == dict(current, coverage_as_of=stamp, **audits)
+        assert "coverage" not in current and "extended" not in current
+    fresh = dict(state="deferred", coverage={}, extended={"other": {"published": 1}})
+    h.startup_checkpoint(path, fresh)
+    assert json.loads(path.read_text()) == fresh
+
+
+@pytest.mark.parametrize("prior", ["{", "null", '{"coverage": "broken", "at": "old"}'])
+def test_deferred_startup_discards_invalid_previous_audits(tmp_path, prior):
+    path = tmp_path / "history.json"
+    path.write_text(prior)
+    current = {"state": "deferred"}
+    h.startup_checkpoint(path, current)
+    assert json.loads(path.read_text()) == current
