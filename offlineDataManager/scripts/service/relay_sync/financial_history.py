@@ -9,7 +9,7 @@ from pathlib import Path
 from . import history_write, supplement
 from .auction import START
 from .plan import ymd
-from .scope_sources import ADJUSTED_OVERSEAS, ADJUSTMENT_EVENTS, OVERSEAS
+from .scope_sources import ADJUSTED_OVERSEAS, ADJUSTMENT_EVENTS, FINANCIAL, OVERSEAS
 from .store import CST, Job, now, read
 from .transport import RelayError
 
@@ -156,7 +156,7 @@ def _us_quote_order(db, spans, cutoff):
 
 
 class Plan:
-    def __init__(self, db, name, cutoff):
+    def __init__(self, db, name, cutoff, *, recent_limit=None):
         self.name = name
         self.todo = deque()
         self.retry = deque()
@@ -193,10 +193,24 @@ class Plan:
         spans = pending(db, name, cutoff)
         if name.startswith("us_") and name in ADJUSTED_OVERSEAS:
             spans = _us_quote_order(db, spans, cutoff)
+        # A new cutoff can add 5,000+ one-day gaps to each already backfilled
+        # statement feed. Rotate only this recent work, oldest gap first. Older
+        # history, explicit retries within a turn and daily jobs stay intact.
+        self.remaining_recent = 0
+        recent = 0
+        first = ymd(cutoff - 6 * DAY)
+        if name == "fina_mainbz" and spans and all(lo >= first for _, lo, _ in spans):
+            self.width = WIDTH[name]
+        rotate = recent_limit is not None and name in FINANCIAL | {"stk_rewards", "margin_coll"}
         for span in spans:
             if span[:2] in failures:
                 self.cooling += 1
                 continue
+            if rotate and span[1] >= first:
+                if recent >= recent_limit:
+                    self.remaining_recent += 1
+                    continue
+                recent += 1
             # Roughly 244 trading sessions per calendar year. This affects
             # packing only. All responses still use the full offset loop.
             weight = (((parse(span[2]) - parse(span[1])).days + 1) * 244 / 365

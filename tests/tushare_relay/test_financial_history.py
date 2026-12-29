@@ -571,6 +571,48 @@ def test_catalog_limits_only_recycled_log_space(tmp_path):
         assert store.db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
 
 
+def test_recent_turn_preserves_single_checks_and_revisits_after_other_sources(tmp_path, monkeypatch):
+    ordered = h.ordered_history
+    monkeypatch.setattr(ordered, "GROUPS", (("test", "fina_mainbz us_income"),))
+    monkeypatch.setattr(ordered.Targets, "RECENT_TURN", 3)
+    stocks = [(f"{i:06}.SZ", "20260108", "99991231") for i in range(5)]
+    monkeypatch.setattr(h.supplement, "scopes", lambda name, *_:
+                        stocks if name == "fina_mainbz" else [("AAA", "20150101", "99991231")])
+    targets = ordered.Targets()
+    clock = h.datetime(2026, 1, 8, 22, tzinfo=h.CST)
+    with closing(Store(tmp_path)) as store:
+        queue = ordered.Queue(parallel=True, targets=targets)
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = [], [], False
+        report = {}
+        for size in (3, 1, 1, 1):
+            req, = queue.next(store, clock, set(), report)
+            assert len(req.spans) == size
+            fh.execute(store, guard, req, CAT["fina_mainbz"], queue.financial, report)
+            if size == 3:
+                assert len(fh.pending(store.db, "fina_mainbz", END)) == 5
+        assert queue.next(store, clock, set(), report)[0].job.name == "us_income"
+        assert report["recent_pending"] == {"fina_mainbz": 2}
+        assert len(fh.pending(store.db, "fina_mainbz", END)) == 2
+        other = ordered.Queue(parallel=True, targets=targets)
+        req, = other.next(store, clock, set(), {})
+        assert [c for c, _, _ in req.spans] == [r[0] for r in stocks[3:]]
+        assert next(targets, None) is None
+
+
+def test_recent_issuer_turn_never_hides_old_gaps_or_overseas(tmp_path, monkeypatch):
+    recent = [(f"S{i:03d}", "20260108", "99991231") for i in range(60)]
+    stocks = recent + [("OLD", "20150101", "20251231")]
+    monkeypatch.setattr(h.supplement, "scopes", lambda *args: stocks)
+    with closing(Store(tmp_path)) as store:
+        partial = fh.Plan(store.db, "income", END, recent_limit=5)
+        assert partial.remaining_recent == 55
+        assert "OLD" in [r[0] for r in partial.next().spans]
+        assert not fh.Plan(store.db, "us_income", END, recent_limit=5).remaining_recent
+        assert not fh.Plan(store.db, "income", END).remaining_recent
+        assert len(plan(store, monkeypatch, "fina_mainbz", recent).next().spans) == 30
+
+
 def test_mainbz_adapts_to_source_density_without_limiting_pages(tmp_path, monkeypatch):
     name = "fina_mainbz"
     stocks = [(f"{i:06}.SZ", "20260101", "99991231") for i in range(15)]

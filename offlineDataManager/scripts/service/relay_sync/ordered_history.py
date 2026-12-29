@@ -1,4 +1,5 @@
 """One active historical API per lane. The catalog is the durable cursor."""
+from collections import deque
 from datetime import timedelta
 from threading import Lock
 
@@ -72,9 +73,13 @@ def supplemental(name):
 
 
 class Targets:
-    """Claim each source once per pass. Never hold the lock during planning or I/O."""
+    """Give each feed a turn before returning to large incremental issuer queues."""
+    RECENT_TURN = 128
+
     def __init__(self):
         self._lock = Lock()
+        self._later = deque()
+        self._rotated = set()
         self._items = ((category, name) for category, names in GROUPS
                        for name in names.split() if name not in LOCAL_BARS)
 
@@ -83,7 +88,24 @@ class Targets:
 
     def __next__(self):
         with self._lock:
-            return next(self._items)
+            item = next(self._items, None)
+            if item is not None:
+                return item
+            if self._later:
+                return self._later.popleft()
+            raise StopIteration
+
+    def recent_limit(self, name):
+        with self._lock:
+            return None if name in self._rotated else self.RECENT_TURN
+
+    def later(self, item):
+        # The first owner has finished all its in-flight requests and single
+        # retries. The next owner must rebuild from its own SQLite connection.
+        with self._lock:
+            if item[1] not in self._rotated:
+                self._rotated.add(item[1])
+                self._later.append(item)
 
 
 class Queue:
@@ -121,12 +143,16 @@ class Queue:
             if self.parallel and name in financial_history.WIDTH:
                 if self.financial is None:
                     cutoff = clock.date() - timedelta(days=int((clock.hour, clock.minute) < (21, 30)))
-                    self.financial = financial_history.Plan(db, name, cutoff)
+                    limit = self.targets.recent_limit(name) if isinstance(self.targets, Targets) else None
+                    self.financial = financial_history.Plan(db, name, cutoff, recent_limit=limit)
                     if self.financial.cooling:
                         waiting[name] = "security_backoff"
                 req = self.financial.next()
                 if req:
                     return [req]
+                if self.financial.remaining_recent and self.financial.errors < 8:
+                    report.setdefault("recent_pending", {})[name] = self.financial.remaining_recent
+                    self.targets.later(self.current)
                 self.current = None
                 continue
             if self.bound and self.bound.get("state") in {"awaiting_publication", "verified"}:
