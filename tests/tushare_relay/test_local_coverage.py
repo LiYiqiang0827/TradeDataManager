@@ -163,3 +163,23 @@ def test_empty_sqlite_wal_does_not_invalidate_audit(tmp_path):
     assert lc.stamp(tmp_path, [name]) == initial
     base.write_bytes(b"database with checkpoint")
     assert lc.stamp(tmp_path, [name]) != initial
+
+
+def test_presence_counts_shared_heads_once_per_partition_and_prefers_hot(tmp_path, monkeypatch):
+    cold = tmp_path / "archive.db"
+    monkeypatch.setattr(lc.archive, "location", lambda _: cold)
+    with closing(sqlite3.connect(cold)) as db, db:
+        db.executescript("CREATE TABLE objects(api,digest); INSERT INTO objects VALUES('st','a'),('st','b'),('other','c');")
+    with closing(Store(tmp_path)) as store:
+        store.db.executescript("""
+            INSERT INTO objects VALUES('st','a',X'00');
+            INSERT INTO events(id,api,day,variant,digest,n) VALUES
+            (1,'st','20251229','','b',2), (2,'st','20251230','','b',2),
+            (3,'st','20260105','','a',1), (4,'unused','20251228','','d',4);
+            INSERT INTO heads SELECT api,day,variant,id FROM events;
+        """)
+        assert lc.relay_presence(tmp_path, {"st"}) == {"st": {"internal": 1, "external": 2, "rows": 5}}
+        with store.db:
+            store.db.execute("UPDATE events SET digest='c' WHERE id=3")
+        with pytest.raises(h.RelayError, match="missing_object"):
+            lc.relay_presence(tmp_path, {"st"})

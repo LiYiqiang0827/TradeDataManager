@@ -122,3 +122,27 @@ def test_discover_overlapping_minute_windows(offline):
     assert f.published_rows.tolist() == [500, 0]
     pending = get_relay_partitions("etf_mins", "20260105", "20260105", root=offline)
     assert pending.latest_state.tolist() == ["pending"] and pending.published_rows.tolist() == [0]
+
+
+def test_summary_matches_latest_attempts_across_sparse_ids_and_scope(offline):
+    from offlineDataManager.scripts.service.relay_sync.catalog_summary import summarize
+
+    with closing(sqlite3.connect(offline / "tushare_relay/catalog.sqlite3")) as db:
+        db.executescript("""
+            INSERT INTO events VALUES
+              (8191,'us_etf_daily','20260105','','ok',8,'2026-01-06T10:00'),
+              (8192,'us_etf_daily','20260105','ABC','ok',2,'2026-01-06T10:00'),
+              (4294967297,'ts_member','20251230','','no_event',0,'2026-01-06T22:00');
+            INSERT INTO heads VALUES(8191),(8192);
+        """)
+        summary = summarize(db)
+        assert summary.published["us_etf_daily"] == [2, 10, "20260105", "20260105"]
+        assert summary.blocked == [list(r) for r in db.execute(
+            "SELECT api,day,variant,state FROM latest WHERE state NOT IN ('ok','no_event') ORDER BY 1,2,3"
+        )]
+        assert summary.checked == "2026-01-06T22:00"
+    rows = get_relay_inventory(root=offline).set_index("api")
+    assert rows.loc["ts_member", "latest_state"] == "no_event"
+    etf = rows.loc["us_etf_daily"]
+    assert (etf.published_partitions, etf.published_rows, etf.error_partitions) == (1, 2, 1)
+    assert etf.latest_state == "ok"

@@ -9,6 +9,7 @@ import pandas as pd
 
 from coreClient._paths import offline_data_dir
 from offlineDataManager.scripts.service.relay_sync import replay
+from offlineDataManager.scripts.service.relay_sync.catalog_summary import summarize
 from offlineDataManager.scripts.service.relay_sync.plan import catalog, default_names
 from offlineDataManager.scripts.service.relay_sync.transport import LOCAL_BARS, MINUTE_APIS
 from offlineDataManager.scripts.service.relay_sync.remaining_specs import SPECS
@@ -33,26 +34,31 @@ def _snapshot(path, minutes):
         return None
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
         db.execute("BEGIN")
-        if minutes:
-            # Queued rows exist before any network call. Do not count them as attempts.
-            counts = db.execute("""
-                SELECT api, count(*) FILTER (WHERE state='ok'),
-                       coalesce(sum(n) FILTER (WHERE state='ok'),0),
-                       min(lo) FILTER (WHERE state='ok'), max(hi) FILTER (WHERE state='ok'),
-                       count(*) FILTER (WHERE state='pending' AND attempts=0)
-                FROM jobs GROUP BY api
-            """)
-            attempts = """SELECT api,id,state,checked AS at FROM jobs
-                          WHERE attempts>0 OR state<>'pending'"""
-        else:
-            # The last attempted response may be quarantined. Published heads still
-            # identify the most recent accepted version for each (api, day, variant).
-            counts = db.execute("""
-                SELECT api,count(*),coalesce(sum(n),0),min(day),max(day),NULL
-                FROM published WHERE NOT (api='us_etf_daily' AND variant='') GROUP BY api
-            """)
-            attempts = """SELECT api,id,CASE WHEN api='us_etf_daily' AND variant='' AND state='ok'
-                          THEN 'quarantine_scope' ELSE state END AS state,checked_at AS at FROM latest"""
+        if not minutes:
+            summary = summarize(db, inventory=True)
+            result = {}
+            for api, states in summary.states.items():
+                at, _, state = summary.newest[api]
+                n = sum(states.values())
+                parts, rows, first, last = summary.published.get(api, (0, 0, None, None))
+                result[api] = dict(
+                    published_partitions=parts, published_rows=rows, first_date=first,
+                    last_date=last, pending_windows=None, attempted_partitions=n,
+                    error_partitions=n - states["ok"] - states["no_event"],
+                    no_event_partitions=states["no_event"], latest_state=state, last_checked_at=at,
+                )
+            return result
+
+        # Queued rows exist before any network call. Do not count them as attempts.
+        counts = db.execute("""
+            SELECT api, count(*) FILTER (WHERE state='ok'),
+                   coalesce(sum(n) FILTER (WHERE state='ok'),0),
+                   min(lo) FILTER (WHERE state='ok'), max(hi) FILTER (WHERE state='ok'),
+                   count(*) FILTER (WHERE state='pending' AND attempts=0)
+            FROM jobs GROUP BY api
+        """)
+        attempts = """SELECT api,id,state,checked AS at FROM jobs
+                      WHERE attempts>0 OR state<>'pending'"""
         result = {
             api: dict(published_partitions=parts, published_rows=rows, first_date=first,
                       last_date=last, pending_windows=pending)

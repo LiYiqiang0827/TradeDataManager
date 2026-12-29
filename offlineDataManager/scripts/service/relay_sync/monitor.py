@@ -1,6 +1,6 @@
 """Local, read-only inspection of the daily plan, checkpoints and shared quota."""
 
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import closing
 import csv
 import fcntl
@@ -11,6 +11,7 @@ import sqlite3
 from coreClient.history_sqlite import connect as history_connect
 from tempfile import NamedTemporaryFile
 
+from .catalog_summary import summarize
 from .plan import default_names
 from .store import encode
 from .transport import AUCTION_APIS, AUCTION_CAP, HISTORY_CAP, LOCAL_BARS, MINUTE_CAP, MINUTE_APIS, SUPPLEMENT_CAP
@@ -129,22 +130,13 @@ def inspect(root, control, meta, jobs, gaps, clock):
     running = is_running(control)
     with read_db(root / "catalog.sqlite3") as db:
         db.execute("BEGIN")
-        pub = {
-            r[0]: r[1:]
-            for r in db.execute(
-                "SELECT api,count(*),sum(n),min(day),max(day) FROM published GROUP BY api"
-            )
-        }
-        latest = {tuple(r[:3]): r[3] for r in db.execute("SELECT api,day,variant,state FROM latest")}
-        checked = db.execute("SELECT max(checked_at) FROM events").fetchone()[0]
+        summary = summarize(db)
+        pending = Counter(j.name for j in jobs if not db.execute(
+            "SELECT 1 FROM events WHERE api=? AND day=? AND variant=? LIMIT 1", j.id
+        ).fetchone())
         markets(db, control)
-    pending = Counter(j.name for j in jobs if j.id not in latest)
-    by_api = defaultdict(Counter)
-    blocked = []
-    for (api, day, variant), state in latest.items():
-        by_api[api][state] += 1
-        if state not in ("ok", "no_event"):
-            blocked.append([api, day, variant, state])
+    pub, by_api = summary.published, summary.states
+    checked, blocked = summary.checked, summary.blocked
     rows = []
     statuses = Counter()
     for api, entry in sorted(meta.items()):

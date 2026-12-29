@@ -73,23 +73,29 @@ def relay_presence(root, sources):
     cold = archive.location(root)
     if cold is None or not cold.is_file():
         raise RelayError("archive_offline")
+    summary = defaultdict(Counter)
+    pending = defaultdict(dict)
+
+    def consume(db, tier):
+        for api, digest in db.execute("SELECT api,digest FROM objects"):
+            counts = pending.get(api)
+            if counts and (heads := counts.pop(digest, 0)):
+                summary[api][tier] += heads
+
     with read_db(root / "catalog.sqlite3") as db:
         db.execute("BEGIN")
-        rows = [(a, d, n) for a, d, n in db.execute("SELECT api,digest,n FROM published")
-                if a in sources]
-        hot = set(db.execute("SELECT api,digest FROM objects"))
+        # Repeated payloads can back multiple heads. Count references once,
+        # then discard matched keys as each disk streams its object index.
+        for api, digest, n in db.execute("SELECT api,digest,n FROM published"):
+            if api in sources:
+                counts = pending[api]
+                counts[digest] = counts.get(digest, 0) + 1
+                summary[api]["rows"] += n
+        consume(db, "internal")
     with read_db(cold) as db:
-        external = set(db.execute("SELECT api,digest FROM objects"))
-    summary = defaultdict(Counter)
-    for api, digest, n in rows:
-        if (api, digest) in hot:
-            tier = "internal"
-        elif (api, digest) in external:
-            tier = "external"
-        else:
-            raise RelayError("missing_object")
-        summary[api][tier] += 1
-        summary[api]["rows"] += n
+        consume(db, "external")
+    if any(pending.values()):
+        raise RelayError("missing_object")
     return dict(summary)
 
 

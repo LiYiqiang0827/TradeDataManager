@@ -297,3 +297,24 @@ def test_fast_dc_members_use_nearby_counts_but_only_target_boards(store):
     client.fast_history = True
     assert fetch_partition(store, client, j, META) == "quarantine_boards"
     assert not store.published(j)
+
+
+def test_daily_plan_and_health_use_latest_attempt_and_keep_accepted_head(store):
+    from offlineDataManager.scripts.service.relay_sync.quality import health
+
+    first = Job("ts_daily", "20261222", {}, "a")
+    second = Job("ts_daily", "20261222", {}, "b")
+    store.save(first, ["x"], [[1]], 1)
+    store.record(first, "transient")
+    store.record(second, "failed")
+    store.record(second, "no_event")
+    store.save(Job("ts_daily", "20261223", {}, "manual-one"), ["x"], [[1], [2]], 1)
+    store.save(Job("ts_daily", "20261224", {}, "extra-two"), ["x"], [[3]], 1)
+    pending = due(store, iter([first, second]), datetime.now(CST), manual=True)
+    assert next(pending) == first and not store.db.in_transaction
+    assert not list(pending)
+    report = health(store.root)
+    assert report["observed"] == {"ts_daily": "20261222"}
+    assert report["last_outcomes"] == {"ok": 2, "transient": 1, "no_event": 1}
+    assert report["blocked"] == [[*first.id, "transient"]]
+    assert (report["partitions"], report["interfaces"], report["rows"]) == (3, 1, 4)

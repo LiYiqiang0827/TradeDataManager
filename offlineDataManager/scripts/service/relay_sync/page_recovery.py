@@ -34,8 +34,12 @@ def next_detail(db, root):
         "SELECT day FROM heads h WHERE api='ccass_hold' AND variant='' AND NOT EXISTS "
         "(SELECT 1 FROM heads d WHERE d.api=? AND d.day=h.day AND d.variant='') ORDER BY day DESC", (API,)
     ):
+        # Filter before grouping. Filtering the global latest view can re-scan
+        # the entire event index for each previously disclosed security.
         done = {v for v, in db.execute(
-            "SELECT variant FROM latest WHERE api=? AND day=? AND state NOT IN ('transient','deferred')", (API, day)
+            "SELECT variant FROM events WHERE id IN ("
+            "SELECT max(id) FROM events WHERE api=? AND day=? GROUP BY variant"
+            ") AND state NOT IN ('transient','deferred')", (API, day)
         )}
         done.update(v for v, in db.execute("SELECT variant FROM heads WHERE api=? AND day=?", (API, day)))
         frame = read("ccass_hold", day, root=root)

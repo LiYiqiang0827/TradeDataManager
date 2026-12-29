@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import datetime
 import sqlite3
 
+from .catalog_summary import summarize
 from .store import read, CST, pending_members
 
 
@@ -12,19 +13,23 @@ def health(root):
     uri = (root / "catalog.sqlite3").resolve().as_uri() + "?mode=ro"
     out = {"observed": {}, "warnings": [], "blocked": []}
     with closing(sqlite3.connect(uri, uri=True)) as db:
-        for n, d, t, state in db.execute(
-            "SELECT api,day,variant,state FROM latest WHERE state NOT IN ('ok','no_event')"
-        ):
-            out["blocked"].append([n, d, t, state])
-        out["last_outcomes"] = dict(db.execute("SELECT state,count(*) FROM latest GROUP BY state"))
-        out["partitions"], out["interfaces"], out["rows"] = db.execute(
-            "SELECT count(*), count(distinct api), coalesce(sum(n),0) FROM published"
-        ).fetchone()
-        days = dict(
-            db.execute(
-                "SELECT api,max(day) FROM published WHERE variant NOT LIKE 'manual-%' AND variant NOT LIKE 'extra-%' GROUP BY api"
-            )
-        )
+        db.execute("BEGIN")
+        summary = summarize(db)
+        out["blocked"] = summary.blocked
+        states = Counter()
+        for counts in summary.states.values():
+            states.update(counts)
+        out["last_outcomes"] = dict(states)
+        out["partitions"] = sum(row[0] for row in summary.published.values())
+        out["interfaces"] = len(summary.published)
+        out["rows"] = sum(row[1] for row in summary.published.values())
+        # The heads key covers all three columns, avoiding a payload join
+        # and a temporary GROUP BY sort of the published view.
+        days = dict(db.execute(
+            "SELECT api,max(day) FROM heads WHERE variant NOT LIKE 'manual-%' "
+            "AND variant NOT LIKE 'extra-%' GROUP BY api"
+        ))
+        db.rollback()
         out["observed"] = days
 
         def frame(n, tag=""):

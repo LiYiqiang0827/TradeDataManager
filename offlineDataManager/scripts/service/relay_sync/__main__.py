@@ -83,12 +83,20 @@ def anchor(db, calendar_path, cutoff, write):
 
 def due(store, jobs, clock, force=False, manual=False):
     """Each date is its own checkpoint. A later success never masks an earlier hole."""
-    latest = {}
-    if store:
-        latest = {
-            tuple(r[:3]): r[3:]
-            for r in store.db.execute("SELECT api,day,variant,state,checked_at FROM latest")
-        }
+    if not store or force:
+        yield from jobs
+        return
+    # Resolve only this plan's keys in one snapshot. Release the snapshot
+    # before yielding, even if the caller consumes the generator slowly.
+    jobs = list(jobs)
+    store.db.execute("SAVEPOINT daily_plan")
+    try:
+        latest = {job.id: store.db.execute(
+            "SELECT state,checked_at FROM events WHERE api=? AND day=? AND variant=? "
+            "ORDER BY id DESC LIMIT 1", job.id
+        ).fetchone() for job in jobs}
+    finally:
+        store.db.execute("RELEASE daily_plan")
     recent = ymd(clock.date() - timedelta(days=4))
     # Morning recheck for revisions; evening picks up today's new observations.
     slot = clock.replace(
@@ -96,7 +104,7 @@ def due(store, jobs, clock, force=False, manual=False):
     ).isoformat()
     for job in jobs:
         prev = latest.get(job.id)
-        if not prev or force:
+        if not prev:
             yield job
             continue
         state, checked = prev

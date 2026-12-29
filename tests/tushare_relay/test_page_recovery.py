@@ -53,3 +53,21 @@ def test_disclosed_holdings_never_advance_whole_day(tmp_path):
         assert p.next_detail(store.db, tmp_path)[0].job.variant == "disclosed-00002.HK"
         with pytest.raises(s.RelayError, match="participant_count"):
             p.validate(req, data[1], 0)
+
+
+def test_detail_planning_limits_latest_attempt_to_day_and_variant(tmp_path):
+    from contextlib import closing
+    from offlineDataManager.scripts.service.relay_sync import page_recovery as p
+
+    with closing(s.Store(tmp_path)) as store:
+        store.save(s.Job("ccass_hold", DAY, {}), ["trade_date", "ts_code", "hold_nums"],
+                   [[DAY, "00001.HK", "23"], [DAY, "00002.HK", "3"]], 1)
+        first = s.Job(API, DAY, {}, "disclosed-00001.HK")
+        store.record(first, "quarantine_count")
+        store.record(first, "transient")
+        store.record(s.Job(API, "20261224", {}, first.variant), "ok")
+        store.record(s.Job("other", DAY, {}, first.variant), "ok")
+        req, total = p.next_detail(store.db, tmp_path)
+        assert req.job.id == first.id and total == 23
+        store.record(first, "no_event")
+        assert p.next_detail(store.db, tmp_path)[0].job.variant == "disclosed-00002.HK"
