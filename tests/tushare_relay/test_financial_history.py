@@ -708,3 +708,27 @@ def test_etf_long_range_requires_known_closures_and_never_overwrites(tmp_path, m
             assert all(len(r.dates) <= 31 for r in iter(queue.next, None))
         assert store.db.execute("SELECT count(*) FROM events WHERE api=? AND day='20250601'",
                                 (api,)).fetchone() == (1,)
+
+
+def test_etf_late_calendar_keeps_unconfirmed_tail_for_resume(tmp_path, monkeypatch):
+    api, code = "us_etf_daily", "SPY"
+    stocks = [(code, "20251101", "20260108")]
+    fields = ["ts_code", "trade_date", "open", "high", "low", "close"]
+    with closing(Store(tmp_path)) as store:
+        days = fh.dates("20251101", "20251228")
+        for day in days:
+            store.save(Job("us_tradecal", day, {}), ["cal_date", "is_open"],
+                       [[day, int(fh.parse(day).weekday() < 5)]], 1)
+        queue = plan(store, monkeypatch, api, stocks)
+        bulk = queue.next()
+        assert bulk.dates == days
+        assert queue.next().spans == ((code, "20251229", "20251231"),)
+        assert queue.next().spans == ((code, "20260101", "20260108"),)
+        assert queue.next() is None
+        assert not fh.has_windows(store.db)
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, [[code, d, 3, 5, 2, 4] for d in days
+                                            if fh.parse(d).weekday() < 5], False
+        assert fh.execute(store, guard, bulk, CAT[api], queue, {}) == "ok"
+        assert fh.pending(store.db, api, END) == [(code, "20251229", "20260108")]
+        assert plan(store, monkeypatch, api, stocks).next().spans == ((code, "20251229", "20251231"),)

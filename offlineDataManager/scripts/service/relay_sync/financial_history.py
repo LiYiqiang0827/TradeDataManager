@@ -172,6 +172,11 @@ class Plan:
                 (name, since)))
         self.db = db
         self.us_sessions = {}
+        self.etf_calendar = (None, None)
+        if name == "us_etf_daily":
+            self.etf_calendar = db.execute("""
+                SELECT min(day),max(day) FROM heads WHERE api='us_tradecal'
+                AND variant='' AND day BETWEEN ? AND ?""", (ymd(START), ymd(cutoff))).fetchone()
         self.known_rows = defaultdict(dict)
         if name not in {"margin_coll", "us_etf_daily"}:
             for code, day, n in db.execute("""
@@ -233,7 +238,17 @@ class Plan:
             (code, lo, hi), = spans
             if lo < "20260101" <= hi:
                 work.appendleft(((code, "20260101", hi),))
-                spans = ((code, lo, "20251231"),)
+                hi = "20251231"
+            # The calendar may end a few days before the latest ETF quotes.
+            # Schedule that tail separately so one unknown weekend does not
+            # force a whole year through the 31-day fallback. Neither side
+            # gains coverage until fetched and validated.
+            first, last = self.etf_calendar
+            if (first and first <= lo <= last < hi and (parse(hi) - parse(last)).days <= 31
+                    and (parse(last) - parse(lo)).days >= 31):
+                work.appendleft(((code, ymd(parse(last) + DAY), hi),))
+                hi = last
+            spans = ((code, lo, hi),)
         return request(self.name, spans)
 
     def _schedule_windows(self, windows):
