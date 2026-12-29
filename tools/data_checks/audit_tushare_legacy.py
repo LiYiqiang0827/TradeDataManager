@@ -159,6 +159,29 @@ def _distribution(db, table, column, group, start, end, timestamp):
     return totals, groups
 
 
+def news_coverage(root, start, end):
+    """Recount all natural-day news feeds from both tiers."""
+    begin, finish = _day(start), _day(end)
+    days = [_key(begin + timedelta(days=i)) for i in range((finish - begin).days + 1)]
+    path = Path(root) / "db_cn_news.db"
+    result = {}
+    with closing(connect_readonly(path)) as db:
+        for api, (suffix, policy, group) in TABLES["news"].items():
+            if not policy.startswith("natural"):
+                raise ValueError("news refresh needs a natural calendar")
+            table = "tbl_" + suffix
+            counts, groups = _distribution(db, table, "datetime", group, begin, finish,
+                                           api != "cctv_news")
+            item = _summary(counts, days, policy, "natural")
+            item.update(database=path.name, table=table, date_column="datetime")
+            if group:
+                labels = sorted(set(groups).union(NEWS_FEEDS if api == "news" else ()))
+                item.update(group_column=group, groups={
+                    label: _summary(groups[label], days, policy, "natural") for label in labels})
+            result[api] = item
+    return result
+
+
 def audit(root, start="20150101", end=None):
     """Return a complete in-memory report. Propagate unavailable disk/schema errors."""
     root = Path(root)
@@ -170,16 +193,18 @@ def audit(root, start="20150101", end=None):
     dates = [_key(begin + timedelta(days=i)) for i in range((finish - begin).days + 1)]
     apis = {}
     for family, specs in TABLES.items():
+        if family == "news":
+            apis.update(news_coverage(root, dates[0], dates[-1]))
+            continue
         path = root / f"db_cn_{family}.db"
         with closing(connect_readonly(path)) as db:
             if family == "basic":
                 calendar, sessions = _calendar(db, dates)
                 apis["trade_cal"] = dict(calendar, database=path.name, table="tbl_cn_tradecal")
             for api, (suffix, policy, group) in specs.items():
-                table = ("tbl_" if family == "news" else "tbl_cn_") + suffix
-                column = "datetime" if family == "news" else "trade_date"
-                counts, groups = _distribution(db, table, column, group, begin, finish,
-                                               family == "news" and api != "cctv_news")
+                table = "tbl_cn_" + suffix
+                column = "trade_date"
+                counts, groups = _distribution(db, table, column, group, begin, finish, False)
                 natural = policy.startswith("natural")
                 expected = dates if natural else sessions
                 kind = "natural" if natural else "SSE|SZSE"
@@ -189,7 +214,7 @@ def audit(root, start="20150101", end=None):
                 item.update(database=path.name, table=table, date_column=column)
                 if group:
                     item.update(group_column=group, groups={})
-                    required = {"news": NEWS_FEEDS, "margin": ("SSE", "SZSE"),
+                    required = {"margin": ("SSE", "SZSE"),
                                 "hsgt_top10": ("1", "3")}.get(api, ())
                     for label in sorted(set(groups).union(required)):
                         days, mode, name = expected, policy, kind

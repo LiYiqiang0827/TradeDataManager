@@ -116,3 +116,44 @@ def test_cli_preserves_last_report_on_failure(offline, tmp_path, monkeypatch):
     assert not (offline / "db_cn_news.db").exists()
     with pytest.raises(ValueError):
         legacy.audit(offline, "20260102", "20251231")
+
+
+def test_refresh_news_only_keeps_paired_audit_and_checks_all_files(offline, tmp_path, monkeypatch):
+    from datetime import datetime
+    from offlineDataManager.scripts.service.relay_sync import local_coverage as lc
+
+    archive = _split_news(offline)
+    root = offline / "tushare_relay"
+    clock = datetime(2026, 1, 2, 22)
+    files = ["db_cn_basic.db", "db_cn_news.db", "db_cn_kpl.db", "db_cn_index.db"]
+    monkeypatch.setattr(lc, "stamp", lambda base, names: lc._signature((base, archive), names))
+    original = legacy.audit(offline, end="20260102")
+    original["files"] = lc.stamp(offline, files)
+    audit = tmp_path / "legacy_coverage.json"
+    audit.write_text(json.dumps(original))
+    presence = tmp_path / "history_presence.json"
+    presence.write_text(json.dumps(dict(apis={"news": {"external": 3}}, at="old",
+                                        original_at=original["generated_at"], original_tables=22)))
+    assert not lc.refresh_news_only(root, tmp_path, clock)
+    with closing(sqlite3.connect(offline / "db_cn_news.db")) as db, db:
+        db.execute("INSERT INTO tbl_news VALUES('2026-01-02 12:00:00','sina')")
+    assert not lc.refresh_news_only(root, tmp_path, clock.replace(day=3))
+    assert lc.refresh_news_only(root, tmp_path, clock)
+    saved = json.loads(audit.read_text())
+    assert saved["apis"] == legacy.audit(offline, end="20260102")["apis"]
+    assert saved["apis"]["news"]["rows"] == original["apis"]["news"]["rows"] + 1
+    paired = json.loads(presence.read_text())
+    assert paired["at"] == "old" and paired["original_at"] == saved["generated_at"]
+    assert lc.reusable_audit(root, tmp_path, clock)
+    with closing(sqlite3.connect(offline / "db_cn_news.db")) as db, db:
+        db.execute("INSERT INTO tbl_news VALUES('2026-01-02 12:05:00','sina')")
+    old = legacy.news_coverage
+    def changed(*args):
+        result = old(*args)
+        (archive / "db_cn_news.db-wal").write_bytes(b"change")
+        return result
+    monkeypatch.setattr(legacy, "news_coverage", changed)
+    assert not lc.refresh_news_only(root, tmp_path, clock)
+    assert not lc.refresh_news_only(root, tmp_path, clock)
+    assert json.loads(audit.read_text()) == saved
+    assert json.loads(presence.read_text()) == paired

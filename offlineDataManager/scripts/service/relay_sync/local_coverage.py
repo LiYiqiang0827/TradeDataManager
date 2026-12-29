@@ -126,10 +126,56 @@ def reusable_audit(root, control, clock):
         return False
 
 
+def refresh_news_only(root, control, clock):
+    """Keep the existing relay audit timestamp when only local news changed.
+
+    As in reusable_audit, the original audit must be paired and for this
+    cutoff. Require an exact match for both tiers outside the local news
+    files, then validate all signatures again before publishing either file.
+    """
+    from tools.data_checks.audit_tushare_legacy import TABLES, news_coverage
+
+    presence_file = control / "history_presence.json"
+    legacy_file = control / "legacy_coverage.json"
+    end = (clock.date() - timedelta(days=int((clock.hour, clock.minute) < (21, 37)))).strftime("%Y%m%d")
+    files = ["db_cn_basic.db", "db_cn_news.db", "db_cn_kpl.db", "db_cn_index.db"]
+    local = {str(root.parent / ("db_cn_news.db" + suffix)) for suffix in ("", "-wal")}
+    try:
+        presence = json.loads(presence_file.read_text())
+        report = json.loads(legacy_file.read_text())
+        expected = {"trade_cal", "index_basic"}.union(*TABLES.values())
+        if (report["start"] != "20150101" or report["end"] != end
+                or set(report["apis"]) != expected or not presence["apis"]
+                or not presence["at"] or not presence["original_at"]
+                or presence["original_at"] != report["generated_at"]
+                or presence["original_tables"] != len(expected)):
+            return False
+        before = [list(r) for r in stamp(root.parent, files)]
+        def fixed(rows):
+            return [r for r in rows if r[0] not in local]
+        if (fixed(before) != fixed(report["files"]) or before == report["files"]
+                or not all(str(root.parent / f) in {r[0] for r in before} for f in files)
+                or not any(Path(r[0]).parent != root.parent for r in before)):
+            return False
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        return False
+    news = news_coverage(root.parent, report["start"], end)
+    if before != [list(r) for r in stamp(root.parent, files)]:
+        return False
+    report["apis"].update(news)
+    report.update(files=before, generated_at=clock.isoformat())
+    presence.update(original_at=report["generated_at"])
+    save_json(legacy_file, report)
+    save_json(presence_file, presence)
+    return True
+
+
 def preflight(root, control, clock):
     """Refresh the date/source audit after a change, once before launching lanes."""
     from tools.data_checks.audit_tushare_legacy import audit
 
+    if staging.enabled(root) and refresh_news_only(root, control, clock):
+        return
     sources = {name for _, name in Targets()}
     presence = relay_presence(root, sources)
     path = control / "legacy_coverage.json"
