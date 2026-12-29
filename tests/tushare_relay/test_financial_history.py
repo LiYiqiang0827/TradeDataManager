@@ -343,6 +343,33 @@ def test_overseas_ex_dates_use_single_code_windows_and_resume(tmp_path, monkeypa
         assert fh.pending(store.db, api, END) == [("OTHER", "20251201", "20260108")]
 
 
+@pytest.mark.parametrize("api", ["hk_adjfactor_backward", "hk_adjfactor_forward"])
+def test_hk_adjustment_years_share_turns_with_fresh_issuers(tmp_path, monkeypatch, api):
+    stocks = [(f"{i:05}.HK", "20151112", "20260105") for i in range(1, 10)]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, stocks)
+        assert queue.split(queue.next())
+        first = queue.next()
+        assert first.spans == (("00001.HK", "20151112", "20151231"),)
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = [], [], False
+        assert fh.execute(store, guard, first, CAT[api], queue, {}) == "no_event"
+        assert queue.next().spans == (stocks[1],)
+        assert queue.split(queue.next())
+        assert queue.next().spans == (("00001.HK", "20160101", "20161231"),)
+        assert queue.next().spans == (("00003.HK", "20151112", "20151231"),)
+        rest = [req.spans[0] for req in iter(queue.next, None)]
+        assert rest[:2] == stocks[3:5]
+        assert rest[2] == ("00001.HK", "20170101", "20171231")
+        assert [s for s in rest if s[0] not in {"00001.HK", "00003.HK"}] == stocks[3:]
+        for code, lo in (("00001.HK", "20170101"), ("00003.HK", "20160101")):
+            assert Counter(day for c, a, b in rest if c == code for day in fh.dates(a, b)) == Counter(
+                fh.dates(lo, "20260105"))
+        # Only the single validated year has a durable checkpoint on restart.
+        assert sorted(fh.pending(store.db, api, END)) == [("00001.HK", "20160101", "20260105"), *stocks[1:]]
+        assert not store.db.execute("SELECT 1 FROM heads").fetchone()
+
+
 def test_blank_adjustment_span_requires_annual_checks(tmp_path, monkeypatch):
     api = "hk_adjfactor_backward"
     with closing(Store(tmp_path)) as store:

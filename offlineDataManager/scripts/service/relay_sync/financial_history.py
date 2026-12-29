@@ -158,6 +158,8 @@ class Plan:
         self.name = name
         self.todo = deque()
         self.retry = deque()
+        self.hk_years = deque()
+        self.hk_turns = 0
         self.width = {"stk_rewards": 6, "fina_mainbz": 4}.get(name, WIDTH[name])
         self.good = 0
         self.errors = 0
@@ -226,6 +228,14 @@ class Plan:
         if self.errors >= 8:
             return None
         work = self.todo if self.todo else self.retry
+        if self.hk_years:
+            # A missing adjustment history can need twelve separate checks.
+            # Give the oldest outstanding year a turn even on a long queue.
+            if not self.todo or self.hk_turns >= 3:
+                work = self.hk_years
+                self.hk_turns = 0
+            else:
+                self.hk_turns += 1
         if not work:
             return None
         spans = work.popleft()
@@ -255,7 +265,10 @@ class Plan:
         # A single thin US symbol can require 144 monthly checks. Keep one
         # child up front for a durable checkpoint and rotate its siblings
         # behind pending work. The same validations apply to every child.
-        if self.name.startswith("us_") and self.name in DAILY_PRICES | ADJUSTMENT_EVENTS and self.todo:
+        if self.name.startswith("hk_") and self.name in ADJUSTMENT_EVENTS:
+            self.todo.appendleft(windows[0])
+            self.hk_years.extend(windows[1:])
+        elif self.name.startswith("us_") and self.name in DAILY_PRICES | ADJUSTMENT_EVENTS and self.todo:
             self.todo.appendleft(windows[0])
             self.todo.extend(windows[1:])
         else:
