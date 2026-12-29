@@ -765,3 +765,71 @@ def test_ggt_rank_gaps_do_not_retire_fast_lane(tmp_path, monkeypatch):
                      ordered=True, targets=iter(())) == "limited"
         assert report["outcomes"] == {"key_rank": 1, "quarantine_rank": 1, "ok": 1}
         assert store.db.execute("SELECT day,state FROM events").fetchone() == ("20260108", "key_rank")
+
+
+@pytest.mark.parametrize("name,variant,state", [
+    ("stock_hsgt", "HK_SH", "empty"),
+    ("limit_list_ths", "涨停池", "no_event"),
+])
+def test_blank_review_spans_month_starts_without_replacing_probes(tmp_path, monkeypatch, name, variant, state):
+    days = {"20160128", "20160129", "20160201", "20160202", "20160203", "20160204"}
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    field = b.GROUP_FIELD[name]
+    def job(day):
+        return Job(name, day, {"trade_date": day, field: variant}, variant)
+
+    with closing(Store(tmp_path)) as store:
+        for day in ("20160125", "20160126", "20160127"):
+            store.record(job(day), "empty", pages=5)
+        store.record(job("20160201"), state, pages=1)
+        anchor = job("20260105")
+        cols = ["ts_code", "trade_date", field]
+        rows = [["A", anchor.day, variant]]
+        store.save(anchor, cols, rows, 1)
+        target = job("20160128")
+        req = b.paged(store, h.Request(target, "trade_date", (target.day,), "daily_date"),
+                      date(2016, 2, 4), 64, {})
+        assert set(req.dates) == days - {"20160201"}
+        assert req.job.params == {field: variant, "start_date": target.day, "end_date": "20160204"}
+        assert h.still_needed(store.db, req)
+        guard = Mock(fast_history=True)
+        meta = h.replay.meta(name) if name in h.replay.RULES else CAT[name]
+        guard.fetch.return_value = cols, [["A", "20160201", variant]], False
+        with pytest.raises(h.RelayError, match="scope_date"):
+            b.publish_pages(store, guard, req, meta)
+        assert h.still_needed(store.db, req)
+        empty = [], [], False
+        guard.fetch.side_effect = [empty, (cols, rows, True), empty, empty, empty]
+        assert b.publish_pages(store, guard, req, meta) == "empty"
+        assert list(store.db.execute("SELECT state,pages FROM events WHERE day='20160201'")) == [(state, 1)]
+        assert list(store.db.execute("SELECT day FROM heads")) == [(anchor.day,)]
+        assert store.db.execute("SELECT count(*) FROM events WHERE day IN ('20160128', '20160129', "
+                                "'20160202', '20160203', '20160204') AND state='empty'").fetchone() == (5,)
+
+
+@pytest.mark.parametrize("boundary", ["retry", "prior_range", "published", "wrong_params", "failed",
+                                      "no_anchor", "within_history", "split_retry"])
+def test_blank_review_stops_at_uncertain_boundaries(tmp_path, monkeypatch, boundary):
+    name, variant = "limit_list_ths", "涨停池"
+    days = {"20160128", "20160129", "20160201", "20160202", "20160203", "20160204"}
+    monkeypatch.setattr(b, "calendar", lambda *_: (days, []))
+    def job(day):
+        return Job(name, day, {"trade_date": day, "limit_type": variant}, variant)
+
+    with closing(Store(tmp_path)) as store:
+        if boundary != "no_anchor":
+            store.save(job("20150106" if boundary == "within_history" else "20260105"), ["ts_code"], [["A"]], 1)
+        probe = job("20160201")
+        if boundary == "wrong_params":
+            probe.params["limit_type"] = "OTHER"
+        if boundary == "published":
+            store.save(probe, ["ts_code"], [["A"]], 1)
+        else:
+            store.record(probe, "invalid" if boundary == "failed" else "no_event",
+                         pages=5 if boundary == "prior_range" else 1)
+        if boundary == "retry":
+            store.record(probe, "empty", pages=1)
+        target = job("20160128")
+        req = b.paged(store, h.Request(target, "trade_date", (target.day,), "daily_date"),
+                      date(2016, 2, 4), 31 if boundary == "split_retry" else 64, {})
+        assert req.dates == ("20160129", "20160128")

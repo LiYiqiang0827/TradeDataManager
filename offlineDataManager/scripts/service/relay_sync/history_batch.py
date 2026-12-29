@@ -166,6 +166,30 @@ def target_days(db, name, day, width, variant=""):
     return min(cap, max(2, round(2.90 * limit * len(samples) / sum(samples))))
 
 
+def _blank_month_starts(db, job, days, attempted, cap):
+    """Skip isolated monthly probes inside pre-publication review windows."""
+    if job.name not in {"stock_hsgt", "limit_list_ths"} or cap < 32:
+        return set()
+    first = db.execute("SELECT min(day) FROM heads WHERE api=? AND variant=?",
+                       (job.name, job.variant)).fetchone()[0]
+    if not first or days[-1] >= first:
+        return set()
+    # Never cross a retry, a prior range or a published date. Restrict
+    # this to a single, empty, exact-day request on the first session.
+    isolated = {day for i, day in enumerate(days[1:-1], 1)
+                if days[i-1][:6] != day[:6] and day in attempted
+                and days[i-1] not in attempted and days[i+1] not in attempted}
+    if not isolated:
+        return set()
+    probes = db.execute("""
+        SELECT day,params FROM events WHERE api=? AND variant=? AND day BETWEEN ? AND ?
+        GROUP BY day HAVING count(*)=1 AND state IN ('empty','no_event')
+        AND pages=1 AND n=0 AND digest IS NULL""",
+        (job.name, job.variant, days[0], days[-1]))
+    return {day for day, params in probes if day in isolated and
+            params == encode({"trade_date": day, GROUP_FIELD[job.name]: job.variant})}
+
+
 def paged(store, req, end, width, bound):
     job = req.job
     name = job.name
@@ -232,6 +256,8 @@ def paged(store, req, end, width, bound):
         cap = min(width, LONG_SPAN[name])
     else:
         cap = width if quiet_tail else target_days(store.db, name, job.day, width, job.variant)
+    probes = _blank_month_starts(store.db, job, days, attempted, cap)
+    attempted.difference_update(probes)
     lo = hi = i
     while lo > 0 and hi - lo + 1 < cap and days[lo - 1] not in attempted:
         lo -= 1
@@ -245,9 +271,16 @@ def paged(store, req, end, width, bound):
                 hi -= 1
             else:
                 lo += 1
+    # Keep the probe in the wire range only if it joins two untried
+    # stretches. Its checkpoint is excluded from validation targets and
+    # writes. A new row on that day fails collect() and forces a split.
+    if days[lo] in probes:
+        lo += 1
+    if days[hi] in probes:
+        hi -= 1
     if lo == hi:
         return None
-    dates = tuple(reversed(days[lo:hi + 1]))
+    dates = tuple(d for d in reversed(days[lo:hi + 1]) if d not in probes)
     # A newer published day or a gap boundary requires a fixed end.
     open_tail = (name in MARKET and hi == len(days) - 1 and last == end and not store.db.execute(
         "SELECT 1 FROM heads WHERE api=? AND day>? LIMIT 1", (name, days[hi])).fetchone())
