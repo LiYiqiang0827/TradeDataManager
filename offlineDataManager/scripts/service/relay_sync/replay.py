@@ -295,7 +295,7 @@ def pick(db, root, name, dates, states, cache):
     groups = variants(name)
     if name == "index_member":
         groups = industry_groups(db, root, dates[0], states)
-    if name == "dc_hot":
+    if name in {"dc_hot", "ths_hot"}:
         groups = [(label, args) for label, args in groups if label not in cache.get("hot_hold", ())]
         if not groups:
             return None
@@ -413,7 +413,7 @@ def candidates(db, root, clock, *, names=None, bound=None):
         # A verified blank range remains pending review, without freezing
         # the remaining dates. A missing ticker blocks only its ranking group.
         isolated = name in {"limit_list_ths", "limit_list"} and state == "empty"
-        if name == "dc_hot":
+        if name in {"dc_hot", "ths_hot"}:
             cache["hot_hold"] = {label for (_, label), (s, stamp) in states.items()
                                  if label and s == "missing_code" and clock - datetime.fromisoformat(stamp) < DAY}
             if cache["hot_hold"]:

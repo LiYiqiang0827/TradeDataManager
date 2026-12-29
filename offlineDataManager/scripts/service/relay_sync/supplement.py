@@ -218,8 +218,14 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
             seen.pop(("stk_factor_pro", day, ""), None)
 
     def partition_eligible(previous, day, spec):
-        if history_only and previous and previous[0] == "ok":
-            return False
+        if history_only and previous:
+            if previous[0] == "ok":
+                return False
+            # Single-day source collisions stay visible. Leave rechecks to
+            # the review process and keep filling dates never requested.
+            if (name in {"ccass_hold", "fut_wsr", "stk_trend_kofia"}
+                    and previous[0] in {"duplicate", "page_overlap"}):
+                return False
         if spec.kind == "snapshot" and previous:
             state, checked = previous
             elapsed = (clock - datetime.fromisoformat(checked)).total_seconds()
@@ -277,7 +283,8 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
         last, state = by_api.get(name, ("", ""))
         # A duplicated holding on one day must not stall every other date.
         # Keep normal partition backoff and API-wide service gates intact.
-        independent = (name in VARIANTS or (history_only and name in {"hk_hold", "ccass_hold"}))
+        independent = (name in VARIANTS or (history_only and name in {
+            "hk_hold", "ccass_hold", "fut_wsr", "stk_trend_kofia"}))
         independent = independent and state in {"duplicate", "page_overlap"}
         if history_only and name == "ths_member" and state == "truncated":
             # A late empty page after a successful day blocks just that

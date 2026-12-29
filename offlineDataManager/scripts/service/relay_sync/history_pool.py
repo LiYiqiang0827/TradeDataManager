@@ -121,6 +121,7 @@ def run(store, client, guard, jobs, meta, needed, report):
     queue = iter(jobs)
     pending = {}
     failure = None
+    rejected_days = 0
     with ExitStack() as stack:
         readers = [Reader(stack.enter_context(closing(client.history_worker())), guard, stop)
                    for _ in range(width)]
@@ -160,7 +161,14 @@ def run(store, client, guard, jobs, meta, needed, report):
                         state = staged.commit(store)
                     report["outcomes"][state] += 1
                     report.update(at=now(), last=[*job.id, state], pages=reader.pages)
-                    if state not in {"ok", "no_event", "empty"}:
+                    # These are complete, isolated one-day responses. The
+                    # checkpoint excludes that date from subsequent plans.
+                    # Stop on a sustained run of bad responses or any other fault.
+                    isolated = (state == "quarantine_duplicate" and name in {
+                        "pledge_detail", "repurchase", "stk_holdertrade",
+                        "stk_holdernumber", "top10_holders", "top10_floatholders"})
+                    rejected_days = rejected_days + 1 if isolated else 0
+                    if state not in {"ok", "no_event", "empty"} and not (isolated and rejected_days < 8):
                         report["blocked"][name] = state
                         failure = failure or state
                         stop.set()

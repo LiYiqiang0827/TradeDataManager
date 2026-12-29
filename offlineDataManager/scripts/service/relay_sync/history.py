@@ -442,6 +442,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
     guard = HistoryGuard(client, store.root, control, deadline, report)
     denied = set()
     replanned = set()
+    rejected_days = Counter()
     client.before_reserve = guard.before_reserve
     guard.check()
     with store.db:
@@ -617,9 +618,20 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                     # Retry a larger gap after the problematic dates have
                     # passed. One empty stretch must not pin a lane to 1 day.
                     sequence.width = min(ceiling, max(12, sequence.width * 2))
+                # A missing board, hot-list ticker or duplicate affects
+                # only a durable, single-date checkpoint. Preserve the
+                # full validation and API-wide stop for other failures.
+                isolated = fast and len(req.dates) == 1 and (
+                    (job.name == "ts_member" and state == "quarantine_count")
+                    or (job.name == "dc_member" and state == "quarantine_boards")
+                    or (job.name in {"dc_hot", "ths_hot"} and state == "missing_code" and job.variant)
+                    or (job.name in {"ccass_hold", "fut_wsr", "stk_trend_kofia"}
+                        and state in {"duplicate", "page_overlap"}))
+                rejected_days[job.name] = rejected_days[job.name] + 1 if isolated else 0
+                isolated = isolated and rejected_days[job.name] < 8
                 if state == "transient" and targets is not None and job.name not in replanned:
                     replanned.add(job.name)
-                elif not (blank_review or rank_gap) and state not in {"ok", "no_event"}:
+                elif not (blank_review or rank_gap or isolated) and state not in {"ok", "no_event"}:
                     denied.add(job.name)
                     if sequence:
                         report["blocked"][job.name] = state

@@ -1,0 +1,83 @@
+from collections import Counter
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from offlineDataManager.scripts.service.relay_sync import (
+    history as h, history_pool as pool, replay, supplement, transport,
+)
+from offlineDataManager.scripts.service.relay_sync.store import Job, Store
+
+
+@pytest.mark.parametrize("name", ["ccass_hold", "fut_wsr", "stk_trend_kofia"])
+def test_history_isolates_source_duplicate_without_relaxing_daily_or_permission(tmp_path, name):
+    clock = datetime(2026, 1, 6, 23, tzinfo=h.CST)
+    with closing(Store(tmp_path)) as store:
+        spec = {name: supplement.SPECS[name]}
+        store.record(Job(name, "20260106", {}), "duplicate")
+        args = store.db, clock, [], date(2026, 1, 6), spec
+        assert not supplement.candidates(*args)
+        assert supplement.candidates(*args, history_only=True)[0].job.day == "20260105"
+        later = clock + timedelta(days=4)
+        assert supplement.candidates(store.db, later, [], clock.date(), spec,
+                                     history_only=True)[0].job.day == "20260105"
+        store.record(Job(name, "20260105", {}), "permission")
+        assert not supplement.candidates(*args, history_only=True)
+
+
+def test_hotlist_error_only_holds_one_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(replay, "calendar", lambda *_: ({"20260106"}, []))
+    with closing(Store(tmp_path)) as store:
+        api = "ths_hot"
+        var = replay.variants(api)[0][0]
+        store.record(Job(api, "20260106", {}, var), "missing_code")
+        jobs, stats = replay.candidates(store.db, tmp_path, datetime.now(h.CST), names={api})
+        assert jobs and jobs[0].job.variant != var
+        assert stats[api]["held_variants"] == [var]
+
+
+def test_duplicate_response_does_not_cancel_other_dates_in_pool(tmp_path, monkeypatch):
+    name = "repurchase"
+    client = Mock()
+    monkeypatch.setattr(pool, "checkpoint", lambda *_: None)
+    monkeypatch.setattr(pool, "WORKERS", 1)
+    def download(self, req, meta):
+        staged = pool.PendingPartition(req.job)
+        if req.job.day.endswith("2"):
+            staged.isolate(req.job, ["id"], [[1], [1]], 1, "duplicate")
+        else:
+            staged.save(req.job, ["id"], [[1]], 1)
+        return staged
+    monkeypatch.setattr(pool.Reader, "download", download)
+    jobs = [h.Request(Job(name, d, {"ann_date": d}), "", (d,), "main")
+            for d in ["20260102", "20260103"]]
+    with closing(Store(tmp_path)) as store:
+        report = dict(outcomes=Counter(), blocked={})
+        assert pool.run(store, client, Mock(control=tmp_path), jobs, {}, h.still_needed, report) is None
+        assert report["outcomes"] == {"quarantine_duplicate": 1, "ok": 1}
+        assert not store.published(jobs[0].job)
+        assert store.published(jobs[1].job)
+        assert not h.still_needed(store.db, jobs[0])
+
+
+@pytest.mark.parametrize("api,reason", [("ts_member","quarantine_count"), ("dc_member","quarantine_boards")])
+def test_member_quarantine_yields_to_next_day(tmp_path, monkeypatch, api, reason):
+    monkeypatch.setattr(h.HistoryGuard, "check", lambda _: None)
+    monkeypatch.setattr(h, "is_running", lambda *a: False)
+    monkeypatch.setattr(h, "quota", lambda *a: dict(supplement_remaining=100, gates=[]))
+    days = iter(["20260106","20260105"])
+    def planned(self, store, clock, denied, report, **kwargs):
+        assert api not in denied
+        day = next(days)
+        return [h.Request(Job(api, day, {"trade_date": day}), "", (day,), "main")]
+    monkeypatch.setattr(h.ordered_history.Queue, "next", planned)
+    monkeypatch.setattr(h, "execute", Mock(side_effect=[reason, "ok"]))
+    with closing(Store(tmp_path)) as store:
+        store.db.execute("INSERT INTO settings VALUES ('first_day','20260109')")
+        report = dict(outcomes=Counter())
+        assert h.run(store, SimpleNamespace(fast_history=True), tmp_path, report,
+                     limit=2, ordered=True, targets=iter(())) == "limited"
+        assert report["outcomes"] == {reason: 1, "ok": 1}
