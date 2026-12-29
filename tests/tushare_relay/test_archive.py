@@ -14,7 +14,13 @@ from offlineDataManager.scripts.service.relay_sync.store import Store, read, Job
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path, monkeypatch):
+    # Model both test volumes independently of disk pressure on the host.
+    from types import SimpleNamespace
+    from offlineDataManager.scripts.service.relay_sync import staging
+    usage = SimpleNamespace(free=32 * staging.GIB)
+    monkeypatch.setattr(staging, "shutil", SimpleNamespace(disk_usage=lambda _: usage))
+
     root = tmp_path / "offline/tushare_relay"
     mount = tmp_path / "external"
     folder = mount / "TradingDatabase"
@@ -252,6 +258,37 @@ def test_stage_snapshot_keeps_concurrent_arrivals_and_verifies_again_after_inter
     assert read(*first.id, root=s.root).n.tolist() == [1]
     marker.write_text("wrong")
     assert read(*later.id, root=s.root).n.tolist() == [2]
+
+
+def test_stage_drain_and_pause_boundaries(setup, monkeypatch):
+    from types import SimpleNamespace
+    from offlineDataManager.scripts.service.relay_sync import staging
+    from offlineDataManager.scripts.service.relay_sync.transport import RelayError
+
+    s, control, conf, marker, activate = setup
+    archive.run(s.root, "copy", conf)
+    activate()
+    staging.enable(s.root)
+    local = SimpleNamespace(free=25 * staging.GIB)
+    cold = SimpleNamespace(free=32 * staging.GIB)
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda p: local if p == s.root else cold)
+    job = Job("data", "20251231", {})
+    s.save(job, ["n"], [[1]], 1)
+    assert not staging.status(s.root)["due"]
+    local.free -= 1
+    assert staging.status(s.root)["due"]
+    local.free = 20 * staging.GIB
+    staging.check(s.root)
+    local.free -= 1
+    with pytest.raises(RelayError, match="low_disk"):
+        staging.check(s.root)
+    cold.free = 18 * staging.GIB - 1
+    with pytest.raises(RelayError, match="low_disk"):
+        staging.flush(s.root)
+    assert staging.status(s.root)["pending"] == 1
+    cold.free += 1
+    assert staging.flush(s.root)["pending"] == 0
+    assert read(*job.id, root=s.root).n.tolist() == [1]
 
 
 def test_stage_audit_only_reused_for_unchanged_originals(tmp_path):
