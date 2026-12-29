@@ -46,6 +46,9 @@ class Store:
             """
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
+        -- Trim retained WAL space on a successful reset. Active readers
+        -- keep all frames they need. No forced checkpoint or writer stop.
+        PRAGMA journal_size_limit=67108864;
         CREATE TABLE IF NOT EXISTS events(
             id INTEGER PRIMARY KEY, api TEXT, day TEXT, variant TEXT, checked_at TEXT,
             state TEXT, n INTEGER, pages INTEGER, params TEXT, digest TEXT);

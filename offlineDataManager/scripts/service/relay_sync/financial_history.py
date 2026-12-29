@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from . import history_write, supplement
 from .auction import START
 from .plan import ymd
-from .scope_sources import ADJUSTMENT_EVENTS, OVERSEAS
+from .scope_sources import ADJUSTED_OVERSEAS, ADJUSTMENT_EVENTS, OVERSEAS
 from .store import CST, Job, now
 from .transport import RelayError
 
@@ -17,7 +17,8 @@ WIDTH = dict(income=100, balancesheet=100, cashflow=100, fina_audit=400,
              forecast=300, express=1100, fina_indicator=60, fina_mainbz=30, stk_rewards=96, margin_coll=32)
 # The relay rejects comma-separated symbols for HK/US adjustment events.
 # Fetch one security's complete contiguous gap, up to the listed interval.
-WIDTH.update(dict.fromkeys(ADJUSTMENT_EVENTS, 1))
+ADJUSTED_PRICES = ADJUSTED_OVERSEAS - ADJUSTMENT_EVENTS
+WIDTH.update(dict.fromkeys(ADJUSTED_OVERSEAS, 1))
 # HK/US statements return one row per line item, indicators per report.
 # Size the groups separately. Pagination still follows actual row counts.
 WIDTH.update({name: 10 if name.startswith("hk_") else 5 for name in OVERSEAS})
@@ -183,9 +184,26 @@ class Plan:
         if len(spans) > self.width:
             work.appendleft(spans[self.width:])
             spans = spans[:self.width]
+        if self.name in ADJUSTED_PRICES:
+            # One calendar year per security. Keep each company's next
+            # year behind the other companies and never cross the disk split.
+            (code, lo, hi), = spans
+            if lo[:4] != hi[:4]:
+                work.append(((code, str(int(lo[:4]) + 1) + "0101", hi),))
+                spans = ((code, lo, lo[:4] + "1231"),)
         return request(self.name, spans)
 
     def split(self, req):
+        if self.name in ADJUSTED_PRICES:
+            # A failed or blank annual query must fall back to the old
+            # bounded requests, without certifying the full year.
+            if len(req.dates) <= 31:
+                return False
+            (code, lo, hi), = req.spans
+            for i in range(0, len(req.dates), 31):
+                days = req.dates[i:i + 31]
+                self.todo.appendleft(((code, days[-1], days[0]),))
+            return True
         if len(req.spans) == 1 and self.name in ADJUSTMENT_EVENTS | OVERSEAS:
             (code, lo, hi), = req.spans
             if lo[:4] == hi[:4]:
@@ -256,13 +274,18 @@ def execute(store, guard, req, meta, plan, report):
         if not buckets:
             raise RelayError("incomplete_range")
         report["announcement_rechecks"] = report.get("announcement_rechecks", 0) + 1
+    prices = name in ADJUSTED_PRICES
+    if prices and not buckets and len(req.dates) > 31:
+        raise RelayError("incomplete_range")
     adjustment = name in ADJUSTMENT_EVENTS
     if (not buckets and len(req.spans) == 1 and (adjustment or name in OVERSEAS)
             and req.dates[-1][:4] != req.dates[0][:4]):
         raise RelayError("incomplete_range")
     by_code = defaultdict(lambda: defaultdict(list))
     if buckets:
-        if adjustment:
+        if prices:
+            required = {"trade_date", "ts_code", "open", "high", "low", "close"}
+        elif adjustment:
             required = {"trade_date", "ts_code", "adj_factorA", "adj_factorB"}
         elif name in OVERSEAS and not name.endswith("_fina_indicator"):
             required = {"ts_code", "end_date", "ind_name", "ind_value"}
@@ -280,7 +303,7 @@ def execute(store, guard, req, meta, plan, report):
                 raise RelayError("scope_date") from None
             for row in rows:
                 items = by_code[row[pos]][day]
-                if (adjustment or name == "margin_coll") and items:
+                if (prices or adjustment or name == "margin_coll") and items:
                     raise RelayError("duplicate_key")
                 items.append(row)
     if len(req.spans) > 500 and by_code and all(
@@ -299,7 +322,7 @@ def execute(store, guard, req, meta, plan, report):
         if any(len(by_day.get(day, ())) < n for day,n in known.items()):
             raise RelayError("incomplete_range")
         ready.append((code, lo, hi, by_day, known))
-    for group in chunks(ready, name == "margin_coll"):
+    for group in chunks(ready, prices or name == "margin_coll"):
         guard.check()
         pending_windows, objects = [], []
         for code, lo, hi, by_day, known in group:

@@ -387,7 +387,7 @@ def test_adjustment_windows_reject_bad_rows(tmp_path, monkeypatch, failure):
         assert not store.db.execute("SELECT 1 FROM heads").fetchone()
 
 
-@pytest.mark.parametrize("api", ["us_adjfactor_forward", "hk_income", "us_fina_indicator"])
+@pytest.mark.parametrize("api", ["us_adjfactor_forward", "hk_income", "us_fina_indicator", "hk_daily_adj_backward"])
 def test_incremental_overseas_requests_do_not_cross_history_window(tmp_path, monkeypatch, api):
     with closing(Store(tmp_path)) as store:
         code = "00005.HK" if api.startswith("hk_") else "ABEV"
@@ -447,3 +447,57 @@ def test_overseas_report_rejections_split_companies_first(tmp_path, monkeypatch)
         assert queue.split(req)
         assert queue.next().spans == req.spans[:1]
         assert queue.next().spans == req.spans[1:]
+
+
+@pytest.mark.parametrize("api", sorted(fh.ADJUSTED_PRICES))
+def test_adjusted_daily_annual_resume_and_unique_dates(tmp_path, monkeypatch, api):
+    code = "00005.HK" if api.startswith("hk_") else "AACAY"
+    with closing(Store(tmp_path)) as store:
+        store.record(Job(api, "20250101", {}, code), "no_event")
+        queue = plan(store, monkeypatch, api, [(code, "20250101", "99991231")])
+        req = queue.next()
+        assert req.spans == ((code, "20250102", "20251231"),)
+        assert req.key == "trade_date"
+        fields = ["ts_code", "trade_date", "open", "high", "low", "close"]
+        first = [code, "20250102", 3, 5, 2, 4]
+        last = [code, "20251231", 4, 6, 1, 5]
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, [first, first[:-1] + [3]], False
+        with pytest.raises(h.RelayError, match="duplicate_key"):
+            fh.execute(store, guard, req, CAT[api], queue, {})
+        assert not fh.has_windows(store.db)
+        guard.fetch.side_effect = [(fields, [first], True), (fields, [last], False)]
+        assert fh.execute(store, guard, req, CAT[api], queue, {}) == "ok"
+        assert guard.fetch.call_args.args[1]["offset"] == 1
+        assert guard.fetch.call_args.args[1]["limit"] == 5000
+        assert fh.pending(store.db, api, END) == [(code, "20260101", "20260108")]
+        assert queue.next().spans == ((code, "20260101", "20260108"),)
+        assert queue.next() is None
+        frame = read_range(api, "20250102", "20251231", code, root=store.root)
+        assert frame.trade_date.tolist() == ["20250102", "20251231"]
+        assert len(frame.attrs["no_event_days"]) == 362
+
+
+def test_adjusted_daily_blank_year_keeps_legacy_review_windows(tmp_path, monkeypatch):
+    api = "hk_daily_adj_forward"
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, [("00005.HK", "20240101", "20241231")])
+        req = queue.next()
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = [], [], False
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            fh.execute(store, guard, req, CAT[api], queue, {})
+        assert not fh.has_windows(store.db)
+        assert queue.split(req)
+        retries = list(iter(queue.next, None))
+        assert all(len(r.dates) <= 31 for r in retries)
+        days = [day for r in retries for day in r.dates]
+        assert len(set(days)) == len(days) == 366
+        assert sorted(days, reverse=True) == list(req.dates)
+
+
+def test_catalog_limits_only_recycled_log_space(tmp_path):
+    with closing(Store(tmp_path)) as store:
+        assert store.db.execute("PRAGMA journal_size_limit").fetchone() == (64 * 1024**2,)
+        assert store.db.execute("PRAGMA synchronous").fetchone() == (2,)
+        assert store.db.execute("PRAGMA journal_mode").fetchone() == ("wal",)

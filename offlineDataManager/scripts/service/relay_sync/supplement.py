@@ -19,13 +19,13 @@ from . import archive, page_limits
 from .auction import BASE, START, Guard, credentials, save_json, sessions
 from .plan import catalog, default_names, ymd
 from .remaining_specs import SPECS, VARIANTS
-from .scope_sources import ADJUSTMENT_EVENTS, FINANCIAL, OVERSEAS, SOURCES, live_slot, scopes
+from .scope_sources import ADJUSTED_OVERSEAS, FINANCIAL, OVERSEAS, SOURCES, live_slot, scopes
 from .history_lock import OVERSEAS_SHARED, history_slot
 from .store import CST, Job, Store, encode, now, read
 from .transport import LOCAL_BARS, Client, RelayError, SUPPLEMENT_CAP, SUPPLEMENT_RPM
 
 # Both families use compact, per-security coverage in ordered history.
-OVERSEAS_WINDOWS = ADJUSTMENT_EVENTS | OVERSEAS
+OVERSEAS_WINDOWS = ADJUSTED_OVERSEAS | OVERSEAS
 BLOCK = {"manual_review"}
 STOP = {"rate", "budget", "state", "archive_offline", "low_disk", "deferred"}
 # Avoid letting one large cross section occupy the first pass.
@@ -273,6 +273,13 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
         # Keep normal partition backoff and API-wide service gates intact.
         independent = (name in VARIANTS or (history_only and name in {"hk_hold", "ccass_hold"}))
         independent = independent and state in {"duplicate", "page_overlap"}
+        if history_only and name == "ths_member" and state == "truncated":
+            # A late empty page after a successful day blocks just that
+            # partition. Two consecutive failures retain the API backoff.
+            recent = db.execute("SELECT state,pages FROM events WHERE api=? AND variant='' "
+                                "ORDER BY id DESC LIMIT 2", (name,)).fetchall()
+            independent = (len(recent) == 2 and recent[0][0] == "truncated"
+                           and recent[0][1] > 1 and recent[1][0] == "ok")
         if last and not independent and state not in ("ok", "no_event", "empty", "transient", *STOP):
             if (clock - datetime.fromisoformat(last)).total_seconds() < 86400:
                 waiting[name] = state

@@ -643,3 +643,17 @@ def test_holding_failure_keeps_partition_cooldown_without_stopping_history(tmp_p
         assert s.candidates(*args, history_only=True)[0].job.day == "20260105"
         store.record(s.Job(api, "20260105", {}), "permission")
         assert not s.candidates(*args, history_only=True)
+
+
+def test_ths_member_late_truncation_preserves_day_backoff(tmp_path):
+    api = "ths_member"
+    with closing(s.Store(tmp_path)) as store:
+        store.save(s.Job(api, "20260106", {}), ["ts_code"], [["A"]], 1)
+        store.record(s.Job(api, "20260105", {}), "truncated", pages=53)
+        args = store.db, CLOCK, ["20251231", "20260105", "20260106"], CLOCK.date(), {api: s.SPECS[api]}
+        assert not s.candidates(*args)
+        assert s.candidates(*args, history_only=True)[0].job.day == "20251231"
+        assert not store.published(s.Job(api, "20260105", {}))
+        store.record(s.Job(api, "20251231", {}), "truncated", pages=54)
+        args[2].insert(0, "20251230")
+        assert not s.candidates(*args, history_only=True)
