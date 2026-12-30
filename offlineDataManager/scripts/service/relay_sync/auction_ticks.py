@@ -55,11 +55,16 @@ def opening_rows(store, digest):
 
 
 def matches_opening_price(store, job, target, price):
-    # Some summaries report cash / shares to five decimals. Require the
+    # Some summaries report cash / shares to four or five decimals. Require the
     # independent opening bar to confirm the exact tick price and totals.
     average, shares, cash = target
-    if not shares or not cash or not price or average != round(cash / shares, 5):
+    if not shares or not cash or not price:
         return False
+    if average != round(cash / shares, 5):
+        # For four-decimal averages also require the independently observed
+        # price times the exact share count to reproduce the rounded cash.
+        if average != round(cash / shares, 4) or cash != round(price * shares):
+            return False
     part = store.published(Job("stk_auction_o", job.day, {}))
     if not part:
         return False

@@ -421,3 +421,17 @@ def test_opening_bar_confirms_exact_price_for_rounded_summary(store):
     rows[-1][2] = 7.41
     assert put(store, rows) == "quarantine_terminal_price"
     assert restore(store) == 0
+
+
+def test_four_decimal_summary_requires_matching_cash_and_opening_bar(store):
+    cols = "ts_code trade_date open close high low vwap vol amount".split()
+    bar = [CODE, DAY, 15.99, 15.99, 15.99, 15.99, 15.99, 5543, 88633]
+    store.save(Job("stk_auction_o", DAY, {}), cols, [bar], 1)
+    store.save(Job("stk_auction", DAY, {}), ["ts_code", "price", "vol", "amount"],
+               [[CODE, 15.9901, 5543, 88633]], 1)
+    rows = [snapshot(15), snapshot(25, 55, 88600)]
+    for row in rows:
+        row[2] = 15.99
+    assert put(store, rows) == "ok"
+    rows[-1][2] = 16.00
+    assert put(store, rows) == "quarantine_terminal_price"
