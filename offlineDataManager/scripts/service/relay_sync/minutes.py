@@ -599,10 +599,14 @@ def upcoming(db, online, clock, denied=(), weight=4, check_etf_bounds=False, pre
         if recent_only:
             # The ETF master includes linked funds and LOFs. Prefer listed ETFs
             # within a window, while preserving all other jobs and retries.
-            etf_order = "named_etf(code) DESC," if api == ETF and prefer_recent else ""
+            order = "hi DESC,"
+            if api == ETF and prefer_recent:
+                # An empty LOF or linked-fund window can otherwise consume all
+                # ETF slots on restart before untried listed funds are reached.
+                order = "(state='empty' AND NOT named_etf(code)),hi DESC,named_etf(code) DESC,"
             groups[api] = db.execute(
                 "SELECT id,api,code,lo,hi FROM jobs WHERE api=?" + ready
-                + f" ORDER BY hi DESC,{etf_order}priority,id LIMIT 100", (api, clock)
+                + f" ORDER BY {order}priority,id LIMIT 100", (api, clock)
             ).fetchall()
             continue
         regular = db.execute(
