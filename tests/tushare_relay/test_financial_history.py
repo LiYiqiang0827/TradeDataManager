@@ -842,3 +842,18 @@ def test_etf_late_calendar_keeps_unconfirmed_tail_for_resume(tmp_path, monkeypat
         assert fh.execute(store, guard, bulk, CAT[api], queue, {}) == "ok"
         assert fh.pending(store.db, api, END) == [(code, "20251229", "20260108")]
         assert plan(store, monkeypatch, api, stocks).next().spans == ((code, "20251229", "20251231"),)
+
+
+@pytest.mark.parametrize("api", ["us_income", "us_cashflow", "us_balancesheet", "us_fina_indicator"])
+def test_us_statement_priority_keeps_every_pending_issuer(tmp_path, monkeypatch, api):
+    peer = "us_cashflow" if api == "us_income" else "us_income"
+    symbols = [f"B{i:03d}" for i in range(80)]
+    stocks = [(code, "20150101", "20251231") for code in ["AAA", "AAB", *symbols]]
+    with closing(Store(tmp_path)) as store:
+        for code in [*symbols, "EXTRA"]:
+            store.save(Job(peer, "20251231", {}, code), ["ts_code"], [[code]], 1)
+        queue = plan(store, monkeypatch, api, stocks)
+        spans = [span for req in iter(queue.next, None) for span in req.spans]
+        assert [span[0] for span in spans[:8]] == [*symbols[:7], "AAA"]
+        assert sorted(spans) == stocks
+        assert fh.pending(store.db, api, END) == stocks

@@ -147,12 +147,14 @@ def _us_quote_order(db, spans, cutoff):
             return set()
         return set(frame.loc[frame["close"].notna(), "ts_code"])
 
-    early, recent = quoted(first), quoted(last)
-    # A missing quote can be a suspension or an incomplete local sample.
-    # Give unconfirmed symbols a turn even while dense series are available.
+    return _prioritize(spans, quoted(first) & quoted(last))
+
+
+def _prioritize(spans, preferred):
+    # Keep a turn for unconfirmed symbols even with a large priority backlog.
     dense, other = deque(), deque()
     for span in spans:
-        (dense if span[0] in early and span[0] in recent else other).append(span)
+        (dense if span[0] in preferred else other).append(span)
     result = []
     while dense:
         for _ in range(min(7, len(dense))):
@@ -201,6 +203,15 @@ class Plan:
         spans = pending(db, name, cutoff)
         if name.startswith("us_") and name in ADJUSTED_OVERSEAS:
             spans = _us_quote_order(db, spans, cutoff)
+        elif name.startswith("us_") and name in OVERSEAS:
+            # A published sibling statement is a scheduling hint only. It
+            # cannot prove this report exists or close any missing window.
+            peers = set()
+            for source in OVERSEAS:
+                if source.startswith("us_") and source != name:
+                    peers.update(code for code, in db.execute(
+                        "SELECT DISTINCT variant FROM heads WHERE api=? AND variant<>''", (source,)))
+            spans = _prioritize(spans, peers)
         # A new cutoff can add 5,000+ one-day gaps to each already backfilled
         # statement feed. Rotate only this recent work, oldest gap first. Older
         # history, explicit retries within a turn and daily jobs stay intact.
