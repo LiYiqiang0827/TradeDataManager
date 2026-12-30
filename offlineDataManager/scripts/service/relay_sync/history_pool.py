@@ -7,7 +7,7 @@ from threading import Event
 
 from . import history_batch
 from .history_lanes import checkpoint
-from .store import encode, fetch_partition, now
+from .store import EXACT_DISCLOSURES, encode, fetch_partition, now
 from .transport import RelayError
 
 
@@ -55,7 +55,7 @@ class PendingPartition:
             if reason == "duplicate" and columns == original_fields:
                 verified = (job.name in {"stk_holdernumber", "top10_holders", "top10_floatholders"}
                             and pages > original_pages)
-                if job.name in {"pledge_detail", "repurchase"} and pages == original_pages == 1:
+                if job.name in EXACT_DISCLOSURES and pages == original_pages == 1:
                     distinct = set(map(encode, raw))
                     verified = len(rows) == len(distinct) < len(raw) and set(map(encode, rows)) == distinct
                 if verified:

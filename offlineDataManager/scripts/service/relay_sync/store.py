@@ -22,9 +22,12 @@ def encode(v):
     return json.dumps(v, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
 
 
+EXACT_DISCLOSURES = frozenset({"pledge_detail", "repurchase", "fund_div"})
+
+
 def unique_disclosures(job, fields, rows, meta):
     """Keep first occurrences only for complete, single-day disclosures."""
-    if (job.name not in {"pledge_detail", "repurchase"} or job.variant
+    if (job.name not in EXACT_DISCLOSURES or job.variant
             or job.params != {"ann_date": job.day}
             or not meta.get("columns") or not set(meta["columns"]) <= set(fields)
             or len(fields) != len(set(fields))):
@@ -37,6 +40,10 @@ def unique_disclosures(job, fields, rows, meta):
             raise RelayError("schema")
         check(job, positions, row)
         unique.setdefault(encode(row), row)
+    if job.name == "fund_div":
+        keys = {tuple(row[positions[k]] for k in meta["key"]) for row in unique.values()}
+        if len(keys) != len(unique):
+            return rows
     return list(unique.values())
 
 

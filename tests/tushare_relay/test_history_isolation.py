@@ -204,3 +204,23 @@ def test_repurchase_range_uses_raw_offsets_after_dedup():
     assert buckets == {days[0]: [first], days[1]: [second]}
     assert pages == 3
     assert [call.args[1]["offset"] for call in client.fetch.call_args_list] == [0, 2, 3]
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_fund_div_only_repairs_exact_repeats_with_unique_disclosure_keys(tmp_path, conflict):
+    day = "20260106"
+    api = "fund_div"
+    meta = supplement.catalog()[api]
+    job = Job(api, day, {"ann_date": day})
+    fields = list(meta["columns"])
+    values = dict(ts_code="000001.OF", ann_date=day, base_date="20251231", div_proc="实施")
+    row = [values.get(k) for k in fields]
+    other = row.copy()
+    other[fields.index("div_cash" if conflict else "ts_code")] = 1 if conflict else "000002.OF"
+    client = SimpleNamespace(fast_history=True, fetch=Mock(return_value=(fields, [row, row, other], False)))
+    pending = pool.PendingPartition(job)
+    pool.fetch_partition(pending, client, job, meta)
+    with closing(Store(tmp_path)) as store:
+        assert pending.commit(store) == ("quarantine_duplicate" if conflict else "ok")
+        assert bool(store.published(job)) == (not conflict)
+        assert store.db.execute("SELECT n FROM events WHERE state='quarantine_duplicate'").fetchone() == (3,)
