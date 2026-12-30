@@ -442,6 +442,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
     guard = HistoryGuard(client, store.root, control, deadline, report)
     denied = set()
     replanned = set()
+    financial_transients = 0
     rejected_days = Counter()
     client.before_reserve = guard.before_reserve
     guard.check()
@@ -488,7 +489,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                 denied.add(name)
                 report["blocked"][name] = exc.kind
                 report["outcomes"][exc.kind] += 1
-                if report["outcomes"][exc.kind] >= 3:
+                if report["outcomes"][exc.kind] - financial_transients >= 3:
                     return exc.kind
                 continue
         else:
@@ -512,7 +513,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                 # in the range planner, even if this day had no source rows.
                 sequence.width = 12
             if state in STOP or (state == "transient" and
-                                 (targets is None or report["outcomes"]["transient"] >= 3)):
+                                 (targets is None or report["outcomes"]["transient"] - financial_transients >= 3)):
                 return state
             if state == "transient" and name not in replanned:
                 # The failed day is on its own backoff. Preserve this API's
@@ -565,6 +566,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                         sequence.financial.errors += 1
                         count += 1
                         report["outcomes"][state] += 1
+                        financial_transients += 1
                         if sequence.financial.errors >= 3:
                             denied.add(job.name)
                         elif sequence.financial.split(req):
@@ -663,7 +665,9 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                 history_lanes.checkpoint(control / "history.json", report)
                 if limit and sum(report["outcomes"].values()) >= limit:
                     return "limited"
-                if report["outcomes"]["transient"] >= 3:
+                # Retain the original lane-wide cap for non-financial failures.
+                # Earlier issuer retries are bounded separately by the planner.
+                if report["outcomes"]["transient"] - financial_transients >= 3:
                     return "transient"
         if not count:
             return "deferred"
