@@ -857,3 +857,23 @@ def test_us_statement_priority_keeps_every_pending_issuer(tmp_path, monkeypatch,
         assert [span[0] for span in spans[:8]] == [*symbols[:7], "AAA"]
         assert sorted(spans) == stocks
         assert fh.pending(store.db, api, END) == stocks
+
+
+def test_rewards_dedup_preserves_distinct_contracts_and_offsets(tmp_path, monkeypatch):
+    api = "stk_rewards"
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, [(A, "20250601", "99991231")])
+        req = queue.next()
+        fields = ["ts_code", "ann_date", "end_date", "name", "title", "reward", "hold_vol"]
+        original = [A, "20260302", "20251231", "李", "董事", 10, 1]
+        changed = original[:-2] + [12, 1]
+        guard = Mock(fast_history=True)
+        guard.fetch.side_effect = [(fields, [original, original, changed], True),
+                                   (fields, [[A, "20260302", "20250930", "李", "董事", 8, 1]], False)]
+        fh.execute(store, guard, req, CAT[api], queue, {})
+        frame = read_range(api, "20250601", "20260108", A, root=store.root)
+        assert sorted(frame.reward) == [8, 10, 12]
+        assert guard.fetch.call_args_list[1].args[1]["offset"] == 3
+        guard.fetch.side_effect = [(fields, [original, original], True), (fields, [original], False)]
+        with pytest.raises(h.RelayError, match="page_overlap"):
+            fh.supplement.collect(guard, req, CAT[api])

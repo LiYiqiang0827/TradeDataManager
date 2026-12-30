@@ -546,7 +546,10 @@ def collect(client, req, meta, max_pages=400, *, store=None):
         disclosures = (job.name in {"repurchase", "pledge_detail"} and not job.variant
                        and req.kind == "history_range" and req.key == "ann_date"
                        and {"ts_code", "ann_date"} <= pos.keys())
-        dedup = (holdings or disclosures) and set(meta["columns"]) <= pos.keys()
+        rewards = (financial and job.name == "stk_rewards" and req.key == "end_date"
+                   and set(job.params) == {"ts_code"}
+                   and {"ts_code", "ann_date", "end_date", "name", "title", "reward", "hold_vol"} <= pos.keys())
+        dedup = (holdings or disclosures or rewards) and set(meta["columns"]) <= pos.keys()
         page_seen = set()
         for row in rows:
             if len(row) != len(cols):
