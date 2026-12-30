@@ -94,3 +94,37 @@ def test_parallel_snapshot_keeps_both_results_on_coordinator(tmp_path):
             ("quarantine_duplicate", 2), ("ok", 1)]
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("failure", [None, "different", "missing", "tail", "conflict"])
+def test_futures_duplicate_requires_full_projection_and_verified_universe(tmp_path, failure):
+    api = "fut_daily"
+    meta = catalog()[api]
+    cols = list(meta["columns"])
+    fields = [k for k in cols if k != "delv_settle"]
+    job = s.Job(api, DAY, {"trade_date": DAY})
+    def row(code):
+        values = {"trade_date": DAY, "ts_code": code}
+        return [values.get(k, 1) for k in cols]
+    raw = [row("A"), row("A"), row("B")]
+    first = [[r[cols.index(k)] for k in fields] for r in raw]
+    if failure == "different":
+        raw[-1][cols.index("close")] = 2
+    if failure == "conflict":
+        raw[0][cols.index("delv_settle")] = 2
+    client = Mock(fast_history=False)
+    client.fetch.side_effect = [(fields, first, False), (cols, raw, failure == "tail")]
+    store = s.Store(tmp_path)
+    try:
+        prior = [["A"], ["B"]] if failure != "missing" else [["A"], ["B"], ["C"]]
+        store.save(s.Job(api, "20260529", {}), ["ts_code"], prior, 1)
+        state = s.fetch_partition(store, client, job, meta)
+        if failure:
+            assert state == "quarantine_duplicate"
+            assert not store.published(job)
+        else:
+            assert state == "ok"
+            assert store.published(job)[0] == 2
+            assert list(s.read(api, DAY, root=tmp_path).columns) == cols
+    finally:
+        store.close()

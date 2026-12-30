@@ -585,6 +585,10 @@ def fetch_partition(store, client, job, meta, *, max_pages=400, review_empty=Fal
         return store.isolate(job, columns, rows, i + 1, "page_overlap")
     if collision or cross_page:
         state = store.isolate(job, columns, rows, i + 1, "duplicate")
+        if (job.name == "fut_daily" and not job.variant and job.params == {"trade_date": job.day}
+                and not getattr(client, "fast_history", False)):
+            from .verified_snapshots import recheck_futures
+            return recheck_futures(store, client, job, meta, columns, rows, i + 1)
         if collision and not cross_page and i == 0:
             unique = unique_disclosures(job, columns, rows, meta)
             if len(unique) < len(rows):
