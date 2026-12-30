@@ -157,7 +157,15 @@ async function refresh(){
   if(res.status===202){
    $("sync").textContent="正在汇总 · 5 秒刷新";
    $("warning").hidden=false;
-   $("warning").textContent=data?"正在重新核对历史记录，暂时显示上次结果。":"正在汇总历史记录，完成后自动显示。";
+   const live=await res.json();
+   $("warning").textContent=data?"正在重新核对历史记录，暂时显示上次结果。":"正在核对历史记录，以下是近一分钟的请求和返回量。";
+   if(!data && live.lanes){
+    $("sync").textContent="实时请求 · "+time(live.time).slice(-8);
+    $("sub").textContent=fmt(live.calls)+" 次请求　·　收到 "+fmt(live.received)+" 行　·　最近断点 "+time(live.last);
+    $("active").classList.add("parallel");
+    $("active").innerHTML='<div class="laneGrid dense">'+live.lanes.map(l=>
+     '<div class="lane"><strong>'+esc(l.api)+'</strong><small>'+esc(l.group)+'　'+esc(date(l.day))+'</small><small>'+fmt(l.calls)+' 次　·　返回 '+fmt(l.received)+' 行</small></div>').join("")+'</div>';
+   }
    return;
   }
   if(!res.ok)throw Error();

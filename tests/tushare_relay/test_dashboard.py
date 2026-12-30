@@ -482,3 +482,23 @@ def test_cold_dashboard_streams_current_publications_only(tmp_path):
         assert index.errors[job.id][0] == "empty"
         index.refresh(store.db)
         assert index.published.totals["stock_st"][:2] == [3, 2]
+
+
+def test_preparing_reports_only_active_lanes_and_raw_activity(tmp_path, monkeypatch):
+    monkeypatch.setattr(d, "is_running", lambda *_: True)
+    (tmp_path / "history.json").write_text(json.dumps({"lanes": [
+        {"api": "us_income", "state": "running", "active": ["us_income", "20260105", "A"]},
+        {"api": "us_cashflow", "state": "done"}]}))
+    with closing(sqlite3.connect(tmp_path / "relay_quota.sqlite3")) as db, db:
+        db.execute("CREATE TABLE calls(at, api, pool)")
+        db.execute("CREATE TABLE history_pages(at, api, n)")
+        now = datetime.now(d.CST).timestamp()
+        db.executemany("INSERT INTO calls VALUES(?,?,?)", [
+            (now, "us_income", "supplement"), (now, "us_income", "regular"),
+            (now - 65, "us_income", "supplement")])
+        db.execute("INSERT INTO history_pages VALUES(?,?,?)", (now, "us_income", 15))
+    live = d.preparing(tmp_path)
+    assert live["preparing"] and (live["calls"], live["received"]) == (1, 15)
+    assert [lane["api"] for lane in live["lanes"]] == ["us_income"]
+    assert live["lanes"][0]["day"] == "20260105"
+    assert "groups" not in live and "published" not in live

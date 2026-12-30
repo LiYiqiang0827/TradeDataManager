@@ -618,6 +618,27 @@ class StatusCache:
         return future.result() if wait([future], timeout=timeout).done else None
 
 
+def preparing(control=CONTROL):
+    """Serve live HTTP activity while the full catalog is being verified."""
+    now = datetime.now(CST)
+    status = load(control / "history.json")
+    active = is_running(control, "history.lock")
+    lanes = {lane["api"]: lane for lane in status.get("lanes", [status])
+             if active and lane.get("state") == "running" and lane.get("api") in NAMES}
+    with read_db(control / "relay_quota.sqlite3") as ledger:
+        calls = dict(ledger.execute(
+            "SELECT api,count(*) FROM calls WHERE pool='supplement' AND at>? AND at<=? GROUP BY api",
+            (now.timestamp() - 60, now.timestamp())))
+        pages = dict(ledger.execute(
+            "SELECT api,sum(n) FROM history_pages WHERE at>? AND at<=? GROUP BY api",
+            (now.timestamp() - 60, now.timestamp())))
+    return dict(preparing=True, time=now.isoformat(), last=status.get("at"),
+                calls=sum(calls.values()), received=sum(pages.values()),
+                lanes=[dict(api=name, calls=calls.get(name, 0), received=pages.get(name, 0),
+                            group=title, day=(lanes[name].get("active") or ["", ""])[1])
+                       for title, names in GROUPS for name in names.split() if name in lanes])
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -631,7 +652,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data = self.server.status.get()
                 if data is None:
-                    code, data = 202, b'{"preparing":true}'
+                    code = 202
+                    try:
+                        data = json.dumps(preparing(), ensure_ascii=False).encode()
+                    except (OSError, sqlite3.Error, KeyError, IndexError):
+                        data = b'{"preparing":true}'
             except Exception:
                 return self.send_error(503)
             mime = "application/json"
