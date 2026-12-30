@@ -1,7 +1,7 @@
 """Loopback-only, read-only monitor of the ordered relay history catalog."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -133,30 +133,33 @@ class Publications:
                 SELECT h.rowid,e.api,e.day,e.variant,e.n,e.checked_at FROM heads h
                 JOIN events e ON e.id=h.event_id WHERE h.rowid>? ORDER BY h.rowid""", (self.cursor,)):
             self.cursor = cursor
-            if name not in META and name not in replay.RULES:
-                continue
-            if stamp >= since:
-                speed = self.recent.setdefault((name, stamp), [0, 0])
-                speed[0] += n
-                speed[1] += 1
-            if day < "2015" or var.lower().startswith(("manual-", "extra-")):
-                continue
-            total = self.totals.setdefault(name, [0, 0, "", ""])
-            total[0] += n
-            total[1] += 1
-            if day not in bits:
-                bits[day] = 1 << len(bits)
-            key = name, var
-            self.days[key] = self.days.get(key, 0) | bits[day]
-            if n:
-                if var:
-                    self.scoped[name] = max(stamp, self.scoped.get(name, ""))
-                self.positive[key] = self.positive.get(key, 0) | bits[day]
-                if not total[2] or day < total[2]:
-                    total[2] = day
-                if day > total[3]:
-                    total[3] = day
+            self.add(bits, name, day, var, n, stamp)
         self.count = count
+
+    def add(self, bits, name, day, var, n, stamp):
+        if name not in META and name not in replay.RULES:
+            return
+        if stamp >= self.since:
+            speed = self.recent.setdefault((name, stamp), [0, 0])
+            speed[0] += n
+            speed[1] += 1
+        if day < "2015" or var.lower().startswith(("manual-", "extra-")):
+            return
+        total = self.totals.setdefault(name, [0, 0, "", ""])
+        total[0] += n
+        total[1] += 1
+        if day not in bits:
+            bits[day] = 1 << len(bits)
+        key = name, var
+        self.days[key] = self.days.get(key, 0) | bits[day]
+        if n:
+            if var:
+                self.scoped[name] = max(stamp, self.scoped.get(name, ""))
+            self.positive[key] = self.positive.get(key, 0) | bits[day]
+            if not total[2] or day < total[2]:
+                total[2] = day
+            if day > total[3]:
+                total[3] = day
 
     def apply(self, index, rows, goals):
         for name, (n, count, first, last) in self.totals.items():
@@ -205,9 +208,24 @@ class EventIndex:
         self.identity = identity
         cursor = self.tail[0] if self.tail else 0
         try:
-            for event in db.execute(f"SELECT {columns} FROM events WHERE id>? ORDER BY id", (cursor,)):
-                _, name, day, var, state, at = event
-                self.tail = tuple(event)
+            # A cold build can stream both tables once. Random lookups from
+            # millions of heads into the larger events table stall the UI.
+            accepted = None
+            clock = now or datetime.now(CST)
+            if not cursor:
+                accepted = defaultdict(lambda: bytearray(8192))
+                self.published.since = (clock - timedelta(hours=1)).isoformat()
+                for rowid, event_id in db.execute("SELECT rowid,event_id FROM heads ORDER BY rowid"):
+                    self.published.cursor = rowid
+                    self.published.count += 1
+                    if event_id is not None:
+                        accepted[event_id >> 13][event_id & 8191] = 1
+            projection = columns + ",n" if accepted is not None else columns
+            for event in db.execute(f"SELECT {projection} FROM events WHERE id>? ORDER BY id", (cursor,)):
+                event_id, name, day, var, state, at = event[:6]
+                self.tail = tuple(event[:6])
+                if accepted is not None and accepted[event_id >> 13][event_id & 8191]:
+                    self.published.add(self.bits, name, day, var, event[6], at)
                 if day < "2015" or var.lower().startswith(("manual-", "extra-")):
                     continue
                 self.last[name] = max(at, self.last.get(name, ""))
@@ -228,7 +246,8 @@ class EventIndex:
                     self.errors.pop(key, None)
                 else:
                     self.errors[key] = state, at
-            self.published.refresh(db, self.bits, now or datetime.now(CST))
+            if accepted is None:
+                self.published.refresh(db, self.bits, clock)
         except Exception:
             self.__init__()
             raise

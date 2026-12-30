@@ -463,3 +463,22 @@ def test_reviews_match_one_response_without_adding_coverage(tmp_path):
         store.save(job, ["trade_date"], [[day]], 1)
         assert row()["hits"] == 1 and not row()["errors"]
     assert d.review_index({"items": [{"status": "已覆盖", "events": [1]}]}) == {}
+
+
+def test_cold_dashboard_streams_current_publications_only(tmp_path):
+    with closing(Store(tmp_path)) as store:
+        job = Job("stock_st", "20260105", {}, "a")
+        store.save(job, ["x"], [[1]], 1)
+        store.save(job, ["x"], [[1], [2]], 1)
+        store.record(job, "empty")
+        store.save(Job("stock_st", "20260106", {}, "b"), ["x"], [[3]], 1)
+        trace = []
+        store.db.set_trace_callback(trace.append)
+        index = d.EventIndex()
+        index.refresh(store.db)
+        assert index.published.totals["stock_st"] == [3, 2, "20260105", "20260106"]
+        assert index.published.count == 2
+        assert not any("JOIN events" in q or "count(*) FROM heads" in q for q in trace)
+        assert index.errors[job.id][0] == "empty"
+        index.refresh(store.db)
+        assert index.published.totals["stock_st"][:2] == [3, 2]
