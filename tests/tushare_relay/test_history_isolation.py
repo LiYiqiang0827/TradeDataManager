@@ -136,3 +136,68 @@ def test_member_quarantine_yields_to_next_day(tmp_path, monkeypatch, api, reason
         assert h.run(store, SimpleNamespace(fast_history=True), tmp_path, report,
                      limit=2, ordered=True, targets=iter(())) == "limited"
         assert report["outcomes"] == {reason: 1, "ok": 1}
+
+
+@pytest.mark.parametrize("api", ["pledge_detail", "repurchase"])
+def test_disclosure_dedup_preserves_distinct_events_and_raw_evidence(tmp_path, api):
+    day = "20260106"
+    job = Job(api, day, {"ann_date": day})
+    meta = supplement.catalog()[api]
+    fields = list(meta["columns"])
+    row = [None] * len(fields)
+    row[fields.index("ann_date")] = day
+    row[fields.index("ts_code")] = "000001.SZ"
+    changed = row.copy()
+    changed[-1] = 0
+    client = SimpleNamespace(fast_history=True, fetch=Mock(return_value=(fields, [row, changed, row], False)))
+    pending = pool.PendingPartition(job)
+    pool.fetch_partition(pending, client, job, meta)
+    with closing(Store(tmp_path)) as store:
+        assert pending.commit(store) == "ok"
+        assert store.db.execute("SELECT state,n FROM events ORDER BY id").fetchall() == [
+            ("quarantine_duplicate", 3), ("ok", 2)
+        ]
+
+
+def test_holdings_dedup_counts_raw_offsets_and_rejects_conflicts():
+    api = "ccass_hold"
+    day = "20260106"
+    req = supplement.build_request(api, supplement.SPECS[api], (day,))
+    meta = supplement.catalog()[api]
+    fields = ["trade_date", "ts_code", "name", "shareholding", "hold_nums", "hold_ratio"]
+    first = [day, "00001.HK", "A", 100, 2, 0.5]
+    other = [day, "00002.HK", "B", 200, 3, 0.8]
+    client = SimpleNamespace(fast_history=True, fetch=Mock(side_effect=[
+        (fields, [first, first], True), (fields, [other], False)
+    ]))
+    _, buckets, pages = supplement.collect(client, req, meta)
+    assert buckets[day] == [first, other]
+    assert pages == 2
+    assert client.fetch.call_args.args[1]["offset"] == 2
+    client.fetch.side_effect = [(fields, [first, first, [day, "00001.HK", "B", 100, 2, 0.5]], False)]
+    with pytest.raises(supplement.DuplicateHoldingsPage):
+        supplement.collect(client, req, meta)
+    client.fetch.side_effect = [(fields, [first, first], True), (fields, [first], False)]
+    with pytest.raises(transport.RelayError, match="page_overlap"):
+        supplement.collect(client, req, meta)
+
+
+def test_repurchase_range_uses_raw_offsets_after_dedup():
+    api = "repurchase"
+    days = ("20260106", "20260105")
+    job = Job(api, days[0], {"start_date": days[1], "end_date": days[0]})
+    req = supplement.Request(job, "ann_date", days, "history_range")
+    meta = supplement.catalog()[api]
+    fields = list(meta["columns"])
+    first = [None] * len(fields)
+    first[fields.index("ann_date")] = days[0]
+    first[fields.index("ts_code")] = "000001.SZ"
+    second = first.copy()
+    second[fields.index("ann_date")] = days[1]
+    client = SimpleNamespace(fast_history=True, fetch=Mock(side_effect=[
+        (fields, [first, first], True), (fields, [second], False), (fields, [], False)
+    ]))
+    _, buckets, pages = supplement.collect(client, req, meta)
+    assert buckets == {days[0]: [first], days[1]: [second]}
+    assert pages == 3
+    assert [call.args[1]["offset"] for call in client.fetch.call_args_list] == [0, 2, 3]

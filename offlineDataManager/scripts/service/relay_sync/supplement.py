@@ -481,6 +481,7 @@ def collect(client, req, meta, max_pages=400, *, store=None):
         # Request the version and other key fields first, retaining the full projection.
         requested = ",".join(dict.fromkeys([*meta["key"], *meta["columns"]]))
     seen = set()
+    offset = 0
     buckets = defaultdict(list)
     more = False
     live = req.kind == "realtime_no_history"
@@ -499,7 +500,7 @@ def collect(client, req, meta, max_pages=400, *, store=None):
             cols, rows, hint = client.fetch(job.name, job.params, rpm=rpm, fields=requested)
         else:
             cols, rows, hint, size = page_limits.fetch_page(
-                client, job, requested, rpm, len(seen), size, default
+                client, job, requested, rpm, offset, size, default
             )
         if job.name in pinned and isinstance(client, ProgressGuard):
             # Before the HTTP call pages_seen counts completed pages only.
@@ -536,11 +537,24 @@ def collect(client, req, meta, max_pages=400, *, store=None):
                 raise RelayError("schema_order" if set(fields) == set(cols) else "schema_change")
             raise RelayError("schema")
         pos = {k: i for i, k in enumerate(fields)}
+        # Offsets count source records, including identical copies. Never
+        # accept an overlap with an earlier page as evidence of a complete day.
+        offset += len(rows)
+        holdings = (job.name == "ccass_hold" and not job.variant
+                    and req.dates == (job.day,) and job.params == {"trade_date": job.day}
+                    and {"trade_date", "ts_code", "name", "shareholding", "hold_nums", "hold_ratio"} <= pos.keys())
+        disclosures = (job.name in {"repurchase", "pledge_detail"} and not job.variant
+                       and req.kind == "history_range" and req.key == "ann_date"
+                       and {"ts_code", "ann_date"} <= pos.keys())
+        dedup = (holdings or disclosures) and set(meta["columns"]) <= pos.keys()
+        page_seen = set()
         for row in rows:
             if len(row) != len(cols):
                 raise RelayError("schema_width" if job.name in pinned else "schema")
             digest = hashlib.sha256(encode(row).encode()).digest()
             if digest in seen:
+                if dedup and digest in page_seen:
+                    continue
                 if (index == 0 and job.name == "ccass_hold" and not job.variant
                         and req.dates == (job.day,) and job.params == {"trade_date": job.day}
                         and getattr(client, "fast_history", False) is True
@@ -549,6 +563,8 @@ def collect(client, req, meta, max_pages=400, *, store=None):
                                 and r[pos["ts_code"]] for r in rows)):
                     raise DuplicateHoldingsPage(cols, rows)
                 raise RelayError("duplicate" if index == 0 else "page_overlap")
+            if dedup:
+                page_seen.add(digest)
             seen.add(digest)
             if len(seen) > 400000:
                 raise RelayError("row_limit")
@@ -606,6 +622,10 @@ def collect(client, req, meta, max_pages=400, *, store=None):
                 else:
                     day = raw
             buckets[day].append(row)
+        if (dedup and holdings and index == 0 and getattr(client, "fast_history", False) is True
+                and len({row[pos["ts_code"]] for row in rows}) != len(page_seen)):
+            # Preserve the original evidence when a code has distinct records.
+            raise DuplicateHoldingsPage(cols, rows)
         last_row = rows[-1]
         more = hint is True
         if not more and len(rows) < size:

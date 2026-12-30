@@ -22,6 +22,24 @@ def encode(v):
     return json.dumps(v, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
 
 
+def unique_disclosures(job, fields, rows, meta):
+    """Keep first occurrences only for complete, single-day disclosures."""
+    if (job.name not in {"pledge_detail", "repurchase"} or job.variant
+            or job.params != {"ann_date": job.day}
+            or not meta.get("columns") or not set(meta["columns"]) <= set(fields)
+            or len(fields) != len(set(fields))):
+        return rows
+    validate_fields(job, fields)
+    positions = {name: i for i, name in enumerate(fields)}
+    unique = {}
+    for row in rows:
+        if len(row) != len(fields) or not row[positions["ts_code"]]:
+            raise RelayError("schema")
+        check(job, positions, row)
+        unique.setdefault(encode(row), row)
+    return list(unique.values())
+
+
 @dataclass
 class Job:
     name: str
@@ -567,6 +585,10 @@ def fetch_partition(store, client, job, meta, *, max_pages=400, review_empty=Fal
         return store.isolate(job, columns, rows, i + 1, "page_overlap")
     if collision or cross_page:
         state = store.isolate(job, columns, rows, i + 1, "duplicate")
+        if collision and not cross_page and i == 0:
+            unique = unique_disclosures(job, columns, rows, meta)
+            if len(unique) < len(rows):
+                return store.save(job, columns, unique, 1)
         if (collision and not cross_page and not job.variant
                 and job.name in {"stk_holdernumber", "top10_holders", "top10_floatholders"}
                 and job.params == {"ann_date": job.day}):

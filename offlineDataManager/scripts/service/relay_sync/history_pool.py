@@ -7,7 +7,7 @@ from threading import Event
 
 from . import history_batch
 from .history_lanes import checkpoint
-from .store import fetch_partition, now
+from .store import encode, fetch_partition, now
 from .transport import RelayError
 
 
@@ -49,14 +49,18 @@ class PendingPartition:
         self.result = (action, args)
 
     def save(self, job, columns, rows, pages):
-        # A verified holder snapshot may have one raw isolation followed by
-        # exactly one accepted result. Keep both for the coordinator.
-        if (self.result and self.result[0] == "isolate" and job.id == self.job.id
-                and job.name in {"stk_holdernumber", "top10_holders", "top10_floatholders"}
-                and self.result[1][-1] == "duplicate" and columns == self.result[1][0]
-                and pages > self.result[1][2]):
-            self.original = self.result[1]
-            self.result = None
+        # Keep raw evidence alongside a verified snapshot or exact duplicate repair.
+        if self.result and self.result[0] == "isolate" and job.id == self.job.id:
+            original_fields, raw, original_pages, reason = self.result[1]
+            if reason == "duplicate" and columns == original_fields:
+                verified = (job.name in {"stk_holdernumber", "top10_holders", "top10_floatholders"}
+                            and pages > original_pages)
+                if job.name in {"pledge_detail", "repurchase"} and pages == original_pages == 1:
+                    distinct = set(map(encode, raw))
+                    verified = len(rows) == len(distinct) < len(raw) and set(map(encode, rows)) == distinct
+                if verified:
+                    self.original = self.result[1]
+                    self.result = None
         self._stage(job, "save", (columns, rows, pages))
 
     def record(self, job, state, *, pages):
