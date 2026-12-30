@@ -76,6 +76,9 @@ class Targets:
     """Give each feed a turn before returning to large incremental issuer queues."""
     # A blank batch still needs one check per issuer. Give other feeds a turn early.
     RECENT_TURN = 32
+    # Single-symbol adjustment calls can hold all remaining lanes for a pass.
+    # Yield once after durable windows so statement feeds can run in this pass.
+    ADJUSTED_TURN = 8
 
     def __init__(self):
         self._lock = Lock()
@@ -125,10 +128,20 @@ class Queue:
         self.sessions = {}
         self.connect_cuts = {}
         self.blanks = 0
+        self.adjusted_batches = 0
 
     def completed(self, name, state):
         if (not self.parallel or not isinstance(self.targets, Targets)
-                or name not in SPARSE_TURNS or not self.current or name != self.current[1]):
+                or not self.current or name != self.current[1]):
+            return
+        if name in financial_history.ADJUSTED_OVERSEAS:
+            if state in {"ok", "no_event"} and self.targets.recent_limit(name) is not None:
+                self.adjusted_batches += 1
+                if self.adjusted_batches >= self.targets.ADJUSTED_TURN:
+                    self.targets.later(self.current)
+                    self.current = None
+            return
+        if name not in SPARSE_TURNS:
             return
         self.blanks = self.blanks + 1 if state == "no_event" else 0
         if self.blanks == self.targets.RECENT_TURN and self.targets.recent_limit(name) is not None:
@@ -144,6 +157,7 @@ class Queue:
         while True:
             if not self.current:
                 self.blanks = 0
+                self.adjusted_batches = 0
                 self.current = next(self.targets, None)
                 self.bound = None
                 self.financial = None
