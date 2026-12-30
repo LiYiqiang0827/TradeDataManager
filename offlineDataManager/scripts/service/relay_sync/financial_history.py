@@ -27,7 +27,9 @@ WIDTH.update(dict.fromkeys(DAILY_PRICES | ADJUSTMENT_EVENTS, 1))
 WIDTH.update({name: 10 if name.startswith("hk_") else 5 for name in OVERSEAS})
 # Most symbols in the US income universe were absent from five-name
 # responses. Pack the initial scan more densely, keeping individual retries.
-WIDTH.update(hk_fina_indicator=48, us_fina_indicator=24, us_income=64)
+# For US indicators, the verified 48-issuer page matched two 24-issuer
+# reads after applying each issuer's own listing window.
+WIDTH.update(hk_fina_indicator=48, us_fina_indicator=48, us_income=64)
 # A 32-issuer check returned all previously published rows in five and seven
 # pages respectively. Keep single-issuer retries for omitted companies.
 WIDTH.update(us_balancesheet=32, us_cashflow=32)

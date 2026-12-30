@@ -877,3 +877,24 @@ def test_rewards_dedup_preserves_distinct_contracts_and_offsets(tmp_path, monkey
         guard.fetch.side_effect = [(fields, [original, original], True), (fields, [original], False)]
         with pytest.raises(h.RelayError, match="page_overlap"):
             fh.supplement.collect(guard, req, CAT[api])
+
+
+def test_us_indicator_wide_batch_preserves_each_listing_window(tmp_path, monkeypatch):
+    api = "us_fina_indicator"
+    codes = [f"S{i:03d}" for i in range(48)]
+    stocks = [(code, "20250101" if i < 24 else "20250601", "99991231")
+              for i, code in enumerate(codes)]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, stocks)
+        req = queue.next()
+        assert len(req.spans) == 48
+        fields = ["ts_code", "end_date", "value"]
+        rows = [[code, "20251231", i] for i, code in enumerate(codes)]
+        rows.append([codes[-1], "20250331", 8])
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = fields, rows, False
+        report = {}
+        fh.execute(store, guard, req, CAT[api], queue, report)
+        assert report["accepted_rows"] == 48
+        assert not store.published(Job(api, "20250331", {}, codes[-1]))
+        assert not fh.pending(store.db, api, END)
