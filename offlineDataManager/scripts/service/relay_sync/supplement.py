@@ -223,6 +223,8 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
                 return False
             # Single-day source collisions stay visible. Leave rechecks to
             # the review process and keep filling dates never requested.
+            if name == "factor_value" and previous[0] == "page_overlap":
+                return False
             if (name in {"ccass_hold", "fut_wsr", "stk_trend_kofia"}
                     and previous[0] in {"duplicate", "page_overlap"}):
                 return False
@@ -286,6 +288,8 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
         independent = (name in VARIANTS or (history_only and name in {
             "hk_hold", "ccass_hold", "fut_wsr", "stk_trend_kofia"}))
         independent = independent and state in {"duplicate", "page_overlap"}
+        if history_only and name == "factor_value" and state == "page_overlap":
+            independent = True
         if history_only and name == "ths_member" and state == "truncated":
             # A late empty page after a successful day blocks just that
             # partition. Two consecutive failures retain the API backoff.
