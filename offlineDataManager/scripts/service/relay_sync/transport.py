@@ -357,6 +357,17 @@ class Client:
                             wait = max(wait, last_tick + 5 - now)
                 # Avoid a full-speed burst from all lanes at cooldown expiry.
                 pool_rpm = self._rpm
+                if self._pool in ("supplement", "minute") and (self._db.parent / "recent_market").exists():
+                    # Leave room for both recent queues under the existing shared ceiling.
+                    # Release the reservation when a queue has been idle for a minute.
+                    active = {row[0] for row in db.execute(
+                        "SELECT DISTINCT pool FROM calls WHERE at>? AND pool IN ('auction','minute')",
+                        (now - 60,),
+                    )}
+                    if self._pool == "supplement" and active:
+                        pool_rpm = min(pool_rpm, 30 if len(active) == 2 else 60)
+                    elif self._pool == "minute" and "auction" in active:
+                        pool_rpm = min(pool_rpm, 45)
                 if parallel and last_gate and 0 <= now - last_gate[0] < 60:
                     pool_rpm = min(pool_rpm, 90)
                 ceilings = [

@@ -385,3 +385,22 @@ def test_recent_market_finishes_newest_day_before_older_samples(store):
     assert TJOB.id not in [job.id for job in jobs]
     bars, _ = bar_queue(store, dates, CLOCK, recent=True)
     assert [job.day for job in bars if job.name == "etf_auction"] == dates[::-1]
+
+
+def test_recent_market_reserves_capacity_only_while_both_queues_are_active(tmp_path, monkeypatch):
+    clock = [CLOCK.timestamp()]
+    monkeypatch.setattr(tr, "time", lambda: clock[0])
+    monkeypatch.setattr(tr, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    (tmp_path / "recent_market").touch()
+    client = tr.Client("https://example.invalid", "dummy", tmp_path, rpm=120, daily_cap=1000,
+                       supplement=True, fast_history=True)
+    try:
+        start = clock[0]
+        with client._transaction() as db:
+            db.executemany("INSERT INTO calls(at,api,pool) VALUES (?,?,?)",
+                           [(start - 5, "stk_mins", "minute"), (start - 5, TICK, "auction")]
+                           + [(start - 1, "daily", "supplement")] * 30)
+        client._reserve("daily", 120)
+        assert clock[0] == start + 55
+    finally:
+        client.close()
