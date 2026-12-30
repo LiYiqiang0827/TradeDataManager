@@ -44,6 +44,31 @@ def universe(store, day):
     return reference(store, source, part[1]) if part else {}
 
 
+@lru_cache(8)
+def opening_rows(store, digest):
+    fields, rows = unpack(digest, payload(store.db, "stk_auction_o", digest))
+    required = {"ts_code", "trade_date", "open", "high", "low", "close", "vwap", "vol", "amount"}
+    if not required <= set(fields) or len(set(fields)) != len(fields):
+        return {}
+    by_code = {r[fields.index("ts_code")]: dict(zip(fields, r)) for r in rows}
+    return by_code if len(by_code) == len(rows) else {}
+
+
+def matches_opening_price(store, job, target, price):
+    # Some summaries report cash / shares to five decimals. Require the
+    # independent opening bar to confirm the exact tick price and totals.
+    average, shares, cash = target
+    if not shares or not cash or not price or average != round(cash / shares, 5):
+        return False
+    part = store.published(Job("stk_auction_o", job.day, {}))
+    if not part:
+        return False
+    bar = opening_rows(store, part[1]).get(job.variant)
+    return bool(bar and bar["trade_date"] == job.day and bar["vol"] == shares
+                and bar["amount"] == cash and all(bar[k] == price for k in
+                                                  ("open", "high", "low", "close", "vwap")))
+
+
 def publish_ticks(store, job, fields, rows, pages, *, replay=False):
     col = {name: i for i, name in enumerate(fields)}
 
@@ -81,7 +106,8 @@ def publish_ticks(store, job, fields, rows, pages, *, replay=False):
     last = series[times[-1]]
     # The snapshots use whole lots and rounded yuan. Only tolerate an odd lot
     # when both price and the independently reported cash amount agree.
-    if target[0] != last[col["price"]]:
+    if target[0] != last[col["price"]] and not matches_opening_price(
+            store, job, target, last[col["price"]]):
         return isolate("terminal_price")
     if target[1] is not None:
         difference = abs(target[1] - float(last[col["volume"]]) * 100)
@@ -97,15 +123,15 @@ def publish_ticks(store, job, fields, rows, pages, *, replay=False):
 def restore(store, since=""):
     # Reuse original responses after a crash, a missing reference or a former duplicate quarantine.
     events = store.db.execute(
-        """SELECT e.day,e.variant,e.params,e.pages,e.digest FROM events e JOIN (
+        """SELECT e.day,e.variant,e.params,e.pages,e.digest,e.state FROM events e JOIN (
         SELECT max(id) id FROM events WHERE api=? AND day>=? AND variant NOT LIKE 'manual-%'
         GROUP BY day,variant) last USING(id)
-        WHERE e.state IN ('quarantine_duplicate','quarantine_reference','quarantine_terminal','raw_tick')
+        WHERE e.state IN ('quarantine_duplicate','quarantine_reference','quarantine_terminal','raw_tick','quarantine_terminal_price')
         ORDER BY e.day DESC LIMIT 200""",
         (TICK, since),
     ).fetchall()
     restored = 0
-    for day, code, params, pages, digest in events:
+    for day, code, params, pages, digest, state in events:
         job = next(dated_jobs(TICK, datetime.strptime(day, "%Y%m%d").date(), [code]))
         if job.params != json.loads(params) or code not in universe(store, day):
             continue
@@ -114,6 +140,10 @@ def restore(store, since=""):
         idx = {k: i for i, k in enumerate(fields)}
         for row in rows:
             check(job, idx, row)
+        if state == "quarantine_terminal_price":
+            last = max(rows, key=lambda r: r[idx["trade_time"]])
+            if not matches_opening_price(store, job, universe(store, day)[code], last[idx["price"]]):
+                continue
         if publish_ticks(store, job, fields, rows, pages, replay=True) == "ok":
             restored += 1
     return restored

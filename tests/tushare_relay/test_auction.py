@@ -404,3 +404,20 @@ def test_recent_market_reserves_capacity_only_while_both_queues_are_active(tmp_p
         assert clock[0] == start + 55
     finally:
         client.close()
+
+
+def test_opening_bar_confirms_exact_price_for_rounded_summary(store):
+    store.save(Job("stk_auction", DAY, {}), ["ts_code", "price", "vol", "amount"],
+               [[CODE, 7.40002, 17709, 131047]], 1)
+    rows = [snapshot(15), snapshot(25, 177, 131000)]
+    for row in rows:
+        row[2] = 7.4
+    assert put(store, rows) == "quarantine_terminal_price"
+    cols = "ts_code trade_date open close high low vwap vol amount".split()
+    bar = [CODE, DAY, 7.4, 7.4, 7.4, 7.4, 7.4, 17709, 131047]
+    store.save(Job("stk_auction_o", DAY, {}), cols, [bar], 1)
+    assert restore(store) == 1
+    assert read(*TJOB.id, root=store.root).price.tolist() == [7.4, 7.4]
+    rows[-1][2] = 7.41
+    assert put(store, rows) == "quarantine_terminal_price"
+    assert restore(store) == 0
