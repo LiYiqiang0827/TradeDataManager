@@ -373,3 +373,15 @@ def test_fresh_codes_and_cooldown_on_same_date(store):
     store.record(TJOB, "quarantine_session")
     jobs = list(schedule(store, [DAY], datetime.now(CST), {}))
     assert [j.variant for j in jobs] == ["000002.SZ", "000003.SZ"]
+
+
+def test_recent_market_finishes_newest_day_before_older_samples(store):
+    dates = ["20261223", "20261224", DAY]
+    for day in dates:
+        source(store, day, 3)
+    store.save(TJOB, COLS, [snapshot(15)], 1)
+    jobs = list(schedule(store, dates, CLOCK, {}, recent_only=True))
+    assert [job.day for job in jobs] == [DAY] * 2 + [dates[1]] * 3 + [dates[0]] * 3
+    assert TJOB.id not in [job.id for job in jobs]
+    bars, _ = bar_queue(store, dates, CLOCK, recent=True)
+    assert [job.day for job in bars if job.name == "etf_auction"] == dates[::-1]

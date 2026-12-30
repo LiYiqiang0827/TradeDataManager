@@ -380,3 +380,16 @@ def test_cross_year_cold_writes_request_fullfsync_before_insert(tmp_path, monkey
             assert "PRAGMA fullfsync=ON" in sql[:first_insert]
             assert "PRAGMA synchronous=FULL" in sql[:first_insert]
         assert m.read_minutes(code, *dates, root=tmp_path, control=tmp_path).values.tolist() == rows
+
+
+def test_recent_market_groups_new_days_and_excludes_old_windows(tmp_path):
+    with closing(m.catalog(tmp_path)) as db:
+        codes = {api: {"000001.SZ": ("19990101", "99991231")} for api in (m.STOCK, m.ETF)}
+        days = ["20251231", "20260105", "20261228", "20261229", "20261230"]
+        m.plan(db, days[:2], codes)
+        m.plan(db, days, codes, recent=True)
+        m.plan(db, days, codes, recent=True)
+        jobs = m.upcoming(db, True, 0, recent_only=True)
+        for api in codes:
+            assert [job[3:] for job in jobs if job[1] == api] == [
+                ("20261228", "20261230"), ("20260105", "20260105")]

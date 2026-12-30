@@ -29,6 +29,7 @@ TICK = TICK_API
 STOP = {"budget", "rate", "state", "deferred", "permission", "transient"}
 GOOD = {"ok", "no_event"}
 MIN_DISK = 15 * 1024**3
+RECENT_START = "20260101"
 
 
 def save_json(file, obj):
@@ -116,18 +117,21 @@ class Guard:
         return self.client.fetch(name, *args, **kwargs)
 
 
-def bar_queue(store, dates, clock):
+def bar_queue(store, dates, clock, *, recent=False):
+    # Only fetch the four small auction series, without materializing the
+    # full catalog's latest/published views for every scheduler invocation.
     seen = {
         (n, d): (s, at)
         for n, d, s, at in store.db.execute(
-            "SELECT api,day,state,checked_at FROM latest WHERE variant='' AND api IN (?,?,?,?)",
-            tuple(FIRST),
+            """SELECT e.api,e.day,e.state,e.checked_at FROM events e JOIN (
+            SELECT max(id) id FROM events WHERE variant='' AND api IN (?,?,?,?)
+            GROUP BY api,day) last USING(id)""", tuple(FIRST),
         )
     }
     done = {
         (n, d)
         for n, d in store.db.execute(
-            "SELECT api,day FROM published WHERE variant='' AND api IN (?,?,?,?)", tuple(FIRST)
+            "SELECT api,day FROM heads WHERE variant='' AND api IN (?,?,?,?)", tuple(FIRST)
         )
     }
     counts = {}
@@ -152,6 +156,8 @@ def bar_queue(store, dates, clock):
             if fresh:
                 order.append(fresh.pop(0))
         order.extend(retry[::-1])
+        if recent:
+            order.sort(reverse=True)
         jobs = [Job(name, d, {"trade_date": d}) for d in order]
         early = [d for d in dates if d < first]
         # Even before the first observed non-empty date, ask once for each session.
@@ -179,7 +185,7 @@ def bar_queue(store, dates, clock):
 
 
 def run_bars(store, dates, client, meta, report, checkpoint):
-    jobs, counts = bar_queue(store, dates, datetime.now(CST))
+    jobs, counts = bar_queue(store, dates, datetime.now(CST), recent=report.get("recent", False))
     report.update(coverage=counts, queued=len(jobs))
     checkpoint()
     failures = Counter()
@@ -272,6 +278,9 @@ def main():
                 client.check()
                 dates = sessions(control, cutoff, client)
                 report["history_end"] = history_end(store, dates)
+                if (control / "recent_market").exists():
+                    report["recent"] = True
+                    dates = [day for day in dates if day >= RECENT_START]
                 if args.action == "ticks":
                     from .auction_ticks import run_ticks
 

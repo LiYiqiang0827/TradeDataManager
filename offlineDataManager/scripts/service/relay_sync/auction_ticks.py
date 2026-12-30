@@ -94,13 +94,15 @@ def publish_ticks(store, job, fields, rows, pages, *, replay=False):
     return store.save(job, fields + ["repeat_count"], [series[t] + [repeats[t]] for t in times], pages)
 
 
-def restore(store):
+def restore(store, since=""):
     # Reuse original responses after a crash, a missing reference or a former duplicate quarantine.
     events = store.db.execute(
-        """SELECT day,variant,params,pages,digest FROM latest
-        WHERE api=? AND state IN ('quarantine_duplicate','quarantine_reference','quarantine_terminal','raw_tick')
-        AND variant NOT LIKE 'manual-%' LIMIT 200""",
-        (TICK,),
+        """SELECT e.day,e.variant,e.params,e.pages,e.digest FROM events e JOIN (
+        SELECT max(id) id FROM events WHERE api=? AND day>=? AND variant NOT LIKE 'manual-%'
+        GROUP BY day,variant) last USING(id)
+        WHERE e.state IN ('quarantine_duplicate','quarantine_reference','quarantine_terminal','raw_tick')
+        ORDER BY e.day DESC LIMIT 200""",
+        (TICK, since),
     ).fetchall()
     restored = 0
     for day, code, params, pages, digest in events:
@@ -180,12 +182,12 @@ def pending(store, days, probes, clock):
                     store.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, signature))
 
 
-def schedule(store, dates, clock, coverage):
+def schedule(store, dates, clock, coverage, *, recent_only=False):
     sources = {
         d: n
         for d, n, api in store.db.execute(
-            """SELECT day,n,api FROM published WHERE variant=''
-        AND api IN ('stk_auction','stk_auction_o') ORDER BY api DESC"""
+            """SELECT h.day,e.n,h.api FROM heads h JOIN events e ON e.id=h.event_id
+        WHERE h.variant='' AND h.api IN ('stk_auction','stk_auction_o') ORDER BY h.api DESC"""
         )
         if api == "stk_auction" or d < FIRST["stk_auction"]
     }
@@ -224,6 +226,12 @@ def schedule(store, dates, clock, coverage):
     history = pending(store, [d for d in backlog if d not in retry_days], False, clock)
     probe = pending(store, unknown, True, clock)
     retry = pending(store, revisits, False, clock)
+    if recent_only:
+        # Finish each day's unattempted securities before moving backwards.
+        # Revisit isolated snapshots separately so they cannot stall the queue.
+        yield from pending(store, [d for d in active if d not in retry_days], False, clock)
+        yield from retry
+        return
     # Retain the priority for fresh daily data. When only history and
     # retries remain, spend at most one slot in five on retry dates.
     lanes = [live, live, history, live, live, live, probe, live, live, live]
@@ -239,10 +247,11 @@ def schedule(store, dates, clock, coverage):
 
 
 def run_ticks(store, dates, client, meta, report, checkpoint):
-    report["restored"] = restore(store)
+    report["restored"] = restore(store, dates[0] if dates and report.get("recent") else "")
     coverage = report["coverage"] = {}
     failures = 0
-    for job in schedule(store, dates, datetime.now(CST), coverage):
+    for job in schedule(store, dates, datetime.now(CST), coverage,
+                        recent_only=report.get("recent", False)):
         if "last" not in report:
             checkpoint()
         try:

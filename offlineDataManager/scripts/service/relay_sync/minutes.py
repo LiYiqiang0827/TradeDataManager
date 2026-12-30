@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 import fcntl, hashlib, json, os, re, shutil, sqlite3, threading, time
-from .auction import BASE, credentials, outside_daily, save_json, sessions
+from .auction import BASE, RECENT_START, credentials, outside_daily, save_json, sessions
 from .monitor import is_running, read_db
 from .store import CST, now, read
 from .transport import Client, MINUTE_CAP, MINUTE_RPM, MINUTE_APIS, RelayError
@@ -20,7 +20,7 @@ CLOCKS = {f"{m//60:02}:{m%60:02}:00" for m in [*range(570, 691), *range(781, 901
 STANDARD = CLOCKS - {"09:30:00"}
 BJ_EXTENDED = {f"15:{minute:02}:00" for minute in range(1, 31)}
 BJ_CLOCKS = CLOCKS | BJ_EXTENDED
-CUT = "20260101"
+CUT = RECENT_START
 GIB = 1024**3
 
 
@@ -153,12 +153,12 @@ def universe(offline, *, confirmed_ends=None, named_etfs=None):
     return {STOCK: stocks, ETF: etfs}
 
 
-def plan(db, dates, lists):
+def plan(db, dates, lists, *, recent=False):
     last = db.execute("SELECT max(end) FROM plan").fetchone()[0]
     todo = [d for d in dates if not last or d > last]
     if not todo:
         return
-    spans = list(windows(todo)) if not last else [(d, d) for d in todo]
+    spans = list(windows(todo)) if not last or recent else [(d, d) for d in todo]
     # Alternate newest and earliest blocks within each asset. New trading days always win.
     with db:
         for i, (lo, hi) in enumerate(spans):
@@ -583,9 +583,10 @@ def mix_priority(regular, preferred):
     return list(chosen.values())
 
 
-def upcoming(db, online, clock, denied=(), weight=4, check_etf_bounds=False, prefer_recent=False):
+def upcoming(db, online, clock, denied=(), weight=4, check_etf_bounds=False, prefer_recent=False,
+             recent_only=False):
     # Recent daily jobs retain their ordering within each API.
-    clause = "" if online else " AND lo>='20260101'"
+    clause = "" if online and not recent_only else f" AND lo>='{CUT}'"
     groups = {}
     for api in MINUTE_APIS:
         if api in denied:
@@ -595,6 +596,12 @@ def upcoming(db, online, clock, denied=(), weight=4, check_etf_bounds=False, pre
         if api == ETF and check_etf_bounds:
             eligible = " AND NOT (state IN ('pending','empty') AND after_etf_delist(code,lo))"
         ready = " AND state!='ok' AND attempts<3 AND retry<=?" + clause + eligible
+        if recent_only:
+            groups[api] = db.execute(
+                "SELECT id,api,code,lo,hi FROM jobs WHERE api=?" + ready
+                + " ORDER BY hi DESC,priority,id LIMIT 100", (api, clock)
+            ).fetchall()
+            continue
         regular = db.execute(
             "SELECT id,api,code,lo,hi,coalesce(priority,0) FROM jobs WHERE api=?" + ready
             + " ORDER BY priority,id LIMIT 100", (api, clock)
@@ -626,7 +633,8 @@ def worker(root, control, db, dates, report, checkpoint, confirmed_ends=None, na
     if confirmed_ends:
         report["after_etf_delist"] = register_etf_bounds(db, confirmed_ends)
     valid = set(dates)
-    if named_etfs is not None:
+    recent_only = report.get("recent", False)
+    if named_etfs is not None and not recent_only:
         prepare_priority(db, named_etfs)
         report["priority_etfs"] = len(named_etfs)
     until = time.monotonic() + 90 * 60
@@ -687,7 +695,7 @@ def worker(root, control, db, dates, report, checkpoint, confirmed_ends=None, na
                         busy = {item[0] for item in pending.values()}
                         weight = report["stocks_per_etf"] = stock_weight(control)
                         jobs = upcoming(db, online, time.time(), denied, weight,
-                                        bool(confirmed_ends), named_etfs is not None)
+                                        bool(confirmed_ends), named_etfs is not None, recent_only)
                         queue = iter([item for item in jobs if item[0] not in busy])
                         job = next(queue, None)
                         if job is None:
@@ -801,12 +809,16 @@ def main():
                 )
             ) as calendar:
                 dates = sessions(control, cutoff, calendar)
-                report["migrated"] = migrate(db, root, control, dates)
+                report["recent"] = (control / "recent_market").exists()
+                if report["recent"]:
+                    dates = [day for day in dates if day >= CUT]
+                else:
+                    report["migrated"] = migrate(db, root, control, dates)
                 confirmed_ends = {}
                 named_etfs = set()
                 symbols = universe(offline, confirmed_ends=confirmed_ends, named_etfs=named_etfs)
                 if db.execute("SELECT max(end) FROM plan").fetchone()[0] != dates[-1]:
-                    plan(db, dates, symbols)
+                    plan(db, dates, symbols, recent=report["recent"])
                 report.update(state="running", latest=dates[-1])
                 report["state"] = worker(root, control, db, dates, report, checkpoint, confirmed_ends, named_etfs)
         except RelayError as e:
