@@ -558,6 +558,19 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                     state = exc.kind
                     if state in STOP:
                         return state
+                    if financial and parallel and state == "transient":
+                        # A failed issuer window must not retire the whole lane.
+                        # The ledger still enforces shared cooldowns and quota.
+                        financial_history.note_failure(store, req, state, report)
+                        sequence.financial.errors += 1
+                        count += 1
+                        report["outcomes"][state] += 1
+                        if sequence.financial.errors >= 3:
+                            denied.add(job.name)
+                        elif sequence.financial.split(req):
+                            report["range_retry"] = state
+                        history_lanes.checkpoint(control / "history.json", report)
+                        continue
                     if financial and state not in {"permission", "transient", "state"}:
                         if sequence.financial.split(req):
                             report.update(range_retry=state, active=None)
