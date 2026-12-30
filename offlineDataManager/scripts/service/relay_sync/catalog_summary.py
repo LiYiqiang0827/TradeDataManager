@@ -12,6 +12,14 @@ class Summary:
     blocked: list = field(default_factory=list)
 
 
+def accepted_heads(db):
+    """Mark current event IDs in sparse blocks without random event lookups."""
+    flags = defaultdict(lambda: bytearray(8192))
+    for (event_id,) in db.execute("SELECT event_id FROM heads WHERE event_id IS NOT NULL"):
+        flags[event_id >> 13][event_id & 8191] = 1
+    return flags
+
+
 def summarize(db, *, inventory=False):
     """Caller holds a read transaction. No payload reads or temporary sorts.
 
@@ -20,9 +28,7 @@ def summarize(db, *, inventory=False):
     millions of partition keys, including when the first ID is large.
     """
     accepted, latest = 1, 2
-    flags = defaultdict(lambda: bytearray(8192))
-    for (i,) in db.execute("SELECT event_id FROM heads WHERE event_id IS NOT NULL"):
-        flags[i >> 13][i & 8191] = accepted
+    flags = accepted_heads(db)
     # The events_key index covers grouping and max(id).
     for (i,) in db.execute("SELECT max(id) FROM events GROUP BY api,day,variant"):
         flags[i >> 13][i & 8191] |= latest

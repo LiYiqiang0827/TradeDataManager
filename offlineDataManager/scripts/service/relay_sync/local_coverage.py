@@ -9,6 +9,7 @@ import json
 from coreClient.history_reader import connect_readonly
 from . import archive, staging
 from .auction import save_json
+from .catalog_summary import accepted_heads
 from .monitor import read_db
 from .ordered_history import Targets
 from .transport import RelayError
@@ -91,8 +92,11 @@ def relay_presence(root, sources):
         db.execute("BEGIN")
         # Repeated payloads can back multiple heads. Count references once,
         # then discard matched keys as each disk streams its object index.
-        for api, digest, n in db.execute("SELECT api,digest,n FROM published"):
-            if api in sources:
+        # The published view probes events once per head. Stream both tables
+        # instead, keeping the exact same current versions in this transaction.
+        accepted = accepted_heads(db)
+        for event_id, api, digest, n in db.execute("SELECT id,api,digest,n FROM events ORDER BY id"):
+            if api in sources and accepted[event_id >> 13][event_id & 8191]:
                 counts = pending[api]
                 counts[digest] = counts.get(digest, 0) + 1
                 summary[api]["rows"] += n

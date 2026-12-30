@@ -213,3 +213,21 @@ def test_presence_counts_shared_heads_once_per_partition_and_prefers_hot(tmp_pat
             store.db.execute("UPDATE events SET digest='c' WHERE id=3")
         with pytest.raises(h.RelayError, match="missing_object"):
             lc.relay_presence(tmp_path, {"st"})
+
+
+def test_presence_rejects_missing_current_object_but_ignores_superseded_payload(tmp_path, monkeypatch):
+    cold = tmp_path / "archive.db"
+    monkeypatch.setattr(lc.archive, "location", lambda _: cold)
+    with closing(sqlite3.connect(cold)) as db, db:
+        db.execute("CREATE TABLE objects(api,digest)")
+    with closing(Store(tmp_path)) as store:
+        job = Job("st", "20260105", {})
+        store.save(job, ["x"], [[1]], 1)
+        store.save(job, ["x"], [[1], [2]], 1)
+        store.record(job, "empty")
+        store.db.execute("DELETE FROM objects WHERE digest NOT IN (SELECT digest FROM published)")
+        assert lc.relay_presence(tmp_path, {"st"}) == {"st": {"internal": 1, "rows": 2}}
+        with store.db:
+            store.db.execute("DELETE FROM objects")
+        with pytest.raises(h.RelayError, match="missing_object"):
+            lc.relay_presence(tmp_path, {"st"})
