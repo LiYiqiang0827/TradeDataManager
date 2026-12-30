@@ -9,7 +9,7 @@ from .auction import START
 from .page_limits import VIP_ANNOUNCEMENTS
 from .plan import calendar, ymd
 
-from .store import KEYS, MIN_ROWS, check, encode, validate_fields
+from .store import KEYS, MIN_ROWS, check, encode, read, validate_fields
 from .supplement import Request, collect, publish, scopes
 from .transport import RelayError
 
@@ -441,6 +441,60 @@ def _rank_text(value):
     # In a mixed page with nulls the relay sends integral ranks as 1.0.
     # Compare without rounding or changing the original published payload.
     return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+
+
+def recover_factor_overlap(store, guard, req, meta):
+    """Verify a single-session overlap against its already published neighbor."""
+    job = req.job
+    if (job.name != "factor_value" or not job.variant or req.dates != (job.day,)
+            or not job.day.startswith("2015") or req.key != "trade_date"
+            or job.params != {"factor_name": job.variant, "trade_date": job.day}
+            or store.published(job)):
+        raise RelayError("page_overlap")
+    end = date.fromisoformat(job.day)
+    sessions, gaps = calendar(store.root.parent / "db_cn_basic.db", end - timedelta(days=14), end)
+    if gaps or job.day not in sessions or len(sessions) < 2:
+        raise RelayError("page_overlap")
+    previous = max(sessions - {job.day})
+    prior = replace(job, day=previous)
+    if not store.published(prior):
+        raise RelayError("page_overlap")
+    old = read(job.name, previous, job.variant, root=store.root)
+    if len(old) != 2500 or old.isna().any().any():
+        raise RelayError("page_overlap")
+    params = dict(factor_name=job.variant, start_date=previous, end_date=job.day)
+    replies = []
+    for query, expected in ((job.params, 2500), (params, 5000)):
+        fields, rows, more = guard.fetch(job.name, dict(query, limit=6000, offset=0),
+                                         rpm=min(10, meta["rpm"]), fields="")
+        if (more is not False or len(rows) != expected or len(fields) != len(set(fields))
+                or set(fields) != set(meta["columns"]) or set(fields) != set(old.columns)
+                or not {"ts_code", "trade_date", "factor_name", "factor_value"} <= set(fields)):
+            raise RelayError("page_overlap")
+        pos = {k: i for i, k in enumerate(fields)}
+        groups = {}
+        for row in rows:
+            if (len(row) != len(fields) or not row[pos["ts_code"]] or row[pos["factor_value"]] is None
+                    or row[pos["factor_name"]] != job.variant):
+                raise RelayError("page_overlap")
+            day = row[pos["trade_date"]]
+            group = groups.setdefault(day, {})
+            code = row[pos["ts_code"]]
+            if code in group:
+                raise RelayError("page_overlap")
+            group[code] = row
+        replies.append((fields, groups))
+    (one, single), (two, pair) = replies
+    if (one != two or set(single) != {job.day} or set(pair) != {previous, job.day}
+            or single[job.day] != pair[job.day]
+            or sorted(map(encode, old[two].values.tolist())) != sorted(map(encode, pair[previous].values()))):
+        raise RelayError("page_overlap")
+    rows = list(pair[job.day].values())
+    obj = history_write.pack(job.day, job.variant, two, rows)
+    history_write.commit(store, guard, replace(job, params=params), [obj], 1)
+    if store.published(job) != (len(rows), obj[3]):
+        raise RelayError("page_overlap")
+    return len(rows)
 
 
 def publish_pages(store, guard, req, meta):

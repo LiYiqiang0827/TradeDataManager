@@ -879,3 +879,34 @@ def test_blank_review_stops_at_uncertain_boundaries(tmp_path, monkeypatch, bound
         req = b.paged(store, h.Request(target, "trade_date", (target.day,), "daily_date"),
                       date(2016, 2, 4), 31 if boundary == "split_retry" else 64, {})
         assert req.dates == ("20160129", "20160128")
+
+
+@pytest.mark.parametrize("failure", [None, "prior", "target", "duplicate", "tail", "gap"])
+def test_factor_overlap_recovery_requires_two_matching_reads(tmp_path, monkeypatch, failure):
+    name = "factor_value"
+    previous, day = "20150324", "20150325"
+    monkeypatch.setattr(b, "calendar", lambda *_: ({previous, day}, [day] if failure == "gap" else []))
+    fields = ["ts_code", "trade_date", "factor_name", "factor_value"]
+    first = [[str(i), previous, "de", i] for i in range(2500)]
+    second = [[str(i), day, "de", i] for i in range(2500)]
+    pair = [row.copy() for row in first + second]
+    if failure == "prior":
+        pair[0][-1] = -1
+    elif failure == "target":
+        pair[-1][-1] = -1
+    elif failure == "duplicate":
+        pair[-1] = pair[-2]
+    guard = Mock()
+    guard.fetch.side_effect = [(fields, second, False), (fields, pair, failure == "tail")]
+    job = Job(name, day, {"trade_date": day, "factor_name": "de"}, "de")
+    req = h.Request(job, "trade_date", (day,), "daily_date")
+    with closing(Store(tmp_path)) as store:
+        store.save(Job(name, previous, {}, "de"), fields, first, 1)
+        if failure:
+            with pytest.raises(h.RelayError, match="page_overlap"):
+                b.recover_factor_overlap(store, guard, req, CAT[name])
+            assert not store.published(job)
+        else:
+            assert b.recover_factor_overlap(store, guard, req, CAT[name]) == 2500
+            assert store.published(job)[0] == 2500
+        assert store.db.execute("SELECT count(*) FROM events WHERE day=?", (previous,)).fetchone()[0] == 1

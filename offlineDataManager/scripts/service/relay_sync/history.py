@@ -550,7 +550,14 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                         contract = replay.meta(job.name) if job.name in replay.RULES else meta[job.name]
                         state = history_batch.publish_pages(store, guard, req, contract)
                     elif extra:
-                        state = supplement.execute(store, guard, req, meta[job.name], report)
+                        try:
+                            state = supplement.execute(store, guard, req, meta[job.name], report)
+                        except RelayError as exc:
+                            if not fast or job.name != "factor_value" or exc.kind != "page_overlap":
+                                raise
+                            count_rows = history_batch.recover_factor_overlap(store, guard, req, meta[job.name])
+                            report["accepted_rows"] = report.get("accepted_rows", 0) + count_rows
+                            state = "ok"
                     elif job.name in replay.RULES:
                         state = replay.execute(store, guard, req)
                     else:
