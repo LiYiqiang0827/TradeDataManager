@@ -655,6 +655,7 @@ def run(store, client, control, report, limit=None, *, include_replay=False, ord
                     or (job.name == "dc_member" and state == "quarantine_boards")
                     or (job.name in {"dc_hot", "ths_hot"} and state == "missing_code" and job.variant)
                     or (job.name == "factor_value" and bool(job.variant) and state == "page_overlap")
+                    or (job.name == "ccass_hold" and not job.variant and state == "duplicate_key")
                     or (job.name in {"ccass_hold", "fut_wsr", "stk_trend_kofia"}
                         and state in {"duplicate", "page_overlap"}))
                 rejected_days[job.name] = rejected_days[job.name] + 1 if isolated else 0

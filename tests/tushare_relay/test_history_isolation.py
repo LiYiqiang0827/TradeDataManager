@@ -12,12 +12,15 @@ from offlineDataManager.scripts.service.relay_sync import (
 from offlineDataManager.scripts.service.relay_sync.store import Job, Store
 
 
-@pytest.mark.parametrize("name", ["ccass_hold", "fut_wsr", "stk_trend_kofia"])
-def test_history_isolates_source_duplicate_without_relaxing_daily_or_permission(tmp_path, name):
+@pytest.mark.parametrize("name,reason", [
+    ("ccass_hold", "duplicate"), ("ccass_hold", "duplicate_key"),
+    ("fut_wsr", "duplicate"), ("stk_trend_kofia", "duplicate"),
+])
+def test_history_isolates_source_duplicate_without_relaxing_daily_or_permission(tmp_path, name, reason):
     clock = datetime(2026, 1, 6, 23, tzinfo=h.CST)
     with closing(Store(tmp_path)) as store:
         spec = {name: supplement.SPECS[name]}
-        store.record(Job(name, "20260106", {}), "duplicate")
+        store.record(Job(name, "20260106", {}), reason)
         args = store.db, clock, [], date(2026, 1, 6), spec
         assert not supplement.candidates(*args)
         assert supplement.candidates(*args, history_only=True)[0].job.day == "20260105"

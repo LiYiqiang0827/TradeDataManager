@@ -225,6 +225,8 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
             # the review process and keep filling dates never requested.
             if name == "factor_value" and previous[0] == "page_overlap":
                 return False
+            if name == "ccass_hold" and previous[0] == "duplicate_key":
+                return False
             if (name in {"ccass_hold", "fut_wsr", "stk_trend_kofia"}
                     and previous[0] in {"duplicate", "page_overlap"}):
                 return False
@@ -289,6 +291,8 @@ def candidates(db, clock, opened, cutoff, specs=None, waiting=None, *, history_o
             "hk_hold", "ccass_hold", "fut_wsr", "stk_trend_kofia"}))
         independent = independent and state in {"duplicate", "page_overlap"}
         if history_only and name == "factor_value" and state == "page_overlap":
+            independent = True
+        if history_only and name == "ccass_hold" and state == "duplicate_key":
             independent = True
         if history_only and name == "ths_member" and state == "truncated":
             # A late empty page after a successful day blocks just that
