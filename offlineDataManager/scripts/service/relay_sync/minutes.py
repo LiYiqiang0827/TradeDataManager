@@ -597,9 +597,12 @@ def upcoming(db, online, clock, denied=(), weight=4, check_etf_bounds=False, pre
             eligible = " AND NOT (state IN ('pending','empty') AND after_etf_delist(code,lo))"
         ready = " AND state!='ok' AND attempts<3 AND retry<=?" + clause + eligible
         if recent_only:
+            # The ETF master includes linked funds and LOFs. Prefer listed ETFs
+            # within a window, while preserving all other jobs and retries.
+            etf_order = "named_etf(code) DESC," if api == ETF and prefer_recent else ""
             groups[api] = db.execute(
                 "SELECT id,api,code,lo,hi FROM jobs WHERE api=?" + ready
-                + " ORDER BY hi DESC,priority,id LIMIT 100", (api, clock)
+                + f" ORDER BY hi DESC,{etf_order}priority,id LIMIT 100", (api, clock)
             ).fetchall()
             continue
         regular = db.execute(
@@ -634,8 +637,11 @@ def worker(root, control, db, dates, report, checkpoint, confirmed_ends=None, na
         report["after_etf_delist"] = register_etf_bounds(db, confirmed_ends)
     valid = set(dates)
     recent_only = report.get("recent", False)
-    if named_etfs is not None and not recent_only:
-        prepare_priority(db, named_etfs)
+    if named_etfs is not None:
+        if recent_only:
+            db.create_function("named_etf", 1, named_etfs.__contains__)
+        else:
+            prepare_priority(db, named_etfs)
         report["priority_etfs"] = len(named_etfs)
     until = time.monotonic() + 90 * 60
     local = threading.local()

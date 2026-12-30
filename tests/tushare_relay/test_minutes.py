@@ -393,3 +393,16 @@ def test_recent_market_groups_new_days_and_excludes_old_windows(tmp_path):
         for api in codes:
             assert [job[3:] for job in jobs if job[1] == api] == [
                 ("20261228", "20261230"), ("20260105", "20260105")]
+
+
+def test_recent_etfs_prioritize_listed_funds_without_skipping_other_codes(tmp_path):
+    with closing(m.catalog(tmp_path)) as db:
+        db.executemany("INSERT INTO jobs(api,code,lo,hi,priority) VALUES(?,?,?,?,?)", [
+            (m.ETF, "other", "20261228", "20261230", 0),
+            (m.ETF, "listed", "20261228", "20261230", 1),
+            (m.ETF, "listed", "20261225", "20261225", 0),
+        ])
+        db.create_function("named_etf", 1, {"listed"}.__contains__)
+        jobs = m.upcoming(db, True, 0, prefer_recent=True, recent_only=True)
+        assert [(j[2], j[4]) for j in jobs] == [
+            ("listed", "20261230"), ("other", "20261230"), ("listed", "20261225")]
