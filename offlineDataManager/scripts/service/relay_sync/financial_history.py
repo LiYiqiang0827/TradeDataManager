@@ -28,6 +28,9 @@ WIDTH.update({name: 10 if name.startswith("hk_") else 5 for name in OVERSEAS})
 # Most symbols in the US income universe were absent from five-name
 # responses. Pack the initial scan more densely, keeping individual retries.
 WIDTH.update(hk_fina_indicator=48, us_fina_indicator=24, us_income=64)
+# A 32-issuer check returned all previously published rows in five and seven
+# pages respectively. Keep single-issuer retries for omitted companies.
+WIDTH.update(us_balancesheet=32, us_cashflow=32)
 CHUNK = 12
 # Missing names stay pending until individually queried. Bound only the
 # first wave of retries for short extensions to already checked history.
@@ -367,7 +370,8 @@ class Plan:
         # Recheck those individually after the high-throughput work.
         self._retry_singles(unresolved)
         self.errors = 0
-        if self.name == "us_income" and issuers + len(unresolved) > 1 and rows > 10000:
+        if (self.name in {"us_income", "us_balancesheet", "us_cashflow"}
+                and issuers + len(unresolved) > 1 and rows > 10000):
             # Use the density of the entire requested batch, including absent
             # names. Leave room for revisions on the next 10k page.
             estimate = max(1, round(9000 * (issuers + len(unresolved)) / rows))
