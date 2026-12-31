@@ -186,6 +186,13 @@ def pending(store, days, probes, clock):
             r[0]
             for r in store.db.execute("SELECT variant FROM heads WHERE api=? AND day=?", (TICK, day))
         }
+        # A rejected date can otherwise consume the five-failure allowance
+        # on every launch. Keep each failed code pending and try the next day.
+        if len(seen) >= 5:
+            recent = sorted(seen.values(), key=lambda item: item[1], reverse=True)[:5]
+            cutoff = (clock - timedelta(minutes=30)).isoformat()
+            if all(state == "invalid" and at > cutoff for state, at, _ in recent):
+                continue
         order = list(dict.fromkeys([c for c in SAMPLES if c in codes] + sorted(codes)))
         # Probe up to three actively traded names before bulk fetching an unconfirmed day.
         if probes:

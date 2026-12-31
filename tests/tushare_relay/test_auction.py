@@ -375,6 +375,21 @@ def test_fresh_codes_and_cooldown_on_same_date(store):
     assert [j.variant for j in jobs] == ["000002.SZ", "000003.SZ"]
 
 
+def test_rejected_auction_day_yields_temporarily_to_older_dates(store):
+    from datetime import timedelta
+
+    dates = ["20261224", DAY]
+    source(store, dates[0])
+    source(store, DAY, 6)
+    for i in range(1, 6):
+        store.record(Job(TICK, DAY, {}, f"{i:06d}.SZ"), "invalid")
+    now = datetime.now(CST)
+    jobs = list(schedule(store, dates, now, {}, recent_only=True))
+    assert [job.day for job in jobs] == [dates[0]]
+    jobs = list(schedule(store, dates, now + timedelta(minutes=31), {}, recent_only=True))
+    assert [(job.day, job.variant) for job in jobs] == [(DAY, "000006.SZ"), (dates[0], CODE)]
+
+
 def test_recent_market_finishes_newest_day_before_older_samples(store):
     dates = ["20261223", "20261224", DAY]
     for day in dates:
