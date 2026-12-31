@@ -176,6 +176,7 @@ class Plan:
         self.hk_turns = 0
         self.width = {"stk_rewards": 6, "fina_mainbz": 4}.get(name, WIDTH[name])
         self.good = 0
+        self.blank_groups = 0
         self.errors = 0
         self.cooling = 0
         failures = set()
@@ -385,10 +386,14 @@ class Plan:
         # During the US revisit, a whole day of empty batches can exhaust
         # the run before the first individual check. Confirm one missing
         # issuer between batches so a restart can resume from a real window.
-        if (self.name in OVERSEAS and self.name.startswith("us_")
-                and not self.short and not rows and unresolved
-                and all(lo == hi for _, lo, hi in unresolved)):
-            self.todo.appendleft(self.retry.popleft())
+        if self.name in OVERSEAS and self.name.startswith("us_") and not self.short:
+            self.blank_groups = self.blank_groups + 1 if not rows and unresolved else 0
+            # Multi-year checks may need one request per year. Space those
+            # checks between groups instead of exhausting the whole retry list.
+            if self.blank_groups and (self.blank_groups >= 4 or
+                                      all(lo == hi for _, lo, hi in unresolved)):
+                self.todo.appendleft(self.retry.popleft())
+                self.blank_groups = 0
         self.errors = 0
         if (self.name in {"us_income", "us_balancesheet", "us_cashflow"}
                 and issuers + len(unresolved) > 1 and rows > 10000):

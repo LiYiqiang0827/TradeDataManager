@@ -40,6 +40,28 @@ def test_empty_us_daily_extension_makes_progress_before_next_batch(tmp_path, mon
         assert len(plan(store, monkeypatch, api, stocks).next().spans) == 64
 
 
+def test_blank_us_multiyear_groups_allow_annual_checkpoints(tmp_path, monkeypatch):
+    api = "us_cashflow"
+    stocks = [(f"S{i:03d}", "20250101", "99991231") for i in range(160)]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, stocks)
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = [], [], False
+        for _ in range(4):
+            req = queue.next()
+            assert len(req.spans) == 32
+            fh.execute(store, guard, req, CAT[api], queue, {})
+        single = queue.next()
+        assert single.spans == (("S000", "20250101", "20260108"),)
+        with pytest.raises(h.RelayError, match="incomplete_range"):
+            fh.execute(store, guard, single, CAT[api], queue, {})
+        assert queue.split(single)
+        for _ in range(2):
+            assert fh.execute(store, guard, queue.next(), CAT[api], queue, {}) == "no_event"
+        assert len(fh.pending(store.db, api, END)) == 159
+        assert len(queue.next().spans) == 32
+
+
 def test_us_income_sparse_scan_keeps_missing_symbols_pending(tmp_path, monkeypatch):
     stocks = [(f"S{i:03d}", "20150101", "99991231") for i in range(128)]
     api = "us_income"
