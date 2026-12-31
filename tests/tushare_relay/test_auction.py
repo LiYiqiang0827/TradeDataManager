@@ -414,6 +414,34 @@ def test_recent_market_continues_after_isolated_ticks_only(store, conflicts):
     assert store.db.execute("SELECT count(*) FROM heads WHERE api=?", (TICK,)).fetchone()[0] == int(conflicts)
 
 
+def test_single_snapshot_feed_yields_to_older_dates_without_exhausting_retries(store):
+    from collections import Counter
+    from datetime import timedelta
+
+    previous = "20261224"
+    source(store, previous)
+    source(store, DAY, 8)
+    client = Mock()
+
+    def fetch(name, params, **kwargs):
+        code = params["ts_code"]
+        if params["start_date"].startswith("2026-12-25"):
+            row = [code, *snapshot(25)[1:]]
+            return COLS, [row] * 20, False
+        return COLS, [], False
+
+    client.fetch.side_effect = fetch
+    report = dict(recent=True, outcomes=Counter())
+    assert run_ticks(store, [previous, DAY], client, catalog(), report, lambda: None) == "idle"
+    assert report["outcomes"] == {"quarantine_duplicate": 5, "no_event": 1}
+    assert restore(store) == 0
+    assert store.db.execute("SELECT count(*) FROM events WHERE api=? AND day=?", (TICK, DAY)).fetchone() == (5,)
+    now = datetime.now(CST)
+    assert not list(schedule(store, [DAY], now, {}, recent_only=True))
+    jobs = list(schedule(store, [DAY], now + timedelta(minutes=31), {}, recent_only=True))
+    assert [j.variant for j in jobs] == ["000006.SZ", "000007.SZ", "000008.SZ"]
+
+
 def test_recent_market_finishes_newest_day_before_older_samples(store):
     dates = ["20261223", "20261224", DAY]
     for day in dates:

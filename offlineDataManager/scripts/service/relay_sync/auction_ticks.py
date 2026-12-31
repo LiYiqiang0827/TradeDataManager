@@ -145,6 +145,10 @@ def restore(store, since=""):
         idx = {k: i for i, k in enumerate(fields)}
         for row in rows:
             check(job, idx, row)
+        # A repeated snapshot cannot acquire missing timestamps on replay.
+        # Keep the original evidence and do not consume another retry.
+        if state == "quarantine_duplicate" and rows and all(row == rows[0] for row in rows):
+            continue
         if state == "quarantine_terminal_price":
             last = max(rows, key=lambda r: r[idx["trade_time"]])
             if not matches_opening_price(store, job, universe(store, day)[code], last[idx["price"]]):
@@ -154,7 +158,7 @@ def restore(store, since=""):
     return restored
 
 
-def pending(store, days, probes, clock):
+def pending(store, days, probes, clock, *, recent_only=False):
     boundary = store.db.execute(
         "SELECT value FROM settings WHERE name='auction_history_end'"
     ).fetchone()
@@ -193,6 +197,12 @@ def pending(store, days, probes, clock):
             cutoff = (clock - timedelta(minutes=30)).isoformat()
             if all(state == "invalid" and at > cutoff for state, at, _ in recent):
                 continue
+            if recent_only and not done and all(
+                    state in ("quarantine_duplicate", "quarantine_session") and at > cutoff
+                    for state, at, _ in recent):
+                # A delayed feed can return just one timestamp per security.
+                # Give other trading days a turn, then probe fresh codes again.
+                continue
         order = list(dict.fromkeys([c for c in SAMPLES if c in codes] + sorted(codes)))
         # Probe up to three actively traded names before bulk fetching an unconfirmed day.
         if probes:
@@ -201,6 +211,7 @@ def pending(store, days, probes, clock):
         # Preserve probe membership and the source's order within both groups.
         order.sort(key=lambda code: code in seen)
         settled = True
+        incomplete = 0
         for code in order:
             if code in done:
                 continue
@@ -216,8 +227,19 @@ def pending(store, days, probes, clock):
             yield job
             if not store.published(job):
                 settled = False
+                if recent_only and not done:
+                    state = store.db.execute(
+                        "SELECT state FROM events WHERE api=? AND day=? AND variant=? ORDER BY id DESC LIMIT 1",
+                        job.id,
+                    ).fetchone()
+                    incomplete = incomplete + 1 if state and state[0] in (
+                        "quarantine_duplicate", "quarantine_session") else 0
+                    if incomplete >= 5:
+                        break
             elif probes:
                 break
+            else:
+                done.add(code)
         else:
             if settled:
                 with store.db:
@@ -271,7 +293,7 @@ def schedule(store, dates, clock, coverage, *, recent_only=False):
     if recent_only:
         # Finish each day's unattempted securities before moving backwards.
         # Revisit isolated snapshots separately so they cannot stall the queue.
-        yield from pending(store, [d for d in active if d not in retry_days], False, clock)
+        yield from pending(store, [d for d in active if d not in retry_days], False, clock, recent_only=True)
         yield from retry
         return
     # Retain the priority for fresh daily data. When only history and
