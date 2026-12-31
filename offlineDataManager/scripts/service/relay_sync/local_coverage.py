@@ -163,8 +163,17 @@ def refresh_news_only(root, control, clock):
             return False
     except (OSError, ValueError, TypeError, KeyError, IndexError):
         return False
-    news = news_coverage(root.parent, report["start"], end)
-    if before != [list(r) for r in stamp(root.parent, files)]:
+    # A local news commit during the scan only invalidates the news counts.
+    # Retry that slice before falling back to a full cross-volume audit.
+    for _ in range(2):
+        news = news_coverage(root.parent, report["start"], end)
+        after = [list(r) for r in stamp(root.parent, files)]
+        if before == after:
+            break
+        if fixed(before) != fixed(after):
+            return False
+        before = after
+    else:
         return False
     report["apis"].update(news)
     report.update(files=before, generated_at=clock.isoformat())

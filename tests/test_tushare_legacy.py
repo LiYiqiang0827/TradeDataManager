@@ -145,9 +145,26 @@ def test_refresh_news_only_keeps_paired_audit_and_checks_all_files(offline, tmp_
     paired = json.loads(presence.read_text())
     assert paired["at"] == "old" and paired["original_at"] == saved["generated_at"]
     assert lc.reusable_audit(root, tmp_path, clock)
+    old = legacy.news_coverage
+    scans = []
+    def concurrent_news(*args):
+        result = old(*args)
+        scans.append(1)
+        if len(scans) == 1:
+            with closing(sqlite3.connect(offline / "db_cn_news.db")) as db, db:
+                db.execute("INSERT INTO tbl_news VALUES('2026-01-02 12:03:00','sina')")
+        return result
+    monkeypatch.setattr(legacy, "news_coverage", concurrent_news)
+    with closing(sqlite3.connect(offline / "db_cn_news.db")) as db, db:
+        db.execute("INSERT INTO tbl_news VALUES('2026-01-02 12:02:00','sina')")
+    assert lc.refresh_news_only(root, tmp_path, clock)
+    assert len(scans) == 2
+    saved = json.loads(audit.read_text())
+    paired = json.loads(presence.read_text())
+    assert saved["apis"]["news"]["rows"] == original["apis"]["news"]["rows"] + 3
+    assert lc.reusable_audit(root, tmp_path, clock)
     with closing(sqlite3.connect(offline / "db_cn_news.db")) as db, db:
         db.execute("INSERT INTO tbl_news VALUES('2026-01-02 12:05:00','sina')")
-    old = legacy.news_coverage
     def changed(*args):
         result = old(*args)
         (archive / "db_cn_news.db-wal").write_bytes(b"change")
