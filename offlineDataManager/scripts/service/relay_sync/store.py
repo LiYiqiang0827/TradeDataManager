@@ -496,6 +496,20 @@ def fetch_partition(store, client, job, meta, *, max_pages=400, review_empty=Fal
             client, job, projection, rpm, len(rows), page, default
         )
         if not batch:
+            if (job.name == "fund_portfolio" and not job.variant
+                    and job.params == {"ann_date": job.day}
+                    and more and hint is False and len(rows) == 5000
+                    and set(columns) == set(meta["columns"])
+                    and len({tuple(r[cols[k]] for k in meta["key"]) for r in rows}) == len(rows)
+                    and page_limits.confirmed_tail(client, job, projection, rpm, len(rows),
+                                                   columns, rows[-1])):
+                # A full fifth page can advertise a nonexistent sixth page.
+                # Require the independent full-day response to match exactly.
+                cols, whole, _ = client.fetch(
+                    job.name, dict(job.params, limit=5000, offset=0), fields=projection, rpm=rpm)
+                if cols == columns and whole == rows:
+                    i += 2
+                    break
             if (job.name in {"top10_holders", "top10_floatholders"} and more
                     and hint is False and rows and len(rows) % page == 0
                     and page_limits.confirmed_tail(client, job, projection, rpm, len(rows),

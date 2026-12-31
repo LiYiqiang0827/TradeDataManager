@@ -65,6 +65,29 @@ def test_exact_page_needs_shifted_tail_confirmation(tail_ok, monkeypatch):
     assert client.fetch.call_args.args[1]["offset"] == 1
 
 
+@pytest.mark.parametrize("complete", [True, False])
+def test_fund_portfolio_spurious_last_page_needs_full_day_confirmation(tmp_path, complete):
+    name, day = "fund_portfolio", "20150720"
+    job = st.Job(name, day, {"ann_date": day})
+    meta = h.catalog()[name]
+    fields = list(meta["columns"])
+    rows = [[f"{i:06d}.OF", day, "20150630", "600000.SH", i, 1, 1, 1] for i in range(5000)]
+    client = Mock(fast_history=True)
+    client.fetch.side_effect = [
+        *((fields, rows[i:i + 1000], True) for i in range(0, 5000, 1000)),
+        ([], [], False), (fields, rows[-1:], False),
+        (fields, rows if complete else rows[:-1], True),
+    ]
+    with closing(st.Store(tmp_path)) as store:
+        if complete:
+            assert st.fetch_partition(store, client, job, meta) == "ok"
+            assert len(st.read(name, day, root=tmp_path)) == 5000
+        else:
+            with pytest.raises(h.RelayError, match="truncated"):
+                st.fetch_partition(store, client, job, meta)
+            assert not store.published(job)
+
+
 def test_only_real_non_sse_index_rows_are_added_inside_interval(tmp_path, monkeypatch):
     monkeypatch.setattr(local_coverage, "index_coverage", lambda *args: {})
     name, code = "index_daily", "000500.CSI"
