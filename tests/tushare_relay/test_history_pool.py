@@ -135,6 +135,8 @@ def test_max_pages_and_silent_clamp():
     assert pl.page_size(client, "stk_premarket", 6000) == 8000
     assert pl.page_size(client, "fina_indicator_vip", 100) == 5000
     assert pl.page_size(client, "stk_factor_pro", 100) == 6000
+    assert pl.page_size(client, "fund_nav", 1000) == 5000
+    assert pl.page_size(Mock(fast_history=False), "fund_nav", 1000) == 1000
     assert pl.page_size(Mock(fast_history=False), "fina_indicator_vip", 100) == 100
     assert pl.page_size(Mock(fast_history=False), "opt_daily", 1000) == 1000
     job = Job("opt_daily","20251201",{"trade_date":"20251201"})
