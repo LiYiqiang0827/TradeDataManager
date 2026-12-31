@@ -445,6 +445,33 @@ def test_recent_market_reserves_capacity_only_while_both_queues_are_active(tmp_p
         client.close()
 
 
+def test_finished_minute_pass_releases_only_its_reservation(tmp_path, monkeypatch):
+    import fcntl
+
+    clock = [CLOCK.timestamp()]
+    monkeypatch.setattr(tr, "time", lambda: clock[0])
+    monkeypatch.setattr(tr, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    (tmp_path / "recent_market").touch()
+    client = tr.Client("https://example.invalid", "dummy", tmp_path, rpm=120, daily_cap=1000,
+                       supplement=True, fast_history=True)
+    try:
+        start = clock[0]
+        with (tmp_path / "minutes.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with client._transaction() as db:
+                db.executemany("INSERT INTO calls(at,api,pool) VALUES (?,?,?)",
+                               [(start - 5, "stk_mins", "minute"), (start - 5, TICK, "auction")]
+                               + [(start - 1, "daily", "supplement")] * 29)
+            client._reserve("daily", 120)
+            assert clock[0] == start + 1
+        client._reserve("fund_nav", 120)
+        assert clock[0] == start + 2
+        with client._transaction() as db:
+            assert db.execute("SELECT count(*) FROM calls WHERE pool='minute'").fetchone()[0] == 1
+    finally:
+        client.close()
+
+
 def test_waiting_tick_worker_gets_capacity_before_its_first_request(tmp_path, monkeypatch):
     import fcntl
 

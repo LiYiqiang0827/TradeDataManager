@@ -366,10 +366,19 @@ class Client:
                     )}
                     # A tick worker waiting for its first slot has no ledger
                     # entry yet. Reserve room while it holds the real task lock.
-                    if self._pool == "supplement" and "auction" not in active:
+                    if self._pool == "supplement":
                         from .monitor import is_running
-                        if is_running(self._db.parent, "auction_ticks.lock"):
+                        if "auction" not in active and is_running(self._db.parent, "auction_ticks.lock"):
                             active.add("auction")
+                        # A short minute pass can leave a full minute of old
+                        # calls in the ledger. Release only its reservation on
+                        # exit. All calls still count against the shared window.
+                        minute_lock = self._db.parent / "minutes.lock"
+                        if minute_lock.is_file():
+                            if is_running(self._db.parent, minute_lock.name):
+                                active.add("minute")
+                            else:
+                                active.discard("minute")
                     if self._pool == "supplement" and active:
                         pool_rpm = min(pool_rpm, 30 if len(active) == 2 else 60)
                     elif self._pool == "minute" and "auction" in active:
