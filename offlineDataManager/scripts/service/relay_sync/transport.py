@@ -364,6 +364,12 @@ class Client:
                         "SELECT DISTINCT pool FROM calls WHERE at>? AND pool IN ('auction','minute')",
                         (now - 60,),
                     )}
+                    # A tick worker waiting for its first slot has no ledger
+                    # entry yet. Reserve room while it holds the real task lock.
+                    if self._pool == "supplement" and "auction" not in active:
+                        from .monitor import is_running
+                        if is_running(self._db.parent, "auction_ticks.lock"):
+                            active.add("auction")
                     if self._pool == "supplement" and active:
                         pool_rpm = min(pool_rpm, 30 if len(active) == 2 else 60)
                     elif self._pool == "minute" and "auction" in active:

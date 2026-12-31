@@ -421,6 +421,28 @@ def test_recent_market_reserves_capacity_only_while_both_queues_are_active(tmp_p
         client.close()
 
 
+def test_waiting_tick_worker_gets_capacity_before_its_first_request(tmp_path, monkeypatch):
+    import fcntl
+
+    clock = [CLOCK.timestamp()]
+    monkeypatch.setattr(tr, "time", lambda: clock[0])
+    monkeypatch.setattr(tr, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    (tmp_path / "recent_market").touch()
+    client = tr.Client("https://example.invalid", "dummy", tmp_path, rpm=120, daily_cap=1000,
+                       supplement=True, fast_history=True)
+    try:
+        with (tmp_path / "auction_ticks.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            start = clock[0]
+            for api in ("daily", "fund_daily", "index_daily"):
+                client._reserve(api, 120)
+            assert clock[0] == start + 2
+        client._reserve("fund_nav", 120)
+        assert clock[0] == start + 2.5
+    finally:
+        client.close()
+
+
 def test_opening_bar_confirms_exact_price_for_rounded_summary(store):
     store.save(Job("stk_auction", DAY, {}), ["ts_code", "price", "vol", "amount"],
                [[CODE, 7.40002, 17709, 131047]], 1)
