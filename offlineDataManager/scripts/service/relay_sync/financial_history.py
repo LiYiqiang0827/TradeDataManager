@@ -386,7 +386,10 @@ class Plan:
         # During the US revisit, a whole day of empty batches can exhaust
         # the run before the first individual check. Confirm one missing
         # issuer between batches so a restart can resume from a real window.
-        if self.name in OVERSEAS and self.name.startswith("us_") and not self.short:
+        # The first pass can have short extensions and older gaps together.
+        # Only the actual short extensions are subject to the retry cap.
+        if (self.name in OVERSEAS and self.name.startswith("us_")
+                and self.short.isdisjoint(unresolved)):
             self.blank_groups = self.blank_groups + 1 if not rows and unresolved else 0
             # Multi-year checks may need one request per year. Space those
             # checks between groups instead of exhausting the whole retry list.

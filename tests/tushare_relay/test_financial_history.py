@@ -40,11 +40,19 @@ def test_empty_us_daily_extension_makes_progress_before_next_batch(tmp_path, mon
         assert len(plan(store, monkeypatch, api, stocks).next().spans) == 64
 
 
-def test_blank_us_multiyear_groups_allow_annual_checkpoints(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_blank_us_multiyear_groups_allow_annual_checkpoints(tmp_path, monkeypatch, mixed):
     api = "us_cashflow"
     stocks = [(f"S{i:03d}", "20250101", "99991231") for i in range(160)]
     with closing(Store(tmp_path)) as store:
-        queue = plan(store, monkeypatch, api, stocks)
+        if mixed:
+            extended = [(f"T{i:03d}", "20250101", "99991231") for i in range(33)]
+            stocks.extend(extended)
+            windows = [(code, lo, "20260107") for code, lo, _ in extended]
+            fh.history_write.commit(store, Mock(), Job(api, "20260107", {}), [], 1, windows=windows)
+        monkeypatch.setattr(h.supplement, "scopes", lambda *args: stocks)
+        queue = fh.Plan(store.db, api, END, recent_limit=32)
+        assert bool(queue.short) == mixed
         guard = Mock(fast_history=True)
         guard.fetch.return_value = [], [], False
         for _ in range(4):
@@ -58,7 +66,7 @@ def test_blank_us_multiyear_groups_allow_annual_checkpoints(tmp_path, monkeypatc
         assert queue.split(single)
         for _ in range(2):
             assert fh.execute(store, guard, queue.next(), CAT[api], queue, {}) == "no_event"
-        assert len(fh.pending(store.db, api, END)) == 159
+        assert len(fh.pending(store.db, api, END)) == len(stocks) - 1
         assert len(queue.next().spans) == 32
 
 
