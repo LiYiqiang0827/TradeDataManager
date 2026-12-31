@@ -10,7 +10,7 @@ from offlineDataManager.scripts.service.relay_sync.auction import (
     checked_days,
     outside_daily,
 )
-from offlineDataManager.scripts.service.relay_sync.auction_ticks import restore, schedule
+from offlineDataManager.scripts.service.relay_sync.auction_ticks import restore, run_ticks, schedule
 from offlineDataManager.scripts.service.relay_sync.monitor import quota, markets
 from offlineDataManager.scripts.service.relay_sync.plan import dated_jobs, catalog, default_names
 from offlineDataManager.scripts.service.relay_sync.store import CST, Job, Store, fetch_partition, read
@@ -388,6 +388,30 @@ def test_rejected_auction_day_yields_temporarily_to_older_dates(store):
     assert [job.day for job in jobs] == [dates[0]]
     jobs = list(schedule(store, dates, now + timedelta(minutes=31), {}, recent_only=True))
     assert [(job.day, job.variant) for job in jobs] == [(DAY, "000006.SZ"), (dates[0], CODE)]
+
+
+@pytest.mark.parametrize("conflicts", [True, False])
+def test_recent_market_continues_after_isolated_ticks_only(store, conflicts):
+    from collections import Counter
+
+    source(store, n=6)
+    client = Mock()
+    def fetch(name, params, **kwargs):
+        code = params["ts_code"]
+        if not conflicts:
+            raise tr.RelayError("invalid")
+        rows = [snapshot(15), snapshot(25)]
+        if code != "000006.SZ":
+            rows.append(snapshot(25, 2))
+        return COLS, [[code, *row[1:]] for row in rows], False
+
+    client.fetch.side_effect = fetch
+    report = dict(recent=True, outcomes=Counter())
+    state = run_ticks(store, [DAY], client, catalog(), report, lambda: None)
+    assert state == ("idle" if conflicts else "gaps")
+    assert report["outcomes"] == ({"quarantine_conflict": 5, "ok": 1} if conflicts else {"invalid": 5})
+    assert report["coverage"]["published"] == int(conflicts)
+    assert store.db.execute("SELECT count(*) FROM heads WHERE api=?", (TICK,)).fetchone()[0] == int(conflicts)
 
 
 def test_recent_market_finishes_newest_day_before_older_samples(store):

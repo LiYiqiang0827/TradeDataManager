@@ -316,6 +316,12 @@ def run_ticks(store, dates, client, meta, report, checkpoint):
         report["last"] = [job.day, job.variant, state]
         report["outcomes"][state] += 1
         checkpoint()
+        # A complete per-security response can contain conflicting snapshots.
+        # Keep it isolated, but let the recent queue reach the next security
+        # without waiting for a new launch after each five such responses.
+        if report.get("recent") and state in ("quarantine_conflict", "quarantine_terminal_price",
+                                              "quarantine_duplicate"):
+            continue
         failures = 0 if state in ("ok", "no_event") else failures + 1
         if failures >= 5:
             return "gaps"
