@@ -133,6 +133,14 @@ def pending(db, name, cutoff):
     return sorted(remaining, key=lambda r: (r[2] != end, r[1], r[2], r[0]))
 
 
+def _quoted_symbols(db, day):
+    root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+    frame = read("us_daily", day, root=root)
+    if not {"close", "ts_code"}.issubset(frame.columns):
+        return set()
+    return set(frame.loc[frame["close"].notna(), "ts_code"])
+
+
 def _us_quote_order(db, spans, cutoff):
     """Use published prices only to order work, never to certify or trim coverage."""
     if len(spans) < 2:
@@ -142,14 +150,7 @@ def _us_quote_order(db, spans, cutoff):
         AND day BETWEEN ? AND ?""", (ymd(START), ymd(cutoff))).fetchone()
     if not first or first == last:
         return spans
-    root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
-    def quoted(day):
-        frame = read("us_daily", day, root=root)
-        if not {"close", "ts_code"}.issubset(frame.columns):
-            return set()
-        return set(frame.loc[frame["close"].notna(), "ts_code"])
-
-    return _prioritize(spans, quoted(first) & quoted(last))
+    return _prioritize(spans, _quoted_symbols(db, first) & _quoted_symbols(db, last))
 
 
 def _prioritize(spans, preferred):
@@ -214,6 +215,14 @@ class Plan:
                 if source.startswith("us_") and source != name:
                     peers.update(code for code, in db.execute(
                         "SELECT DISTINCT variant FROM heads WHERE api=? AND variant<>''", (source,)))
+            # A quoted issuer can be missing from every statement feed. Give
+            # its historical gaps a turn alongside known statement issuers.
+            # A quote supplies no evidence of statement or date coverage.
+            latest = db.execute("""
+                SELECT max(day) FROM heads WHERE api='us_daily' AND variant=''
+                AND day BETWEEN ? AND ?""", (ymd(START), ymd(cutoff))).fetchone()[0]
+            if latest:
+                peers.update(_quoted_symbols(db, latest))
             spans = _prioritize(spans, peers)
         # A new cutoff can add 5,000+ one-day gaps to each already backfilled
         # statement feed. Rotate only this recent work, oldest gap first. Older

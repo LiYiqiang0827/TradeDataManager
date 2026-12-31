@@ -908,6 +908,18 @@ def test_us_statement_priority_keeps_every_pending_issuer(tmp_path, monkeypatch,
         assert fh.pending(store.db, api, END) == stocks
 
 
+def test_us_statement_quotes_only_change_order(tmp_path, monkeypatch):
+    api = "us_income"
+    stocks = [(code, "20150101", "20251231") for code in ["A", "B", "C", "D"]]
+    with closing(Store(tmp_path)) as store:
+        store.save(Job("us_cashflow", "20251231", {}, "C"), ["ts_code"], [["C"]], 1)
+        store.save(Job("us_daily", "20251231", {}), ["ts_code", "close"], [["B", 1], ["A", None]], 1)
+        store.save(Job("us_daily", "20260109", {}), ["ts_code", "close"], [["D", 2]], 1)
+        queue = plan(store, monkeypatch, api, stocks)
+        assert [span[0] for span in queue.next().spans] == ["B", "C", "A", "D"]
+        assert fh.pending(store.db, api, END) == stocks
+
+
 def test_rewards_dedup_preserves_distinct_contracts_and_offsets(tmp_path, monkeypatch):
     api = "stk_rewards"
     with closing(Store(tmp_path)) as store:
