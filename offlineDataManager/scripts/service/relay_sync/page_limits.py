@@ -215,7 +215,7 @@ VIP_ANNOUNCEMENTS = frozenset({
 FINANCIAL_TARGET = 5000
 FINANCIAL_VIP = VIP_ANNOUNCEMENTS | {"fina_indicator_vip", "fina_mainbz_vip"}
 TESTED_PAGES = {"top10_holders": 5000, "top10_floatholders": 5000,
-                "fund_nav": 5000,
+                "fund_nav": 5000, "fund_portfolio": 5000,
                 "hk_hold": 5000, "hsgt_top10": 300,
                 "ggt_top10": 1000, "moneyflow_hsgt": 1000,
                 "stk_factor": 6000, "stk_factor_pro": 6000, "repurchase": 5000, "stk_managers": 5000,

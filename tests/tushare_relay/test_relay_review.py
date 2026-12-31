@@ -66,15 +66,16 @@ def test_exact_page_needs_shifted_tail_confirmation(tail_ok, monkeypatch):
 
 
 @pytest.mark.parametrize("complete", [True, False])
-def test_fund_portfolio_spurious_last_page_needs_full_day_confirmation(tmp_path, complete):
+@pytest.mark.parametrize("fast,size", [(False, 1000), (True, 5000)])
+def test_fund_portfolio_spurious_last_page_needs_full_day_confirmation(tmp_path, complete, fast, size):
     name, day = "fund_portfolio", "20150720"
     job = st.Job(name, day, {"ann_date": day})
     meta = h.catalog()[name]
     fields = list(meta["columns"])
     rows = [[f"{i:06d}.OF", day, "20150630", "600000.SH", i, 1, 1, 1] for i in range(5000)]
-    client = Mock(fast_history=True)
+    client = Mock(fast_history=fast)
     client.fetch.side_effect = [
-        *((fields, rows[i:i + 1000], True) for i in range(0, 5000, 1000)),
+        *((fields, rows[i:i + size], True) for i in range(0, 5000, size)),
         ([], [], False), (fields, rows[-1:], False),
         (fields, rows if complete else rows[:-1], True),
     ]
@@ -86,6 +87,9 @@ def test_fund_portfolio_spurious_last_page_needs_full_day_confirmation(tmp_path,
             with pytest.raises(h.RelayError, match="truncated"):
                 st.fetch_partition(store, client, job, meta)
             assert not store.published(job)
+    assert [call.args[1]["offset"] for call in client.fetch.call_args_list] == [
+        *range(0, 5000, size), 5000, 4999, 0]
+    assert client.fetch.call_args_list[0].args[1]["limit"] == size
 
 
 def test_only_real_non_sse_index_rows_are_added_inside_interval(tmp_path, monkeypatch):
