@@ -21,6 +21,25 @@ def plan(store, monkeypatch, api="fina_audit", stocks=STOCKS):
     return fh.Plan(store.db, api, END)
 
 
+def test_empty_us_daily_extension_makes_progress_before_next_batch(tmp_path, monkeypatch):
+    api = "us_income"
+    stocks = [(f"S{i:03d}", "20260108", "99991231") for i in range(128)]
+    with closing(Store(tmp_path)) as store:
+        queue = plan(store, monkeypatch, api, stocks)
+        guard = Mock(fast_history=True)
+        guard.fetch.return_value = [], [], False
+        group = queue.next()
+        assert len(group.spans) == 64
+        fh.execute(store, guard, group, CAT[api], queue, {})
+        assert len(fh.pending(store.db, api, END)) == 128
+        single = queue.next()
+        assert single.spans == group.spans[:1]
+        assert fh.execute(store, guard, single, CAT[api], queue, {}) == "no_event"
+        assert len(fh.pending(store.db, api, END)) == 127
+        assert len(queue.next().spans) == 64
+        assert len(plan(store, monkeypatch, api, stocks).next().spans) == 64
+
+
 def test_us_income_sparse_scan_keeps_missing_symbols_pending(tmp_path, monkeypatch):
     stocks = [(f"S{i:03d}", "20150101", "99991231") for i in range(128)]
     api = "us_income"

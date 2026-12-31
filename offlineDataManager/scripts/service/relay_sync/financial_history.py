@@ -382,6 +382,13 @@ class Plan:
         # Sparse event APIs often omit securities without announcements.
         # Recheck those individually after the high-throughput work.
         self._retry_singles(unresolved)
+        # During the US revisit, a whole day of empty batches can exhaust
+        # the run before the first individual check. Confirm one missing
+        # issuer between batches so a restart can resume from a real window.
+        if (self.name in OVERSEAS and self.name.startswith("us_")
+                and not self.short and not rows and unresolved
+                and all(lo == hi for _, lo, hi in unresolved)):
+            self.todo.appendleft(self.retry.popleft())
         self.errors = 0
         if (self.name in {"us_income", "us_balancesheet", "us_cashflow"}
                 and issuers + len(unresolved) > 1 and rows > 10000):
